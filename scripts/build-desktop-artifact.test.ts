@@ -781,8 +781,65 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         assert.instanceOf(error, WindowsPackagedPayloadValidationError);
         assert.equal(error.reason, "file-limit-exceeded");
         assert.isAbove(error.fileCount ?? 0, 2);
+        assert.isAbove(error.topDirectories?.length ?? 0, 0);
+        assert.include(error.message, "Top directories:");
       }),
     ),
+  );
+
+  it.effect(
+    "excludes manifest-verified server-compile-cache bytecode files from the Windows loose-file budget while catching stray files",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
+          const compileCacheDir = path.join(
+            fixture.packagedAppDir,
+            "resources",
+            "server-compile-cache",
+          );
+          yield* fs.makeDirectory(compileCacheDir, { recursive: true });
+          const entries = Array.from({ length: 100 }, (_, index) => {
+            const file = index.toString(16).padStart(8, "0");
+            return { module: `server.asar/apps/server/dist/chunk-${index}.mjs`, file };
+          });
+          yield* fs.writeFileString(
+            path.join(compileCacheDir, "manifest.json"),
+            JSON.stringify({ format: 1, runtime: "test", entries }),
+          );
+          for (const entry of entries) {
+            yield* fs.writeFileString(path.join(compileCacheDir, entry.file), "bytecode");
+          }
+
+          const result = yield* validateWindowsPackagedPayload({
+            stageDistDir: fixture.stageDistDir,
+            appExecutableName: fixture.appExecutableName,
+            targetArch: "x64",
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+          });
+
+          assert.isBelow(result.fileCount, WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT);
+          assert.equal(result.preparedCacheFileCount, 101);
+          assert.equal(result.totalFileCount, result.fileCount + 101);
+
+          // Stray files outside manifest entries must still count toward the loose-file limit.
+          yield* fs.writeFileString(path.join(compileCacheDir, "stray.txt"), "stray");
+          const error = yield* validateWindowsPackagedPayload({
+            stageDistDir: fixture.stageDistDir,
+            appExecutableName: fixture.appExecutableName,
+            targetArch: "x64",
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+            fileLimit: result.fileCount,
+          }).pipe(Effect.flip);
+
+          assert.instanceOf(error, WindowsPackagedPayloadValidationError);
+          assert.equal(error.reason, "file-limit-exceeded");
+          assert.equal(error.fileCount, result.fileCount + 1);
+          assert.include(error.message, "resources/server-compile-cache (102)");
+        }),
+      ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
   it.effect("rejects a sidecar whose extracted server bundle cannot resolve", () =>

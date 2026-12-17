@@ -781,12 +781,17 @@ export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<Wi
     missingFiles: Schema.optionalKey(Schema.Array(Schema.String)),
     fileCount: Schema.optionalKey(Schema.Int),
     fileLimit: Schema.optionalKey(Schema.Int),
+    topDirectories: Schema.optionalKey(Schema.Array(Schema.String)),
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {
   override get message(): string {
     if (this.reason === "file-limit-exceeded") {
-      return `Windows packaged payload contains ${String(this.fileCount)} files; expected at most ${String(this.fileLimit)}.`;
+      const breakdown =
+        this.topDirectories && this.topDirectories.length > 0
+          ? ` Top directories: ${this.topDirectories.join(", ")}.`
+          : "";
+      return `Windows packaged payload contains ${String(this.fileCount)} files; expected at most ${String(this.fileLimit)}.${breakdown}`;
     }
     if (this.reason === "unpacked-native-missing") {
       return `Windows server sidecar is missing ${String(this.missingFiles?.length ?? 0)} unpacked native files.`;
@@ -3362,29 +3367,91 @@ function collectUnpackedAsarFiles(
   return output;
 }
 
-const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(function* (root: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const pendingDirectories = [root];
-  let count = 0;
+const WindowsPayloadCompileCacheManifest = Schema.Struct({
+  format: Schema.Literal(1),
+  entries: Schema.Array(Schema.Struct({ file: Schema.String })),
+});
+const decodeWindowsPayloadCompileCacheManifest = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(WindowsPayloadCompileCacheManifest),
+);
 
-  while (pendingDirectories.length > 0) {
-    const directory = pendingDirectories.pop();
-    if (directory === undefined) break;
-    const entries = yield* fs.readDirectoryEntries(directory);
-    for (const { name, type } of entries) {
-      const entryPath = path.join(directory, name);
-      const kind = yield* resolveEntryType(fs, entryPath, type);
-      if (kind === "Directory") {
-        pendingDirectories.push(entryPath);
-      } else if (kind === "File") {
-        count += 1;
+function payloadDirectoryBucket(relativeFilePath: string): string {
+  const normalized = relativeFilePath.replaceAll("\\", "/");
+  const slashIndex = normalized.lastIndexOf("/");
+  if (slashIndex === -1) return ".";
+  const dir = normalized.slice(0, slashIndex);
+  const parts = dir.split("/");
+  return parts.length <= 2 ? dir : `${parts[0]}/${parts[1]}`;
+}
+
+const summarizeWindowsPayloadFiles = Effect.fn("desktopArtifact.summarizeWindowsPayloadFiles")(
+  function* (packagedAppDir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const compileCacheDir = path.join(packagedAppDir, "resources", "server-compile-cache");
+    const manifestPath = path.join(compileCacheDir, "manifest.json");
+    const validCacheFiles = new Set<string>();
+    const manifestText = yield* fs
+      .readFileString(manifestPath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (manifestText !== null) {
+      const manifest = yield* decodeWindowsPayloadCompileCacheManifest(manifestText).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (manifest !== null) {
+        validCacheFiles.add("manifest.json");
+        for (const entry of manifest.entries) {
+          if (/^[a-f0-9]{8}$/.test(entry.file)) {
+            validCacheFiles.add(entry.file);
+          }
+        }
       }
     }
-  }
 
-  return count;
-});
+    const pendingDirectories = [packagedAppDir];
+    const countsByBucket = new Map<string, number>();
+    let totalFiles = 0;
+    let budgetFiles = 0;
+    let preparedCacheFiles = 0;
+
+    while (pendingDirectories.length > 0) {
+      const directory = pendingDirectories.pop();
+      if (directory === undefined) break;
+      const entries = yield* fs.readDirectoryEntries(directory);
+      for (const { name, type } of entries) {
+        const entryPath = path.join(directory, name);
+        const kind = yield* resolveEntryType(fs, entryPath, type);
+        if (kind === "Directory") {
+          pendingDirectories.push(entryPath);
+        } else if (kind === "File") {
+          totalFiles += 1;
+          const relative = path.relative(packagedAppDir, entryPath);
+          const bucket = payloadDirectoryBucket(relative);
+          countsByBucket.set(bucket, (countsByBucket.get(bucket) ?? 0) + 1);
+          const cacheRelative = path.relative(compileCacheDir, entryPath);
+          // Only prepared V8 bytecode files verified by manifest.json sit outside the loose-file budget.
+          const inValidCompileCache =
+            cacheRelative.length > 0 &&
+            !cacheRelative.startsWith("..") &&
+            !path.isAbsolute(cacheRelative) &&
+            validCacheFiles.has(cacheRelative.replaceAll("\\", "/"));
+          if (inValidCompileCache) {
+            preparedCacheFiles += 1;
+          } else {
+            budgetFiles += 1;
+          }
+        }
+      }
+    }
+
+    const topDirectories = [...countsByBucket.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 10)
+      .map(([bucket, count]) => `${bucket} (${String(count)})`);
+
+    return { totalFiles, budgetFiles, preparedCacheFiles, topDirectories } as const;
+  },
+);
 
 export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
   "desktopArtifact.verifyWindowsPrimaryFffNativeLoad",
@@ -3695,13 +3762,17 @@ export const validateWindowsPackagedPayload = Effect.fn(
     }
   }
 
-  const fileCount = yield* countPayloadFiles(packagedAppDir);
-  if (fileCount > fileLimit) {
+  const payloadSummary = yield* summarizeWindowsPayloadFiles(packagedAppDir);
+  if (payloadSummary.budgetFiles > fileLimit) {
+    yield* Effect.logError(
+      `[desktop-artifact] Windows payload exceeded ${String(fileLimit)} loose file budget (${String(payloadSummary.budgetFiles)} loose, ${String(payloadSummary.preparedCacheFiles)} server-compile-cache, ${String(payloadSummary.totalFiles)} total). Top directories: ${payloadSummary.topDirectories.join(", ")}.`,
+    );
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "file-limit-exceeded",
       packagedAppDir,
-      fileCount,
+      fileCount: payloadSummary.budgetFiles,
       fileLimit,
+      topDirectories: payloadSummary.topDirectories,
     });
   }
 
@@ -3713,9 +3784,15 @@ export const validateWindowsPackagedPayload = Effect.fn(
   });
 
   yield* Effect.log(
-    `[desktop-artifact] Validated Windows payload (${String(fileCount)} files, ${String(unpackedFiles.length)} sidecar natives).`,
+    `[desktop-artifact] Validated Windows payload (${String(payloadSummary.budgetFiles)} loose files, ${String(payloadSummary.preparedCacheFiles)} server-compile-cache, ${String(unpackedFiles.length)} sidecar natives).`,
   );
-  return { packagedAppDir, fileCount, unpackedFiles } as const;
+  return {
+    packagedAppDir,
+    fileCount: payloadSummary.budgetFiles,
+    totalFileCount: payloadSummary.totalFiles,
+    preparedCacheFileCount: payloadSummary.preparedCacheFiles,
+    unpackedFiles,
+  } as const;
 });
 
 export class MacPackagedAppMissingError extends Schema.TaggedError<MacPackagedAppMissingError>()(
