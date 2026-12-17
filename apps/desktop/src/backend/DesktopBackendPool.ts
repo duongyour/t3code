@@ -50,8 +50,14 @@ const makeRecovery = Effect.gen(function* () {
     (environment.platform === "darwin" && environment.isPackaged);
   if (!supported) return undefined;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
+  const appDataDirectory =
+    environment.isPortable === true &&
+    environment.portableRootDir &&
+    Option.isSome(environment.portableRootDir)
+      ? environment.portableRootDir.value
+      : environment.appDataDirectory;
   return DesktopBackendRecoveryProcess.make({
-    appDataDirectory: environment.appDataDirectory,
+    appDataDirectory,
     stateDir: environment.stateDir,
     onRecovery: (pid) =>
       runFork(logBackendPoolInfo("recovering a backend left by a previous desktop", { pid })),

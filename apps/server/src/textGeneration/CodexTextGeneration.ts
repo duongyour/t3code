@@ -103,6 +103,11 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     import("@t3tools/contracts").ProviderSetupError,
     Scope.Scope
   >,
+  resolveBinaryPath?: Effect.Effect<
+    string,
+    import("@t3tools/contracts").ProviderSetupError,
+    Scope.Scope
+  >,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -320,9 +325,16 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           ? undefined
           : getModelSelectionStringOptionValue(modelSelection, "reasoningEffort")) ??
         DEFAULT_TEXT_GENERATION_REASONING_EFFORT;
+      const resolvedBinaryPath = resolveBinaryPath
+        ? yield* resolveBinaryPath.pipe(
+            Effect.mapError(
+              (cause) => new TextGenerationError({ operation, detail: cause.detail }),
+            ),
+          )
+        : undefined;
       const serviceTier =
         resolved || fellBack ? undefined : getCodexServiceTierOptionValue(modelSelection);
-      const binary = effectiveConfig.binaryPath || "codex";
+      const binary = resolvedBinaryPath ?? (effectiveConfig.binaryPath || "codex");
       const env = {
         ...codexAppServerEnvironment(effectiveEnvironment),
         ...(effectiveConfig.homePath

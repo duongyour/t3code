@@ -18,6 +18,10 @@ import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePat
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
 import { CLIENT_SETTINGS_FILE_NAME } from "@t3tools/shared/clientSettingsFile";
 import type { OtlpProtocol } from "@t3tools/shared/observability";
+import {
+  PORTABLE_PROVIDER_HOME_DIRNAME,
+  PORTABLE_USER_DATA_DIRNAME,
+} from "@t3tools/shared/portableMode";
 
 export interface MakeDesktopEnvironmentInput {
   readonly dirname: string;
@@ -40,6 +44,10 @@ export class DesktopEnvironment extends Context.Service<
     readonly processArch: string;
     readonly isPackaged: boolean;
     readonly isDevelopment: boolean;
+    readonly isPortable: boolean;
+    readonly portableRootDir: Option.Option<string>;
+    readonly portableUserDataDir: Option.Option<string>;
+    readonly portableProviderHomeDir: Option.Option<string>;
     readonly appVersion: string;
     readonly appPath: string;
     readonly resourcesPath: string;
@@ -151,6 +159,15 @@ const make = Effect.fn("desktop.environment.make")(function* (
   const homeDirectory = input.homeDirectory;
   const devServerUrl = config.devServerUrl;
   const isDevelopment = Option.isSome(devServerUrl);
+  const portableRootDir = Option.map(config.portableDir, (dir) => path.resolve(dir));
+  const portableUserDataDir = Option.map(portableRootDir, (dir) =>
+    path.join(dir, PORTABLE_USER_DATA_DIRNAME),
+  );
+  const portableProviderHomeDir = Option.orElse(
+    Option.map(config.portableProviderHome, (dir) => path.resolve(dir)),
+    () => Option.map(portableRootDir, (dir) => path.join(dir, PORTABLE_PROVIDER_HOME_DIRNAME)),
+  );
+  const isPortable = Option.isSome(portableRootDir);
   const appDataDirectory =
     input.platform === "win32"
       ? Option.getOrElse(config.appDataDirectory, () =>
@@ -194,6 +211,10 @@ const make = Effect.fn("desktop.environment.make")(function* (
     processArch: input.processArch,
     isPackaged: input.isPackaged,
     isDevelopment,
+    isPortable,
+    portableRootDir,
+    portableUserDataDir,
+    portableProviderHomeDir,
     appVersion: input.appVersion,
     appPath: input.appPath,
     resourcesPath,

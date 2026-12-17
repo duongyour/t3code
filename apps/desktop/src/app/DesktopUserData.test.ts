@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import { clearStaleGpuCaches, resolveUserDataPath } from "./DesktopUserData.ts";
@@ -89,4 +90,28 @@ it.effect.each([{ profile: "written by Electron 44.10.0", marker: "44.10.0" }])(
         "44.10.1 shaders",
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("uses portableUserDataDir directly without reading or copying host AppData", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-portable-userdata-" });
+    const appDataDirectory = path.join(root, "roaming-appdata");
+    const legacySource = path.join(appDataDirectory, "t3code");
+    const portableUserDataDir = path.join(root, "portable", "data", "electron-userdata");
+    yield* fs.makeDirectory(legacySource, { recursive: true });
+    yield* fs.writeFileString(path.join(legacySource, "Local State"), '{"legacy":true}');
+
+    const resolved = yield* resolveUserDataPath({
+      appDataDirectory,
+      isDevelopment: false,
+      platform: "win32",
+      portableUserDataDir: Option.some(portableUserDataDir),
+    });
+
+    assert.equal(resolved, portableUserDataDir);
+    assert.isFalse(yield* fs.exists(path.join(portableUserDataDir, "Local State")));
+    assert.isFalse(yield* fs.exists(path.join(appDataDirectory, "t3code-v2")));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

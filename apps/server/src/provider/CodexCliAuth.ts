@@ -41,6 +41,7 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
   readonly credentialKey: string;
   readonly launch: {
     readonly binaryPath: string;
+    readonly resolveBinaryPath?: Effect.Effect<string, ProviderSetupError> | undefined;
     readonly homePath?: string | undefined;
     readonly launchArgs?: string | undefined;
     readonly environment?: NodeJS.ProcessEnv | undefined;
@@ -58,13 +59,17 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     });
 
   const openClient = (operation: string) =>
-    withCodexAppServerClient({ ...options.launch, cwd: process.cwd() }).pipe(
-      Effect.map(({ client }) => client),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.mapError((cause) =>
-        isSpawnError(cause)
-          ? failure(operation, "Codex is not installed. Install Codex, then sign in.", cause)
-          : failure(operation, "Could not start Codex. Try again.", cause),
+    (options.launch.resolveBinaryPath ?? Effect.succeed(options.launch.binaryPath)).pipe(
+      Effect.flatMap((binaryPath) =>
+        withCodexAppServerClient({ ...options.launch, binaryPath, cwd: process.cwd() }).pipe(
+          Effect.map(({ client }) => client),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.mapError((cause) =>
+            isSpawnError(cause)
+              ? failure(operation, "Codex is not installed. Install Codex, then sign in.", cause)
+              : failure(operation, "Could not start Codex. Try again.", cause),
+          ),
+        ),
       ),
     );
 

@@ -7,6 +7,7 @@ import * as PlatformError from "effect/PlatformError";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolvePortableProviderHome } from "@t3tools/shared/portableMode";
 
 export interface CodexHomeLayout {
   readonly mode: "direct" | "authOverlay";
@@ -57,14 +58,20 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
   config: CodexSettings,
 ): Effect.fn.Return<CodexHomeLayout, never, Path.Path> {
   const path = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
+  const hostEnvironment = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
+  const portableProviderHome = resolvePortableProviderHome(hostEnvironment, platform);
+  const home = portableProviderHome ?? (yield* HostProcess.HomeDirectory);
   const sharedHomePath = resolveHomePath(path, home, config.homePath);
   const shadowHomePath = config.shadowHomePath.trim();
   if (shadowHomePath.length === 0) {
     return {
       mode: "direct",
       sharedHomePath,
-      effectiveHomePath: config.homePath.trim().length > 0 ? sharedHomePath : undefined,
+      effectiveHomePath:
+        config.homePath.trim().length > 0 || portableProviderHome !== undefined
+          ? sharedHomePath
+          : undefined,
       continuationKey: `codex:home:${sharedHomePath}`,
     };
   }

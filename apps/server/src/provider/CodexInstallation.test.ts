@@ -4,16 +4,19 @@ import * as Layer from "effect/Layer";
 import * as ModelManifest from "./ModelManifest.ts";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV } from "@t3tools/shared/portableMode";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
@@ -687,5 +690,125 @@ it.effect("returns a managed install the manifest withdraws to the pinned releas
       version: "0.156.1",
     });
     expect((yield* h.installation.resolve()).version).toBe("0.156.1");
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("ignores local PATH codex and installs into managed directory in portable mode", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    let localProbes = 0;
+    const fakeArchiveSpawner = ChildProcessSpawner.make((command) =>
+      Effect.gen(function* () {
+        if (!ChildProcess.isStandardCommand(command)) {
+          return yield* Effect.die("Unexpected non-standard spawn");
+        }
+        if (command.args[0] === "-tzf") {
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.make(new TextEncoder().encode("bin/codex.exe\n")),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }
+        if (command.args[0] === "-tvzf") {
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(2),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.make(
+              new TextEncoder().encode("-rwxr-xr-x 0/0 12 2026-01-01 00:00 bin/codex.exe\n"),
+            ),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }
+        if (command.args[0] === "-xzf") {
+          const extractDir = command.args[3];
+          if (typeof extractDir !== "string") {
+            return yield* Effect.die("Expected string extract directory");
+          }
+          yield* fs.makeDirectory(path.join(extractDir, "bin"), { recursive: true });
+          yield* fs.makeDirectory(path.join(extractDir, "codex-path"), { recursive: true });
+          yield* fs.writeFileString(
+            path.join(extractDir, "codex-package.json"),
+            JSON.stringify({
+              layoutVersion: 1,
+              version: asset.version,
+              target: asset.target,
+              entrypoint: "bin/codex.exe",
+            }),
+          );
+          yield* fs.writeFileString(path.join(extractDir, "bin", "codex.exe"), "portable codex");
+          yield* fs.writeFileString(
+            path.join(extractDir, "bin", "codex-code-mode-host.exe"),
+            "host",
+          );
+          yield* fs.writeFileString(path.join(extractDir, "codex-path", "rg.exe"), "rg");
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(3),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }
+        localProbes += 1;
+        return yield* Effect.die(`Portable mode must not probe host binary: ${command.command}`);
+      }),
+    );
+
+    const h = yield* makeHarness({
+      local: { version: "0.156.0" },
+      platform: "win32",
+      environment: { [PORTABLE_DIR_ENV]: "D:\\Portable\\data" },
+      spawner: fakeArchiveSpawner,
+    });
+
+    const missing = yield* Effect.flip(h.installation.resolve());
+    expect(missing).toMatchObject({
+      _tag: "CodexInstallationError",
+      operation: "resolve",
+    });
+    expect(localProbes).toBe(0);
+
+    yield* h.installation.start;
+    const finalState = yield* terminalState(h.installation);
+    expect(finalState).toMatchObject({
+      phase: "succeeded",
+      source: "managed",
+      installedVersion: "0.156.1",
+      canRemove: true,
+    });
+    expect(h.downloads()).toBe(1);
+    expect(localProbes).toBe(0);
+
+    const resolved = yield* h.installation.resolve();
+    expect(resolved).toMatchObject({
+      source: "managed",
+      version: "0.156.1",
+    });
+    expect(resolved.executablePath.startsWith(h.installation.managedDirectory)).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

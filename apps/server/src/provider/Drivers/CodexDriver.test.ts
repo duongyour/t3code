@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV, PORTABLE_PROVIDER_HOME_ENV } from "@t3tools/shared/portableMode";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -922,5 +923,63 @@ it.layer(layerTest)("CodexDriver", (it) => {
       yield* TestClock.adjust("250 millis");
       expect(yield* Queue.take(probes)).toBe(true);
     }),
+  );
+
+  it.effect(
+    "does not fall back to host PATH or host .codex in portable mode when Codex is uninstalled",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-portable-" });
+        const portableRoot = path.join(tempRoot, "portable", "data");
+        const portableProviderHome = path.join(portableRoot, "provider-home");
+        const hostPathDir = path.join(tempRoot, "host-path");
+        yield* fs.makeDirectory(hostPathDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(hostPathDir, windowsHost ? "codex.exe" : "codex"),
+          "host binary",
+        );
+
+        const baseInstallation = yield* CodexInstallation.CodexInstallation;
+        const portableEnv = {
+          PATH: hostPathDir,
+          [PORTABLE_DIR_ENV]: portableRoot,
+          [PORTABLE_PROVIDER_HOME_ENV]: portableProviderHome,
+        };
+
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex-portable-uninstalled"),
+          displayName: "Codex (Portable)",
+          enabled: true,
+          environment: [],
+          config: CodexDriver.defaultConfig(),
+        }).pipe(
+          Effect.provideService(HostProcess.Environment, portableEnv),
+          Effect.provideService(CodexHomeParentWatcher, silentParentWatcher),
+          Effect.provideService(
+            CodexInstallation.CodexInstallation,
+            CodexInstallation.CodexInstallation.of({
+              ...baseInstallation,
+              resolve: () =>
+                Effect.fail(
+                  new CodexInstallation.CodexInstallationError({
+                    operation: "resolve",
+                    detail: "Codex is not installed in T3 Code.",
+                  }),
+                ),
+            }),
+          ),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        );
+
+        const snapshot = yield* instance.snapshot.refresh;
+        expect(snapshot.installed).toBe(false);
+        expect(snapshot.status).toBe("error");
+        expect(snapshot.message).toContain("portable mode");
+        expect(instance.continuationIdentity.continuationKey).toBe(
+          `codex:home:${path.join(portableProviderHome, ".codex")}`,
+        );
+      }),
   );
 });

@@ -6,6 +6,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { CodexSettings } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV, PORTABLE_PROVIDER_HOME_ENV } from "@t3tools/shared/portableMode";
 import {
   CodexShadowHomeEntryConflictError,
   CodexShadowHomePathConflictError,
@@ -61,6 +63,31 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           continuationKey: `codex:home:${sharedHome}`,
         });
       }),
+    );
+
+    it.effect(
+      "isolates the default Codex home inside T3CODE_PORTABLE_PROVIDER_HOME without altering config.homePath",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const portableRoot = yield* makeTempDir("t3code-portable-codex-");
+          const portableProviderHome = path.join(portableRoot, "provider-home");
+
+          const layout = yield* resolveCodexHomeLayout(decodeCodexSettings({})).pipe(
+            Effect.provideService(HostProcess.Environment, {
+              [PORTABLE_DIR_ENV]: portableRoot,
+              [PORTABLE_PROVIDER_HOME_ENV]: portableProviderHome,
+            }),
+          );
+
+          const expectedSharedHome = path.join(portableProviderHome, ".codex");
+          expect(layout).toEqual({
+            mode: "direct",
+            sharedHomePath: expectedSharedHome,
+            effectiveHomePath: expectedSharedHome,
+            continuationKey: `codex:home:${expectedSharedHome}`,
+          });
+        }),
     );
   });
 

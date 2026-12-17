@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -208,6 +209,9 @@ export const make = ElectronApp.of({
   setAsDefaultProtocolClient: Effect.fn("ElectronApp.setAsDefaultProtocolClient")(
     function (protocol, path, args) {
       return Effect.sync(() => {
+        if (isPortableModeEnv(process.env)) {
+          return false;
+        }
         if (path === undefined) {
           return Electron.app.setAsDefaultProtocolClient(protocol);
         }

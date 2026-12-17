@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV } from "@t3tools/shared/portableMode";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -96,6 +97,7 @@ interface HarnessOptions {
   readonly platform?: NodeJS.Platform;
   readonly arch?: NodeJS.Architecture;
   readonly path?: string;
+  readonly environment?: NodeJS.ProcessEnv;
   readonly previous?: boolean;
   readonly fileSystem?: FileSystem.FileSystem;
   readonly spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
@@ -183,7 +185,10 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
     Effect.provideService(FileSystem.FileSystem, trackedFs),
     Effect.provideService(HostProcess.Platform, platform),
     Effect.provideService(HostProcess.Architecture, arch),
-    Effect.provideService(HostProcess.Environment, { PATH: options.path ?? "" }),
+    Effect.provideService(HostProcess.Environment, {
+      PATH: options.path ?? "",
+      ...options.environment,
+    }),
     Effect.provideService(ModelManifest.ModelManifest, {
       current: options.manifest ?? Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
       refresh: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
@@ -1469,6 +1474,64 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
         // remove() unlocks and deletes read-only CLI releases cleanly.
         yield* restarted.installation.remove();
         expect(yield* fs.exists(restarted.installation.managedDirectory)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "ignores PATH agy binaries and uses only managed runtime or explicit override in portable mode",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-portable-" });
+        const externalDirectory = path.join(baseDir, "external-path");
+        const externalExecutable = path.join(externalDirectory, executableName);
+        yield* fs.makeDirectory(externalDirectory, { recursive: true });
+        yield* fs.writeFileString(externalExecutable, serverContents, { mode: 0o755 });
+
+        let spawned = 0;
+        const spySpawner = {
+          ...(yield* ChildProcessSpawner.ChildProcessSpawner),
+          spawn: () => {
+            spawned += 1;
+            return Effect.die("Portable Antigravity resolution must not probe PATH binaries");
+          },
+        } as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"];
+
+        const missingHarness = yield* makeHarness({
+          baseDir,
+          path: externalDirectory,
+          environment: { [PORTABLE_DIR_ENV]: "D:\\Portable\\data" },
+          spawner: spySpawner,
+        });
+
+        expect(
+          yield* missingHarness.installation.resolveCompatiblePath({ PATH: externalDirectory }),
+        ).toBeNull();
+        const resolveMissing = yield* missingHarness.installation
+          .resolve(undefined, { PATH: externalDirectory })
+          .pipe(Effect.flip);
+        expect(resolveMissing.detail).toContain("Antigravity ACP runtime is not installed");
+        expect(spawned).toBe(0);
+
+        const managedHarness = yield* makeHarness({
+          baseDir,
+          previous: true,
+          path: externalDirectory,
+          environment: { [PORTABLE_DIR_ENV]: "D:\\Portable\\data" },
+          spawner: spySpawner,
+        });
+        expect(
+          yield* managedHarness.installation.resolve(undefined, { PATH: externalDirectory }),
+        ).toMatchObject({
+          source: "managed",
+          version: previousVersion,
+        });
+        expect(yield* managedHarness.installation.resolve(externalExecutable)).toMatchObject({
+          source: "override",
+          executablePath: externalExecutable,
+        });
+        expect(spawned).toBe(0);
       }),
   );
 });

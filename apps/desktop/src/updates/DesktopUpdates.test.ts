@@ -971,4 +971,27 @@ describe("DesktopUpdates under a managed policy", () => {
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
+
+  it.effect("disables automatic updates when portable mode is active", () => {
+    const harness = makeHarness({
+      platform: "win32",
+      env: { T3CODE_PORTABLE_DIR: "D:\\Portable\\data" },
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        const desktop = yield* DesktopState.DesktopState;
+        yield* updates.configure;
+
+        const state = yield* updates.getState;
+        assert.equal(state.status, "disabled");
+        assert.isFalse(state.enabled);
+        assert.equal(state.message, "Automatic updates are disabled in portable mode.");
+        assert.isFalse(yield* Ref.get(desktop.canInstallUpdates));
+        assert.isFalse((yield* updates.check("menu")).checked);
+        assert.equal(harness.checkCount(), 0);
+      }),
+    ).pipe(Effect.provide(harness.layer));
+  });
 });

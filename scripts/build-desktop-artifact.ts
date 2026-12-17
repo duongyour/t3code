@@ -17,6 +17,7 @@ import {
 
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DATA_DIR_NAME, PORTABLE_FLAG_FILE_NAME } from "@t3tools/shared/portableMode";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
@@ -189,6 +190,7 @@ interface BuildCliInput {
   readonly signed: Option.Option<boolean>;
   readonly verbose: Option.Option<boolean>;
   readonly mockUpdates: Option.Option<boolean>;
+  readonly portable: Option.Option<boolean>;
   readonly mockUpdateServerPort: Option.Option<number>;
   readonly wslRuntime: Option.Option<string>;
 }
@@ -974,6 +976,7 @@ interface ResolvedBuildOptions {
   readonly signed: boolean;
   readonly verbose: boolean;
   readonly mockUpdates: boolean;
+  readonly portable: boolean;
   readonly mockUpdateServerPort: number | undefined;
   readonly wslRuntime: string | undefined;
 }
@@ -1760,6 +1763,7 @@ const BuildEnvConfig = Config.all({
   signed: Config.Boolean("T3CODE_DESKTOP_SIGNED").pipe(Config.withDefault(false)),
   verbose: Config.Boolean("T3CODE_DESKTOP_VERBOSE").pipe(Config.withDefault(false)),
   mockUpdates: Config.Boolean("T3CODE_DESKTOP_MOCK_UPDATES").pipe(Config.withDefault(false)),
+  portable: Config.Boolean("T3CODE_DESKTOP_PORTABLE").pipe(Config.withDefault(false)),
   mockUpdateServerPort: Config.String("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(Config.option),
   wslRuntime: Config.String("T3CODE_DESKTOP_WSL_RUNTIME").pipe(Config.option),
 });
@@ -1841,6 +1845,7 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
   const verbose = resolveBooleanFlag(input.verbose, env.verbose);
 
   const mockUpdates = resolveBooleanFlag(input.mockUpdates, env.mockUpdates);
+  const portable = resolveBooleanFlag(input.portable, env.portable);
   const configuredMockUpdateServerPort = Option.getOrUndefined(env.mockUpdateServerPort);
   const mockUpdateServerPort =
     Option.getOrUndefined(input.mockUpdateServerPort) ??
@@ -1866,6 +1871,7 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     signed,
     verbose,
     mockUpdates,
+    portable,
     mockUpdateServerPort,
     wslRuntime,
   } satisfies ResolvedBuildOptions;
@@ -4416,6 +4422,13 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     });
   }
 
+  if (options.portable && options.platform === "win" && options.target === "dir") {
+    const portableDirs = yield* preparePortableOutputDirectories(copiedArtifacts);
+    yield* Effect.log("[desktop-artifact] Configured portable directory layout.").pipe(
+      Effect.annotateLogs({ portableDirs }),
+    );
+  }
+
   yield* Effect.log("[desktop-artifact] Done. Artifacts:").pipe(
     Effect.annotateLogs({ artifacts: copiedArtifacts }),
   );
@@ -4464,6 +4477,23 @@ export const copyDesktopBuildArtifacts = Effect.fn("copyDesktopBuildArtifacts")(
   return copiedArtifacts;
 });
 
+export const preparePortableOutputDirectories = Effect.fn("preparePortableOutputDirectories")(
+  function* (copiedArtifacts: ReadonlyArray<string>) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const portableDirs: string[] = [];
+    for (const artifactPath of copiedArtifacts) {
+      if (!path.basename(artifactPath).endsWith("-unpacked")) continue;
+      const info = yield* fs.stat(artifactPath).pipe(Effect.orElseSucceed(() => null));
+      if (info?.type !== "Directory") continue;
+      yield* fs.makeDirectory(path.join(artifactPath, PORTABLE_DATA_DIR_NAME), { recursive: true });
+      yield* fs.writeFileString(path.join(artifactPath, PORTABLE_FLAG_FILE_NAME), "");
+      portableDirs.push(artifactPath);
+    }
+    return portableDirs;
+  },
+);
+
 const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   platform: Flag.Literals("platform", BuildPlatform.literals).pipe(
     Flag.withDescription("Build platform (env: T3CODE_DESKTOP_PLATFORM)."),
@@ -4511,6 +4541,12 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   ),
   mockUpdates: Flag.Boolean("mock-updates").pipe(
     Flag.withDescription("Enable mock updates (env: T3CODE_DESKTOP_MOCK_UPDATES)."),
+    Flag.optional,
+  ),
+  portable: Flag.Boolean("portable").pipe(
+    Flag.withDescription(
+      "Prepare unpacked Windows directory output for portable mode with data/ and portable.flag (env: T3CODE_DESKTOP_PORTABLE).",
+    ),
     Flag.optional,
   ),
   mockUpdateServerPort: Flag.Int("mock-update-server-port").pipe(

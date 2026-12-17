@@ -764,6 +764,10 @@
     "./turnFoldReplies": {
       "types": "./src/turnFoldReplies.ts",
       "import": "./src/turnFoldReplies.ts"
+    },
+    "./portableMode": {
+      "types": "./src/portableMode.ts",
+      "import": "./src/portableMode.ts"
     }
   },
   "scripts": {

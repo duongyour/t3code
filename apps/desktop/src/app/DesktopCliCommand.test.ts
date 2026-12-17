@@ -15,12 +15,22 @@ import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
 const environmentFor = (
   path: Path.Path,
-  input: { home: string; baseDir: string; platform?: NodeJS.Platform; isPackaged?: boolean },
+  input: {
+    home: string;
+    baseDir: string;
+    platform?: NodeJS.Platform;
+    isPackaged?: boolean;
+    isPortable?: boolean;
+  },
 ) =>
   DesktopEnvironment.DesktopEnvironment.of({
     path,
     platform: input.platform ?? "linux",
     isPackaged: input.isPackaged ?? true,
+    isPortable: input.isPortable ?? false,
+    portableRootDir: input.isPortable ? Option.some(input.baseDir) : Option.none(),
+    portableUserDataDir: Option.none(),
+    portableProviderHomeDir: Option.none(),
     homeDirectory: input.home,
     baseDir: input.baseDir,
     stateDir: path.join(input.baseDir, "userdata"),
@@ -35,6 +45,7 @@ const commandIn = (
     baseDir?: string;
     platform?: NodeJS.Platform;
     isPackaged?: boolean;
+    isPortable?: boolean;
     env?: NodeJS.ProcessEnv;
   },
   spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"],
@@ -255,6 +266,44 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
       const reader = yield* commandIn({ home, platform: "win32" }, inherited.spawner);
       yield* reader.install;
       expect(inherited.registry).toMatchObject({ path: `${userPath};${launcherDir}`, writes: 1 });
+    }),
+  );
+
+  it.effect("disables CLI shim and host PATH modifications in portable mode", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const baseDir = path.join(home, "portable-t3-home");
+      const userPath = "C:\\Users\\Me\\npm";
+      const { registry, spawner } = fakePowerShell(userPath);
+      const command = yield* commandIn(
+        { home, baseDir, platform: "win32", isPortable: true },
+        spawner,
+      );
+
+      expect(yield* command.state).toEqual({
+        supported: false,
+        installedPath: null,
+        onPath: false,
+        launcherPath: null,
+      });
+
+      yield* command.installOnFirstLaunch;
+      expect(yield* fs.exists(path.join(baseDir, "bin", "t3.cmd"))).toBe(false);
+      expect(registry.writes).toBe(0);
+
+      for (const effect of [command.install, command.addToPath, command.uninstall]) {
+        const error = yield* Effect.flip(effect);
+        expect(error.message).toContain("portable mode");
+      }
+      expect(registry).toEqual({
+        path: userPath,
+        failReads: false,
+        failAfterWrite: false,
+        failWrites: false,
+        writes: 0,
+      });
     }),
   );
 });

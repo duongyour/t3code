@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
@@ -930,11 +931,21 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       if (override) {
         return yield* resolveOverride(override, processEnvironment);
       }
-      const fromPath = yield* resolvePath(processEnvironment);
-      if (fromPath?._tag === "compatible") return fromPath.executable;
-      const managed = yield* resolveManaged();
-      if (managed !== null) return managed;
-      if (fromPath !== null) return fromPath.executable;
+      const isPortable =
+        isPortableModeEnv(environment) ||
+        isPortableModeEnv(processEnvironment) ||
+        isPortableModeEnv(yield* HostProcess.Environment);
+      if (!isPortable) {
+        const fromPath = yield* resolvePath(processEnvironment);
+        if (fromPath?._tag === "compatible") return fromPath.executable;
+        const managed = yield* resolveManaged();
+        if (managed !== null) return managed;
+        if (fromPath !== null) return fromPath.executable;
+      } else {
+        // Portable mode never falls back to host PATH or %LOCALAPPDATA%\agy\bin.
+        const managed = yield* resolveManaged();
+        if (managed !== null) return managed;
+      }
       return yield* installationError(
         "resolve",
         supported
@@ -954,6 +965,11 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     "AntigravityInstallation.resolveCompatiblePath",
   )(
     function* (processEnvironment = environment) {
+      const isPortable =
+        isPortableModeEnv(environment) ||
+        isPortableModeEnv(processEnvironment) ||
+        isPortableModeEnv(yield* HostProcess.Environment);
+      if (isPortable) return null;
       const fromPath = yield* resolvePath(processEnvironment);
       return fromPath?._tag === "compatible" ? fromPath.executable : null;
     },

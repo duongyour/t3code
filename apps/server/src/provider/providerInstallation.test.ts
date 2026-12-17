@@ -76,6 +76,8 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
     vendorOperations?: ReadonlyArray<string>;
     /** The vendor service's current phase. */
     vendorPhase?: ProviderInstallState["phase"] | undefined;
+    /** Host environment overrides for route selection tests. */
+    environment?: NodeJS.ProcessEnv;
   } = {},
 ) {
   const calls: string[] = [];
@@ -86,7 +88,7 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
   const installationInfra = Layer.mergeAll(
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-provider-install-route-test-" }),
     ModelManifest.layerTest,
-    Layer.succeed(HostProcess.Environment, {}),
+    Layer.succeed(HostProcess.Environment, input.environment ?? {}),
     Layer.succeed(
       HttpClient.HttpClient,
       HttpClient.make(() => Effect.die("Installation routing tests must not make HTTP requests.")),
@@ -215,7 +217,7 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
         });
       }),
     ).pipe(Layer.provide(installationInfra)),
-  );
+  ).pipe(Layer.provideMerge(Layer.succeed(HostProcess.Environment, input.environment ?? {})));
   const context = yield* Layer.build(ProviderInstallation.layer.pipe(Layer.provide(dependencies)));
   const router = yield* Effect.service(ProviderInstallation.ProviderInstallation).pipe(
     Effect.provide(context),
@@ -379,5 +381,27 @@ describe("provider installation routing", () => {
       assert.include(error.detail, "custom executable");
       assert.deepEqual(harness.calls, []);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    { kind: "codex", config: {}, expected: "codex-start" },
+    { kind: "codex", config: { setupMode: "existing" }, expected: "codex-start" },
+    { kind: "antigravity", config: {}, expected: "start" },
+  ] as const)(
+    "routes $kind with $config through managed installer in portable mode",
+    ({ kind, config, expected }) =>
+      Effect.gen(function* () {
+        const id = ProviderInstanceId.make(kind);
+        const harness = yield* makeHarness({
+          environment: { T3CODE_PORTABLE_DIR: "D:\\Portable\\data" },
+          instance: instance(ProviderDriverKind.make(kind), id),
+          settings: {
+            providerInstances: { [id]: { driver: ProviderDriverKind.make(kind), config } },
+          },
+        });
+        yield* harness.router.start({ instanceId: id });
+        assert.deepEqual(harness.calls, [expected]);
+        assert.lengthOf(harness.vendorStarts, 0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

@@ -8,6 +8,7 @@ import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import { cliArchiveTarCommand, parseChecksums } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
@@ -485,6 +486,9 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   });
   const resolveLocal = Effect.fn("CodexInstallation.resolveLocal")(
     function* () {
+      if (isPortableModeEnv(environment) || isPortableModeEnv(yield* HostProcess.Environment)) {
+        return null;
+      }
       const executablePath = yield* resolveCommandPath("codex", { env: environment }).pipe(
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(FileSystem.FileSystem, fs),

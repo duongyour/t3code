@@ -8,6 +8,7 @@ import {
   isValidDesktopReadinessProof,
 } from "@t3tools/shared/desktopReadinessProof";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV, PORTABLE_PROVIDER_HOME_ENV } from "@t3tools/shared/portableMode";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -581,6 +582,19 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
+        ...(environment.isPortable === true &&
+        environment.portableRootDir &&
+        Option.isSome(environment.portableRootDir)
+          ? {
+              [PORTABLE_DIR_ENV]: environment.portableRootDir.value,
+              [PORTABLE_PROVIDER_HOME_ENV]:
+                environment.portableProviderHomeDir &&
+                Option.isSome(environment.portableProviderHomeDir)
+                  ? environment.portableProviderHomeDir.value
+                  : undefined,
+              T3CODE_HOME: environment.baseDir,
+            }
+          : {}),
       },
       extendEnv: true,
       bootstrap,

@@ -9,6 +9,8 @@ import {
   ProviderSetupError,
   type ProviderSetupInput,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import type { VendorCliInstallDriver } from "@t3tools/shared/vendorCliInstall";
 import * as Context from "effect/Context";
@@ -88,6 +90,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const scope = yield* Effect.scope;
+  const hostEnvironment = yield* HostProcess.Environment;
 
   const readEntries = Effect.fn("ProviderInstallation.readEntries")(function* (
     instanceId: ProviderInstanceId,
@@ -223,10 +226,13 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         detail:
           "This instance uses a custom executable. Clear its binary path to manage installation in T3 Code.",
       });
+    const runtimeEnvironment = { ...hostEnvironment, ...(yield* HostProcess.Environment) };
+    const portableHost = isPortableModeEnv(runtimeEnvironment);
     // The vendor scripts install into these folders, so their verify step must look there too.
     const env = yield* withVendorCliInstallPath(
-      yield* mergeProviderInstanceEnvironment(entry?.environment),
+      yield* mergeProviderInstanceEnvironment(entry?.environment, runtimeEnvironment),
     );
+    const isPortable = portableHost || isPortableModeEnv(env);
     if (driver === CODEX) {
       const config = yield* decodeCodexSettings(entry?.config ?? {}).pipe(
         Effect.mapError(invalidConfig),
@@ -235,8 +241,8 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       if (refuseCustomExecutable && binaryPath && binaryPath !== "codex") {
         return yield* customExecutable();
       }
-      // Managed setup keeps T3's private download; any other Codex uses OpenAI's script.
-      return config.setupMode === "managed"
+      // Managed setup keeps T3's private download; portable installs always go into <t3Home>\tools.
+      return isPortable || config.setupMode === "managed"
         ? { driver, route: managedRoute(codexInstallation) }
         : { driver, route: vendorRoute("codex", env) };
     }
@@ -254,7 +260,10 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       Effect.mapError(invalidConfig),
     );
     if (refuseCustomExecutable && config.binaryPath) return yield* customExecutable();
-    return { driver, route: antigravityRoute(env) };
+    return {
+      driver,
+      route: isPortable ? managedRoute(antigravityInstallation) : antigravityRoute(env),
+    };
   });
 
   const failure = (instanceId: ProviderInstanceId) => (error: InstallationError) =>
@@ -309,6 +318,11 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     succeededOnce,
     Stream.filter((state) => state.source === "local"),
     Stream.runForEach(() => checkManagedRuntimeInstances().pipe(Effect.ignore({ log: true }))),
+    Effect.forkIn(scope),
+  );
+  yield* codexInstallation.changes.pipe(
+    succeededOnce,
+    Stream.runForEach(() => refreshDriverInstances(CODEX).pipe(Effect.ignore({ log: true }))),
     Effect.forkIn(scope),
   );
   for (const [vendorDriver, driver] of [

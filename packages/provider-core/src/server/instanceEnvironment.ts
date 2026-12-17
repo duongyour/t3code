@@ -1,6 +1,7 @@
 import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 import { vendorCliInstallDirectories } from "@t3tools/shared/vendorCliInstall";
 import * as Effect from "effect/Effect";
 
@@ -15,6 +16,15 @@ export const withVendorCliInstallPath = Effect.fnUntraced(function* (
   env: NodeJS.ProcessEnv,
   installEnv: NodeJS.ProcessEnv = env,
 ) {
+  const hostEnvironment = yield* HostProcess.Environment;
+  // Portable mode must stay isolated from host %LOCALAPPDATA% vendor CLI install folders.
+  if (
+    isPortableModeEnv(env) ||
+    isPortableModeEnv(installEnv) ||
+    isPortableModeEnv(hostEnvironment)
+  ) {
+    return env;
+  }
   const platform = yield* HostProcess.Platform;
   const windows = platform === "win32";
   const key = windows

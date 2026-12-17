@@ -1,5 +1,6 @@
 import type { ServerProviderSkill } from "@t3tools/contracts";
 import { compareEntryNames, resolveEntryType } from "@t3tools/shared/directoryEntries";
+import { resolvePortableProviderHome } from "@t3tools/shared/portableMode";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -15,6 +16,8 @@ export function resolveAntigravityUserHome(
   environment: NodeJS.ProcessEnv,
   home: string,
 ): string {
+  const portableProviderHome = resolvePortableProviderHome(environment, platform);
+  if (portableProviderHome) return portableProviderHome;
   if (platform === "win32") {
     if (environment.USERPROFILE) return environment.USERPROFILE;
     if (environment.HOMEDRIVE && environment.HOMEPATH) {

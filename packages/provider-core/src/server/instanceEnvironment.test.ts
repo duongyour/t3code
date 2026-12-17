@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV, PORTABLE_ENV } from "@t3tools/shared/portableMode";
 
 import {
   mergeProviderInstanceEnvironment,
@@ -230,6 +231,31 @@ describe("withVendorCliInstallPath", () => {
         USERPROFILE: "C:\\Users\\ada",
         LOCALAPPDATA: "D:\\Local",
       });
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
+  it.effect("skips host vendor CLI install folders in portable mode", () =>
+    Effect.gen(function* () {
+      const windowsEnv = {
+        Path: "C:\\Windows",
+        USERPROFILE: "C:\\Users\\ada",
+        LOCALAPPDATA: "D:\\Local",
+      };
+      expect(
+        yield* withVendorCliInstallPath({
+          ...windowsEnv,
+          [PORTABLE_DIR_ENV]: "E:\\Portable\\data",
+        }),
+      ).toEqual({
+        ...windowsEnv,
+        [PORTABLE_DIR_ENV]: "E:\\Portable\\data",
+      });
+
+      expect(
+        yield* withVendorCliInstallPath(windowsEnv).pipe(
+          Effect.provideService(HostProcess.Environment, { [PORTABLE_ENV]: "1" }),
+        ),
+      ).toEqual(windowsEnv);
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   );
 });

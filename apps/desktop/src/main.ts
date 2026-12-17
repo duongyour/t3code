@@ -18,6 +18,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
 import * as Electron from "electron";
+import {
+  applyPortableModeToProcessEnv,
+  resolvePortableModeFromDisk,
+} from "@t3tools/shared/portableMode";
 
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -92,6 +96,29 @@ if (process.argv.includes("--version")) {
     if (!(error instanceof Error) || !("code" in error) || error.code !== "EPIPE") throw error;
   }
   Electron.app.exit(0);
+}
+
+const portableMode = resolvePortableModeFromDisk({
+  env: process.env,
+  isPackaged: Electron.app.isPackaged,
+  execPath: process.execPath,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Boot boundary matches host OS path semantics.
+  platform: process.platform,
+});
+if (portableMode.enabled) {
+  applyPortableModeToProcessEnv(process.env, portableMode);
+  // Prevent Electron and third-party bridges (such as @clerk/electron) from registering t3code:// in HKCU Registry.
+  try {
+    Electron.app.setAsDefaultProtocolClient = () => false;
+  } catch {
+    try {
+      Object.defineProperty(Electron.app, "setAsDefaultProtocolClient", {
+        value: () => false,
+        configurable: true,
+        writable: true,
+      });
+    } catch {}
+  }
 }
 
 const layerDesktopEnvironment = Layer.unwrap(

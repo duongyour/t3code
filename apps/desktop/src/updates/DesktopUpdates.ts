@@ -363,6 +363,7 @@ function getAutoUpdateDisabledReason(args: {
   policy: DesktopUpdatePolicy.UpdatePolicy;
   isDevelopment: boolean;
   isPackaged: boolean;
+  isPortable?: boolean;
   platform: NodeJS.Platform;
   appImage?: string | undefined;
   isDebPackage: boolean;
@@ -378,6 +379,9 @@ function getAutoUpdateDisabledReason(args: {
   }
   if (args.isDevelopment || !args.isPackaged) {
     return "Automatic updates are only available in packaged production builds.";
+  }
+  if (args.isPortable) {
+    return "Automatic updates are disabled in portable mode.";
   }
   if (args.disabledByEnv) {
     return "Automatic updates are disabled by the T3CODE_DISABLE_AUTO_UPDATE setting.";
@@ -518,6 +522,7 @@ export const make = Effect.gen(function* () {
         policy,
         isDevelopment: environment.isDevelopment,
         isPackaged: environment.isPackaged,
+        isPortable: environment.isPortable === true,
         platform: environment.platform,
         appImage: Option.getOrUndefined(config.appImagePath),
         isDebPackage,

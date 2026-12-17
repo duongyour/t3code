@@ -1,5 +1,5 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
-import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
+import { CodexSettings, ProviderDriverKind, ProviderSetupError } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -60,6 +60,7 @@ import {
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   makeCachedProviderMaintenanceResolution,
+  makeManualOnlyProviderMaintenanceCapabilities,
   makePackageManagedProviderMaintenanceResolver,
   resolveProviderMaintenanceCapabilitiesEffect,
   type ProviderMaintenanceCapabilities,
@@ -84,6 +85,7 @@ import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("codex");
@@ -229,9 +231,41 @@ export const CodexDriver: ProviderDriver<
     const installation = yield* CodexInstallation.CodexInstallation;
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
+    const hostEnvironment = yield* HostProcess.Environment;
     const processEnv = yield* withVendorCliInstallPath(
-      yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
+      yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
     );
+    const isPortable = isPortableModeEnv(processEnv) || isPortableModeEnv(hostEnvironment);
+    const configuredBinary = config.binaryPath.trim();
+    const usePortableInstallation =
+      isPortable && (configuredBinary === "" || configuredBinary === "codex");
+    const resolvePortableExecutable = () =>
+      installation.resolve().pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderSetupError({
+              instanceId,
+              operation: "launch",
+              detail: cause.message || "Could not locate portable Codex installation.",
+              cause,
+            }),
+        ),
+      );
+    const resolvePortableBinaryPath = (operation: string) =>
+      resolvePortableExecutable().pipe(
+        Effect.flatMap((executable) =>
+          executable !== null
+            ? Effect.succeed(executable.executablePath)
+            : Effect.fail(
+                new ProviderSetupError({
+                  instanceId,
+                  operation,
+                  detail:
+                    "Codex is not installed in portable mode. Install Codex in Settings first.",
+                }),
+              ),
+        ),
+      );
     const environmentHome = processEnv.CODEX_HOME;
     const homeConfig =
       !config.homePath.trim() && environmentHome?.trim()
@@ -273,24 +307,53 @@ export const CodexDriver: ProviderDriver<
       homePath: homeLayout.effectiveHomePath ?? "",
       launchArgs: codexHomeLaunchArgs(pathService, homeLayout, config.launchArgs),
     } satisfies CodexSettings;
-    const resolveInstallation = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(
-        makeCodexMaintenanceResolver(homeLayout.sharedHomePath),
-        {
-          binaryPath: effectiveConfig.binaryPath,
-          env: processEnv,
-          npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
-        },
-      ).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, pathService),
-      ),
-    );
-    const resolveMaintenance: typeof resolveInstallation = (options) =>
-      resolveInstallation(options).pipe(
-        Effect.map((capabilities) => withCodexNativeLatestVersion(capabilities, httpClient)),
+    const resolveMaintenanceForBinary = (binaryPath: string) =>
+      makeCachedProviderMaintenanceResolution(
+        resolveProviderMaintenanceCapabilitiesEffect(
+          makeCodexMaintenanceResolver(homeLayout.sharedHomePath),
+          {
+            binaryPath,
+            env: processEnv,
+            npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
+          },
+        ).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService),
+        ),
       );
+    const defaultResolveInstallation = yield* resolveMaintenanceForBinary(
+      effectiveConfig.binaryPath,
+    );
+    let cachedPortableResolution:
+      | { readonly binaryPath: string; readonly resolve: typeof defaultResolveInstallation }
+      | undefined;
+    const resolveMaintenance: typeof defaultResolveInstallation = (options) =>
+      (usePortableInstallation
+        ? resolvePortableExecutable().pipe(
+            Effect.orElseSucceed(() => null),
+            Effect.flatMap((executable) => {
+              if (executable === null) {
+                return Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: DRIVER_KIND,
+                    packageName: null,
+                  }),
+                );
+              }
+              return Effect.gen(function* () {
+                if (cachedPortableResolution?.binaryPath !== executable.executablePath) {
+                  cachedPortableResolution = {
+                    binaryPath: executable.executablePath,
+                    resolve: yield* resolveMaintenanceForBinary(executable.executablePath),
+                  };
+                }
+                return yield* cachedPortableResolution.resolve(options);
+              });
+            }),
+          )
+        : defaultResolveInstallation(options)
+      ).pipe(Effect.map((capabilities) => withCodexNativeLatestVersion(capabilities, httpClient)));
 
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
@@ -314,6 +377,17 @@ export const CodexDriver: ProviderDriver<
           {
             onUsageLimits: (update) => snapshot.applyUsageLimits(update),
             usageLogin: () => login,
+            ...(usePortableInstallation
+              ? {
+                  resolveRuntime: resolvePortableBinaryPath("launch").pipe(
+                    Effect.map((binaryPath) => ({
+                      config: { ...effectiveConfig, binaryPath },
+                      environment: processEnv,
+                      revision: binaryPath,
+                    })),
+                  ),
+                }
+              : {}),
             models: Effect.suspend(() => snapshot.getSnapshot).pipe(
               Effect.map((value) => value.models),
             ),
@@ -327,9 +401,35 @@ export const CodexDriver: ProviderDriver<
     const checkProvider = modelCatalog.refreshInBackground.pipe(
       Effect.andThen(
         Effect.zipWith(
-          checkCodexProviderStatus(effectiveConfig, undefined, processEnv).pipe(
-            Effect.provideService(Scope.Scope, providerScope),
-          ),
+          usePortableInstallation
+            ? resolvePortableExecutable().pipe(
+                Effect.orElseSucceed(() => null),
+                Effect.flatMap((executable) =>
+                  executable === null
+                    ? makePendingCodexProvider(effectiveConfig).pipe(
+                        Effect.map((draft) =>
+                          !effectiveConfig.enabled
+                            ? draft
+                            : {
+                                ...draft,
+                                installed: false,
+                                status: "error" as const,
+                                message:
+                                  "Codex is not installed in portable mode. Install Codex in Settings first.",
+                                auth: { status: "unauthenticated" as const },
+                              },
+                        ),
+                      )
+                    : checkCodexProviderStatus(
+                        { ...effectiveConfig, binaryPath: executable.executablePath },
+                        undefined,
+                        processEnv,
+                      ).pipe(Effect.provideService(Scope.Scope, providerScope)),
+                ),
+              )
+            : checkCodexProviderStatus(effectiveConfig, undefined, processEnv).pipe(
+                Effect.provideService(Scope.Scope, providerScope),
+              ),
           currentCatalog,
           (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
           { concurrent: true },
@@ -342,11 +442,24 @@ export const CodexDriver: ProviderDriver<
     const codexHelper = yield* makeCodexAppServerHelper().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
-    const checkUsageLimits = probeCodexUsageLimits({
-      helper: codexHelper,
-      codexSettings: effectiveConfig,
-      environment: processEnv,
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    const checkUsageLimits = usePortableInstallation
+      ? resolvePortableExecutable().pipe(
+          Effect.orElseSucceed(() => null),
+          Effect.flatMap((executable) =>
+            executable === null
+              ? Effect.undefined
+              : probeCodexUsageLimits({
+                  helper: codexHelper,
+                  codexSettings: { ...effectiveConfig, binaryPath: executable.executablePath },
+                  environment: processEnv,
+                }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+          ),
+        )
+      : probeCodexUsageLimits({
+          helper: codexHelper,
+          codexSettings: effectiveConfig,
+          environment: processEnv,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
       resolveMaintenance,
@@ -401,6 +514,9 @@ export const CodexDriver: ProviderDriver<
       credentialKey: `codex:${accountKey}`,
       launch: {
         binaryPath: effectiveConfig.binaryPath,
+        ...(usePortableInstallation
+          ? { resolveBinaryPath: resolvePortableBinaryPath("auth") }
+          : {}),
         homePath: effectiveConfig.homePath,
         launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
         environment: processEnv,
@@ -414,6 +530,8 @@ export const CodexDriver: ProviderDriver<
       effectiveConfig,
       processEnv,
       snapshot.getSnapshot,
+      undefined,
+      usePortableInstallation ? resolvePortableBinaryPath("text-generation") : undefined,
     );
     const probeSkills = yield* makeCodexSkillsProbe(codexHelper).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -421,17 +539,25 @@ export const CodexDriver: ProviderDriver<
     const snapshotForCwd = (cwd: string) =>
       !effectiveConfig.enabled
         ? snapshot.getSnapshot
-        : Effect.all([
-            snapshot.getSnapshot,
-            probeSkills({
-              binaryPath: effectiveConfig.binaryPath,
-              homePath: effectiveConfig.homePath,
-              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-              cwd,
-              environment: processEnv,
-            }).pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
-          ]).pipe(
-            Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })),
+        : Effect.gen(function* () {
+            const binaryPath = usePortableInstallation
+              ? ((yield* resolvePortableExecutable())?.executablePath ?? null)
+              : effectiveConfig.binaryPath;
+            if (binaryPath === null) {
+              return yield* snapshot.getSnapshot;
+            }
+            const [machineSnapshot, skills] = yield* Effect.all([
+              snapshot.getSnapshot,
+              probeSkills({
+                binaryPath,
+                homePath: effectiveConfig.homePath,
+                launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+                cwd,
+                environment: processEnv,
+              }).pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
+            ]);
+            return { ...machineSnapshot, skills };
+          }).pipe(
             Effect.mapError(
               (cause) =>
                 new ProviderDriverError({
@@ -449,8 +575,11 @@ export const CodexDriver: ProviderDriver<
       resetCreditCoordinator
         .redeem(accountKey, (idempotencyKey) =>
           Effect.gen(function* () {
+            const binaryPath = usePortableInstallation
+              ? yield* resolvePortableBinaryPath("redeem-reset-credit")
+              : effectiveConfig.binaryPath;
             const { client } = yield* withCodexAppServerClient({
-              binaryPath: effectiveConfig.binaryPath,
+              binaryPath,
               homePath: effectiveConfig.homePath,
               launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
               cwd: process.cwd(),
@@ -549,6 +678,24 @@ export const CodexDriver: ProviderDriver<
         Effect.ignoreCause({ log: true }),
         Effect.forkScoped,
       );
+      if (usePortableInstallation) {
+        yield* installation.changes.pipe(
+          Stream.filter(
+            (installState) => installState.phase === "idle" || installState.phase === "succeeded",
+          ),
+          Stream.map((installState) => installState.executablePath),
+          Stream.changes,
+          Stream.drop(1),
+          Stream.runForEach(() =>
+            codexHelper.invalidateAll.pipe(
+              Effect.andThen(snapshot.refresh),
+              Effect.ignoreCause({ log: true }),
+            ),
+          ),
+          Effect.ignoreCause({ log: true }),
+          Effect.forkScoped,
+        );
+      }
     }
     return {
       instanceId,
