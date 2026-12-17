@@ -1002,7 +1002,8 @@ function mayStartSubagentFollowup(
   return (
     command.createdBy === "user" ||
     command.creationSource === "mcp" ||
-    command.usageLimitContinuationOfRunId !== undefined
+    command.usageLimitContinuationOfRunId !== undefined ||
+    command.accountRotationOfRunId !== undefined
   );
 }
 
@@ -8253,6 +8254,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.manualContinuationOfRunId,
       command.restartContinuationOfRunId,
       command.usageLimitContinuationOfRunId,
+      command.accountRotationOfRunId,
       command.steerFollowUpOfRunId,
       command.delegatedCompletion?.parentRunId,
       ...(command.dispatchMode.type === "steer_active" ||
@@ -8388,6 +8390,78 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? { limitRecovery: { ...recovery, requestId: command.commandId } }
               : {}),
           },
+        });
+        return;
+      }
+    }
+    if (command.accountRotationOfRunId !== undefined) {
+      const targetRunId = command.accountRotationOfRunId;
+      const run = projection.runs.find((candidate) => candidate.id === targetRunId);
+      const latestExecuted = latestExecutedRun(projection.runs);
+      const failure = latestRootProviderFailure(run ?? null, projection.turnItems);
+      const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const runBoundaryMs =
+        run === undefined ? 0 : DateTime.toEpochMillis(run.completedAt ?? run.requestedAt);
+      const sourceUserMessageIndex =
+        run === undefined
+          ? -1
+          : projection.messages.findIndex((message) => message.id === run.userMessageId);
+      const hasBlockingRun = projection.runs.some(
+        (candidate) =>
+          candidate.id !== targetRunId &&
+          (isLiveRun(candidate) ||
+            candidate.status === "queued" ||
+            (run !== undefined && !cancelledBeforeStart(candidate) && runRanAfter(candidate, run))),
+      );
+      const cancelledBeforeStartRunIds = new Set(
+        projection.runs.filter(cancelledBeforeStart).map((candidate) => candidate.id),
+      );
+      const hasNewerUserMessage =
+        run !== undefined &&
+        projection.messages.some((message, index) => {
+          if (message.role !== "user" || message.id === run.userMessageId) return false;
+          if (message.runId === run.id) {
+            return (
+              run.completedAt !== null &&
+              DateTime.toEpochMillis(message.createdAt) >= DateTime.toEpochMillis(run.completedAt)
+            );
+          }
+          if (message.runId !== null && cancelledBeforeStartRunIds.has(message.runId)) {
+            return DateTime.toEpochMillis(message.createdAt) > runBoundaryMs;
+          }
+          if (sourceUserMessageIndex !== -1) {
+            return index > sourceUserMessageIndex;
+          }
+          return DateTime.toEpochMillis(message.createdAt) >= runBoundaryMs;
+        });
+      if (
+        command.dispatchMode.type !== "start_immediately" ||
+        run === undefined ||
+        latestExecuted?.id !== targetRunId ||
+        run.status !== "failed" ||
+        failure?.class !== "usage_limit" ||
+        threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
+        hasBlockingRun ||
+        hasNewerUserMessage ||
+        projection.thread.archivedAt !== null ||
+        projection.thread.deletedAt !== null ||
+        projection.thread.settledOverride === "settled" ||
+        projection.runtimeRequests.some((request) => request.status === "pending") ||
+        (projection.thread.snoozedUntil != null &&
+          DateTime.toEpochMillis(projection.thread.snoozedUntil) > nowMs) ||
+        (yield* stopReachedRun(command, command.threadId, targetRunId))
+      ) {
+        // Preserve the current row so stale or superseded automatic rotations receive an
+        // accepted receipt without starting duplicate work or overwriting user actions.
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          occurredAt: now,
+          payload: projection.thread,
         });
         return;
       }
@@ -8723,6 +8797,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const continuedRunId =
       command.restartContinuationOfRunId ??
       command.usageLimitContinuationOfRunId ??
+      command.accountRotationOfRunId ??
       command.manualContinuationOfRunId;
     const outputSchema =
       command.outputSchema ??
@@ -9353,6 +9428,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(command.accountRotationOfRunId === undefined
+          ? {}
+          : { accountRotationOfRunId: command.accountRotationOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
@@ -9771,6 +9849,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(command.accountRotationOfRunId === undefined
+          ? {}
+          : { accountRotationOfRunId: command.accountRotationOfRunId }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
@@ -10639,6 +10720,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.usageLimitContinuationOfRunId === undefined
         ? {}
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+      ...(command.accountRotationOfRunId === undefined
+        ? {}
+        : { accountRotationOfRunId: command.accountRotationOfRunId }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...output,
@@ -11449,6 +11533,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (command.notification === undefined &&
         command.createdBy !== "user" &&
         command.usageLimitContinuationOfRunId === undefined &&
+        command.accountRotationOfRunId === undefined &&
         command.senderThreadId === child.id)
     )
       return;

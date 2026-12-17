@@ -8253,7 +8253,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8262,7 +8266,11 @@
           [
             "term",
             "select",
-            { "cr": "change requests", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "change requests",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -13394,7 +13402,17 @@
   "ec4bf0bce12d6b9c": "Linking...",
   "3e42814d5a07cf27": "Link",
   "2fa87a620c5db1e0": "Link pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " wants to merge into ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " wants to merge into ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Could not save maintainer access",
   "0132728080519974": [
     "Failed to copy ",
@@ -15067,7 +15085,14 @@
   "90084d8fffa782d8": "Linked by you",
   "d7ed527e069220cf": "Created from this thread",
   "8f6d43742110dd63": "Linked by the agent",
-  "a3d03da7c8b9912e": ["linked", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "linked",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Found in the stack",
   "edd5611a96a67013": "Dismissed",
   "3d6039f3e56f6448": "Waiting for host state",
@@ -15099,10 +15124,24 @@
   "5f029a6440de2840": "Linked items unavailable",
   "f4c3f09d10b451b3": "The thread's environment is not available.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " linked"], "other": [["count"], " linked"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " linked"],
+        "other": [["count"], " linked"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " open"], "other": [["count"], " open"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " open"],
+        "other": [["count"], " open"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
   "15a560968264b0ed": "Open",
@@ -15790,7 +15829,16 @@
   "e05df18a60c4310e": "Shared policy",
   "1a242d5421628927": "Controls whether background work may run after a subscribed interval fires.",
   "77fdf9a4e5c0285d": "Refresh remote branch status in the background.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "second", "other": "seconds" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "second",
+        "other": "seconds"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Provider health interval",
   "bae66b38e31db722": "Refresh provider availability, versions, and auth state. Model catalog updates follow Provider update checks.",
   "4105164e21ea3baf": "Host power monitor",
@@ -18875,6 +18923,8 @@
   "b30df6c651944a20": "Auto-settle merged threads",
   "0b9bf3c26e587da8": "Resume after usage limits",
   "f969738f6417c716": "Snooze until limits reset",
+  "ce0528bf38493c9c": "Auto-rotate accounts on usage limit",
+  "beb09fd4d001df89": "Account rotation pool",
   "d5110e041bd41b25": "Snooze options",
   "ce4c1599719b5fd0": "Word wrap",
   "50ae4184e50fc9f0": "Composer context",
@@ -19005,6 +19055,12 @@
   "487cb8e319034ca3": "Snooze",
   "537b13fd9a0e132a": "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
   "a2311e0445c5d648": "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
+  "93dac5f4fb608f78": "Automatically switch to another signed-in account of the same provider when a turn hits its usage limit.",
+  "722fd77191125378": "Leave all unchecked to rotate across every signed-in account of the same provider. Select specific accounts below to limit rotation.",
+  "11d6f14e4f963c66": "Rotate only among the selected accounts below when their usage limits are hit.",
+  "db7b018c39e5bf77": "Reset account rotation pool",
+  "510869e90a816159": "No enabled providers available.",
+  "c084561c0fd4af59": "(not signed in)",
   "c3f360650bc87130": "Auto-settle",
   "228fbe1ed8abbc08": "Settle a thread when its pull request merges. Closed pull requests still settle automatically.",
   "044afcb0ca6a65e0": "Reset auto-settle on merge to default",
@@ -20941,6 +20997,8 @@
   "f1057208d1899124": "snooze presets times later tonight tomorrow next week remind",
   "79cc709a153be9b7": "usage quota rate limit reset wake recover continue",
   "97159b8f9c3349a4": "usage quota rate limit reset recover continue",
+  "7117bfc015d095ab": "account rotation switch fallback quota rate limit multi-account pro",
+  "2b6616fc57920a60": "account rotation pool instances accounts antigravity providers",
   "cac7d70a0cd22347": "hide fold running monitoring threads inbox sidebar shelf",
   "743dda5e37bdd614": "beta folders project tree classic sidebar",
   "43eeee8c6cc810b8": "beta boring sidebar folder rows multiline branch pull request details",
@@ -23363,8 +23421,23 @@
   "a0a40e4f3b7652dd": [["label"], " entries"],
   "6bfbb7478e35f0f6": "dictionary",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" ", "via", " ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " ",
+        "via",
+        " ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Couldn't insert skill instructions. Choose a complete, readable local skill file.",
   "215ec8bfe5df602c": "Still inserting skill instructions into this message.",

@@ -8439,7 +8439,11 @@
           [
             "term",
             "select",
-            { "cr": "demande de modification", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "demande de modification",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8448,7 +8452,11 @@
           [
             "term",
             "select",
-            { "cr": "demandes de modification", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "demandes de modification",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -13681,7 +13689,17 @@
   "ec4bf0bce12d6b9c": "Association...",
   "3e42814d5a07cf27": "Associer",
   "2fa87a620c5db1e0": "Associer une pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " veut fusionner dans ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " veut fusionner dans ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Impossible d’enregistrer l’accès des mainteneurs",
   "0132728080519974": [
     "Impossible de copier le lien de la ",
@@ -15333,7 +15351,14 @@
   "90084d8fffa782d8": "Associée par vous",
   "d7ed527e069220cf": "Créée depuis ce fil",
   "8f6d43742110dd63": "Associée par l’agent",
-  "a3d03da7c8b9912e": ["associée", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "associée",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Trouvée dans la pile",
   "edd5611a96a67013": "Écartée",
   "3d6039f3e56f6448": "En attente de l’état de l’hôte",
@@ -15366,10 +15391,24 @@
   "5f029a6440de2840": "Éléments associés indisponibles",
   "f4c3f09d10b451b3": "L’environnement du fil n’est pas disponible.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " associée"], "other": [["count"], " associées"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " associée"],
+        "other": [["count"], " associées"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " ouverte"], "other": [["count"], " ouvertes"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " ouverte"],
+        "other": [["count"], " ouvertes"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Surveillance : l’agent se réveille quand les checks se terminent, que quelqu’un commente ou que la branche entre en conflit",
   "15a560968264b0ed": "Ouvrir",
@@ -16062,7 +16101,16 @@
   "e05df18a60c4310e": "Politique partagée",
   "1a242d5421628927": "Détermine si le travail en arrière-plan peut s’exécuter après le déclenchement d’un intervalle abonné.",
   "77fdf9a4e5c0285d": "Actualiser l’état des branches distantes en arrière-plan.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "seconde", "other": "secondes" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "seconde",
+        "other": "secondes"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalle de santé des fournisseurs",
   "bae66b38e31db722": "Actualise la disponibilité, les versions et l’état d’authentification des fournisseurs. Les mises à jour du catalogue de modèles suivent les vérifications de mise à jour des fournisseurs.",
   "4105164e21ea3baf": "Moniteur d’alimentation de l’hôte",
@@ -19195,6 +19243,8 @@
   "b30df6c651944a20": "Clore automatiquement les fils fusionnés",
   "0b9bf3c26e587da8": "Reprendre après les limites d’utilisation",
   "f969738f6417c716": "Reporter jusqu’à la réinitialisation des limites",
+  "ce0528bf38493c9c": "Auto-rotate accounts on usage limit",
+  "beb09fd4d001df89": "Account rotation pool",
   "d5110e041bd41b25": "Options de report",
   "ce4c1599719b5fd0": "Retour à la ligne",
   "50ae4184e50fc9f0": "Contexte de la zone de saisie",
@@ -19325,6 +19375,12 @@
   "487cb8e319034ca3": "Report",
   "537b13fd9a0e132a": "Reprend automatiquement les fils quand leurs limites d’utilisation sont réinitialisées. Vous pouvez annuler la reprise automatique dans chaque fil.",
   "a2311e0445c5d648": "Reporte les fils jusqu’à la réinitialisation de leurs limites d’utilisation. Activez la reprise automatique pour que l’agent continue après la réinitialisation.",
+  "93dac5f4fb608f78": "Automatically switch to another signed-in account of the same provider when a turn hits its usage limit.",
+  "722fd77191125378": "Leave all unchecked to rotate across every signed-in account of the same provider. Select specific accounts below to limit rotation.",
+  "11d6f14e4f963c66": "Rotate only among the selected accounts below when their usage limits are hit.",
+  "db7b018c39e5bf77": "Reset account rotation pool",
+  "510869e90a816159": "No enabled providers available.",
+  "c084561c0fd4af59": "(not signed in)",
   "c3f360650bc87130": "Clôture automatique",
   "228fbe1ed8abbc08": "Clôt un fil quand sa pull request est fusionnée. Les pull requests fermées sont toujours closes automatiquement.",
   "044afcb0ca6a65e0": "Réinitialiser la clôture automatique à la fusion à la valeur par défaut",
@@ -21317,6 +21373,8 @@
   "f1057208d1899124": "reporter préréglages heures plus tard ce soir demain semaine prochaine rappel",
   "79cc709a153be9b7": "utilisation quota limite de débit réinitialisation réveil récupérer continuer",
   "97159b8f9c3349a4": "utilisation quota limite de débit réinitialisation récupérer continuer",
+  "7117bfc015d095ab": "account rotation switch fallback quota rate limit multi-account pro",
+  "2b6616fc57920a60": "account rotation pool instances accounts antigravity providers",
   "cac7d70a0cd22347": "masquer regrouper en cours surveillance fils boîte de réception barre latérale étagère",
   "743dda5e37bdd614": "bêta dossiers arborescence de projets barre latérale classique",
   "43eeee8c6cc810b8": "bêta barre latérale classique lignes de dossier multiligne branche détails pull request",
@@ -23775,8 +23833,21 @@
   "a0a40e4f3b7652dd": ["Entrées du ", ["label"]],
   "6bfbb7478e35f0f6": "dictionnaire",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" via ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " via ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Impossible d'insérer les instructions de la compétence. Choisissez un fichier de compétence local complet et lisible.",
   "215ec8bfe5df602c": "Insertion des instructions de la compétence dans ce message en cours.",

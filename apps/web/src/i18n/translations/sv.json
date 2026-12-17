@@ -8330,7 +8330,11 @@
           [
             "term",
             "select",
-            { "cr": "ändringsbegäran", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "ändringsbegäran",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8339,7 +8343,11 @@
           [
             "term",
             "select",
-            { "cr": "ändringsbegäranden", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "ändringsbegäranden",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -13541,7 +13549,17 @@
   "ec4bf0bce12d6b9c": "Länkar...",
   "3e42814d5a07cf27": "Länka",
   "2fa87a620c5db1e0": "Länka pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " vill merga in i ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " vill merga in i ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Kunde inte spara underhållaråtkomst",
   "0132728080519974": [
     "Kunde inte kopiera länken till ",
@@ -15192,7 +15210,14 @@
   "90084d8fffa782d8": "Länkad av dig",
   "d7ed527e069220cf": "Skapad från den här tråden",
   "8f6d43742110dd63": "Länkad av agenten",
-  "a3d03da7c8b9912e": ["länkad", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "länkad",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Hittad i stacken",
   "edd5611a96a67013": "Avfärdad",
   "3d6039f3e56f6448": "Väntar på värdens status",
@@ -15224,10 +15249,24 @@
   "5f029a6440de2840": "Länkade objekt är inte tillgängliga",
   "f4c3f09d10b451b3": "Trådens miljö är inte tillgänglig.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " länkad"], "other": [["count"], " länkade"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " länkad"],
+        "other": [["count"], " länkade"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " öppen"], "other": [["count"], " öppna"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " öppen"],
+        "other": [["count"], " öppna"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Bevakar: agenten vaknar när kontrollerna är klara, någon kommenterar eller grenen får konflikter",
   "15a560968264b0ed": "Öppna",
@@ -15906,7 +15945,16 @@
   "e05df18a60c4310e": "Delad policy",
   "1a242d5421628927": "Styr om bakgrundsarbete får köras efter att ett prenumererat intervall har utlösts.",
   "77fdf9a4e5c0285d": "Uppdatera status för fjärrgrenar i bakgrunden.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "sekund", "other": "sekunder" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "sekund",
+        "other": "sekunder"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervall för leverantörshälsa",
   "bae66b38e31db722": "Uppdatera leverantörernas tillgänglighet, versioner och autentiseringsstatus. Uppdateringar av modellkatalogen följer leverantörens uppdateringskontroller.",
   "4105164e21ea3baf": "Strömövervakning av värd",
@@ -18989,6 +19037,8 @@
   "b30df6c651944a20": "Markera mergade trådar som klara automatiskt",
   "0b9bf3c26e587da8": "Återuppta efter användningsgränser",
   "f969738f6417c716": "Snooza tills gränserna återställs",
+  "ce0528bf38493c9c": "Auto-rotate accounts on usage limit",
+  "beb09fd4d001df89": "Account rotation pool",
   "d5110e041bd41b25": "Snooze-alternativ",
   "ce4c1599719b5fd0": "Radbrytning",
   "50ae4184e50fc9f0": "Kontext i inmatningsfältet",
@@ -19119,6 +19169,12 @@
   "487cb8e319034ca3": "Snooza",
   "537b13fd9a0e132a": "Återuppta trådar automatiskt när deras användningsgränser återställs. Du kan avbryta automatisk återupptagning i varje tråd.",
   "a2311e0445c5d648": "Snooza trådar tills deras användningsgränser återställs. Aktivera automatisk återupptagning för att fortsätta agenten efter återställningen.",
+  "93dac5f4fb608f78": "Automatically switch to another signed-in account of the same provider when a turn hits its usage limit.",
+  "722fd77191125378": "Leave all unchecked to rotate across every signed-in account of the same provider. Select specific accounts below to limit rotation.",
+  "11d6f14e4f963c66": "Rotate only among the selected accounts below when their usage limits are hit.",
+  "db7b018c39e5bf77": "Reset account rotation pool",
+  "510869e90a816159": "No enabled providers available.",
+  "c084561c0fd4af59": "(not signed in)",
   "c3f360650bc87130": "Markera som klar automatiskt",
   "228fbe1ed8abbc08": "Markera en tråd som klar när dess pull request mergas. Stängda pull requests markeras fortfarande som klara automatiskt.",
   "044afcb0ca6a65e0": "Återställ markera som klar automatiskt vid merge till standard",
@@ -21091,6 +21147,8 @@
   "f1057208d1899124": "snooza förval tider senare i kväll i morgon nästa vecka påminn snooze",
   "79cc709a153be9b7": "användning kvot hastighetsbegränsning återställning vakna återhämta fortsätt",
   "97159b8f9c3349a4": "användning kvot hastighetsbegränsning återställning återhämta fortsätt",
+  "7117bfc015d095ab": "account rotation switch fallback quota rate limit multi-account pro",
+  "2b6616fc57920a60": "account rotation pool instances accounts antigravity providers",
   "cac7d70a0cd22347": "dölj fäll ihop pågående bevakning trådar inkorg sidofält hylla",
   "743dda5e37bdd614": "beta mappar projektträd klassiskt sidofält",
   "43eeee8c6cc810b8": "beta enkelt sidofält mapprader flera rader gren pull request detaljer",
@@ -23504,8 +23562,21 @@
   "a0a40e4f3b7652dd": ["Poster i ", ["label"]],
   "6bfbb7478e35f0f6": "ordlistan",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" via ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " via ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Det gick inte att infoga färdighetens instruktioner. Välj en fullständig, läsbar lokal färdighetsfil.",
   "215ec8bfe5df602c": "Infogar fortfarande färdighetens instruktioner i det här meddelandet.",

@@ -8392,7 +8392,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitud de cambios", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "solicitud de cambios",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8401,7 +8405,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitudes de cambios", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "solicitudes de cambios",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -13605,7 +13613,17 @@
   "ec4bf0bce12d6b9c": "Vinculando...",
   "3e42814d5a07cf27": "Vincular",
   "2fa87a620c5db1e0": "Vincular pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " quiere fusionar en ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " quiere fusionar en ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "No se pudo guardar el acceso de los mantenedores",
   "0132728080519974": [
     "No se pudo copiar el enlace de la ",
@@ -15255,7 +15273,14 @@
   "90084d8fffa782d8": "Vinculada por ti",
   "d7ed527e069220cf": "Creada desde este hilo",
   "8f6d43742110dd63": "Vinculada por el agente",
-  "a3d03da7c8b9912e": ["vinculada", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "vinculada",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Encontrada en la pila",
   "edd5611a96a67013": "Descartada",
   "3d6039f3e56f6448": "Esperando el estado del host",
@@ -15288,10 +15313,24 @@
   "5f029a6440de2840": "Elementos vinculados no disponibles",
   "f4c3f09d10b451b3": "El entorno del hilo no está disponible.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " vinculada"], "other": [["count"], " vinculadas"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " vinculada"],
+        "other": [["count"], " vinculadas"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " abierta"], "other": [["count"], " abiertas"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " abierta"],
+        "other": [["count"], " abiertas"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Siguiendo: el agente se activa cuando terminan las comprobaciones, alguien comenta o la rama tiene conflictos",
   "15a560968264b0ed": "Abrir",
@@ -15981,7 +16020,16 @@
   "e05df18a60c4310e": "Política compartida",
   "1a242d5421628927": "Controla si el trabajo en segundo plano puede ejecutarse cuando vence un intervalo suscrito.",
   "77fdf9a4e5c0285d": "Actualiza en segundo plano el estado de las ramas remotas.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "segundo", "other": "segundos" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "segundo",
+        "other": "segundos"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalo de estado de los proveedores",
   "bae66b38e31db722": "Actualiza la disponibilidad, las versiones y el estado de autenticación de los proveedores. Las actualizaciones del catálogo de modelos siguen a las comprobaciones de actualización de proveedores.",
   "4105164e21ea3baf": "Monitor de energía del host",
@@ -19094,6 +19142,8 @@
   "b30df6c651944a20": "Resolver automáticamente los hilos fusionados",
   "0b9bf3c26e587da8": "Reanudar tras los límites de uso",
   "f969738f6417c716": "Posponer hasta que se restablezcan los límites",
+  "ce0528bf38493c9c": "Auto-rotate accounts on usage limit",
+  "beb09fd4d001df89": "Account rotation pool",
   "d5110e041bd41b25": "Opciones de posponer",
   "ce4c1599719b5fd0": "Ajuste de línea",
   "50ae4184e50fc9f0": "Contexto del cuadro de mensaje",
@@ -19224,6 +19274,12 @@
   "487cb8e319034ca3": "Posponer",
   "537b13fd9a0e132a": "Reanuda automáticamente los hilos cuando se restablecen sus límites de uso. Puedes cancelar la reanudación automática en cada hilo.",
   "a2311e0445c5d648": "Pospone los hilos hasta que se restablezcan sus límites de uso. Activa la reanudación automática para que el agente continúe tras el restablecimiento.",
+  "93dac5f4fb608f78": "Automatically switch to another signed-in account of the same provider when a turn hits its usage limit.",
+  "722fd77191125378": "Leave all unchecked to rotate across every signed-in account of the same provider. Select specific accounts below to limit rotation.",
+  "11d6f14e4f963c66": "Rotate only among the selected accounts below when their usage limits are hit.",
+  "db7b018c39e5bf77": "Reset account rotation pool",
+  "510869e90a816159": "No enabled providers available.",
+  "c084561c0fd4af59": "(not signed in)",
   "c3f360650bc87130": "Resolver automáticamente",
   "228fbe1ed8abbc08": "Resuelve un hilo cuando se fusiona su pull request. Las pull requests cerradas se siguen resolviendo automáticamente.",
   "044afcb0ca6a65e0": "Restablecer la resolución automática al fusionar al valor predeterminado",
@@ -21186,6 +21242,8 @@
   "f1057208d1899124": "posponer valores predefinidos horas más tarde esta noche mañana la próxima semana recordar",
   "79cc709a153be9b7": "uso cuota límite de uso restablecer reactivar recuperar continuar",
   "97159b8f9c3349a4": "uso cuota límite de uso restablecer recuperar continuar",
+  "7117bfc015d095ab": "account rotation switch fallback quota rate limit multi-account pro",
+  "2b6616fc57920a60": "account rotation pool instances accounts antigravity providers",
   "cac7d70a0cd22347": "ocultar agrupar en ejecución seguimiento hilos bandeja de entrada barra lateral estante en curso",
   "743dda5e37bdd614": "beta carpetas proyecto árbol barra lateral clásica",
   "43eeee8c6cc810b8": "beta barra lateral simple boring sidebar filas de carpetas multilínea rama pull request detalles",
@@ -23667,8 +23725,21 @@
   "a0a40e4f3b7652dd": ["Entradas del ", ["label"]],
   "6bfbb7478e35f0f6": "diccionario",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" a través de ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " a través de ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "No se pudieron insertar las instrucciones de la habilidad. Elige un archivo de habilidad local completo y legible.",
   "215ec8bfe5df602c": "Aún se están insertando las instrucciones de la habilidad en este mensaje.",

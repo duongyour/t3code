@@ -13037,9 +13037,15 @@
   "3e42814d5a07cf27": "リンク",
   "2fa87a620c5db1e0": "プルリクエストをリンク",
   "d623762e04508b76": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " が ",
-    { "i": 2, "v": "v" },
+    {
+      "i": 2,
+      "v": "v"
+    },
     " へのマージを希望しています"
   ],
   "0c29d9cc83d6b7a4": "メンテナーのアクセス設定を保存できませんでした",
@@ -14493,7 +14499,14 @@
   "90084d8fffa782d8": "あなたがリンク",
   "d7ed527e069220cf": "このスレッドから作成",
   "8f6d43742110dd63": "エージェントがリンク",
-  "a3d03da7c8b9912e": [{ "i": 1, "v": "v" }, " ", "にリンク"],
+  "a3d03da7c8b9912e": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ",
+    "にリンク"
+  ],
   "3b86a20ad2f01d95": "スタックで検出",
   "edd5611a96a67013": "除外済み",
   "3d6039f3e56f6448": "ホストの状態を待っています",
@@ -14525,8 +14538,24 @@
   "4b45e056cfaefaf6": "スレッドから除外",
   "5f029a6440de2840": "リンクされた項目を利用できません",
   "f4c3f09d10b451b3": "スレッドの環境を利用できません。",
-  "d2645d42c8609ac7": [["count", "plural", { "other": [["count"], " 件リンク済み"] }]],
-  "5b244ccb8a5d771e": [["count", "plural", { "other": [["count"], " 件オープン"] }]],
+  "d2645d42c8609ac7": [
+    [
+      "count",
+      "plural",
+      {
+        "other": [["count"], " 件リンク済み"]
+      }
+    ]
+  ],
+  "5b244ccb8a5d771e": [
+    [
+      "count",
+      "plural",
+      {
+        "other": [["count"], " 件オープン"]
+      }
+    ]
+  ],
   "106c1bf3308a8c33": "監視中: チェックの完了、コメントの追加、ブランチの競合が発生するとエージェントが起動します",
   "15a560968264b0ed": "開く",
   "a4e0e1e0bad3dcd8": "リンクされたプルリクエストはありません",
@@ -15177,7 +15206,15 @@
   "e05df18a60c4310e": "共有ポリシー",
   "1a242d5421628927": "購読した間隔が経過した後に、バックグラウンド作業を実行してよいかを制御します。",
   "77fdf9a4e5c0285d": "リモートブランチの状態をバックグラウンドで更新します。",
-  "f611fca39aa67e8f": [["count", "plural", { "other": "秒" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "other": "秒"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "プロバイダーの状態確認の間隔",
   "bae66b38e31db722": "プロバイダーの利用可否、バージョン、認証状態を更新します。モデルカタログの更新はプロバイダーの更新確認に従います。",
   "4105164e21ea3baf": "ホストの電源モニター",
@@ -18212,6 +18249,8 @@
   "b30df6c651944a20": "マージされたスレッドを自動的に対応済みにする",
   "0b9bf3c26e587da8": "使用量の上限後に再開",
   "f969738f6417c716": "上限がリセットされるまでスヌーズ",
+  "ce0528bf38493c9c": "Auto-rotate accounts on usage limit",
+  "beb09fd4d001df89": "Account rotation pool",
   "d5110e041bd41b25": "スヌーズのオプション",
   "ce4c1599719b5fd0": "折り返し",
   "50ae4184e50fc9f0": "入力欄のコンテキスト",
@@ -18342,6 +18381,12 @@
   "487cb8e319034ca3": "スヌーズ",
   "537b13fd9a0e132a": "使用量の上限がリセットされたら、スレッドを自動的に再開します。自動再開は各スレッドでキャンセルできます。",
   "a2311e0445c5d648": "使用量の上限がリセットされるまでスレッドをスヌーズします。リセット後にエージェントを続行するには、自動再開を有効にしてください。",
+  "93dac5f4fb608f78": "Automatically switch to another signed-in account of the same provider when a turn hits its usage limit.",
+  "722fd77191125378": "Leave all unchecked to rotate across every signed-in account of the same provider. Select specific accounts below to limit rotation.",
+  "11d6f14e4f963c66": "Rotate only among the selected accounts below when their usage limits are hit.",
+  "db7b018c39e5bf77": "Reset account rotation pool",
+  "510869e90a816159": "No enabled providers available.",
+  "c084561c0fd4af59": "(not signed in)",
   "c3f360650bc87130": "自動で対応済みにする",
   "228fbe1ed8abbc08": "プルリクエストがマージされたらスレッドを対応済みにします。クローズされたプルリクエストは引き続き自動的に対応済みになります。",
   "044afcb0ca6a65e0": "「マージ時に自動で対応済みにする」をデフォルトにリセット",
@@ -20300,6 +20345,8 @@
   "f1057208d1899124": "スヌーズ プリセット 時刻 後で 今夜 明日 来週 リマインド snooze",
   "79cc709a153be9b7": "使用量 クォータ レート制限 リセット 再開 復旧 続行 usage limit",
   "97159b8f9c3349a4": "使用量 クォータ レート制限 リセット 復旧 続行 usage limit",
+  "7117bfc015d095ab": "account rotation switch fallback quota rate limit multi-account pro",
+  "2b6616fc57920a60": "account rotation pool instances accounts antigravity providers",
   "cac7d70a0cd22347": "非表示 折りたたみ 実行中 監視中 スレッド 受信トレイ サイドバー 棚 作業中 working",
   "743dda5e37bdd614": "ベータ フォルダー プロジェクト ツリー クラシック サイドバー beta folders",
   "43eeee8c6cc810b8": "ベータ シンプルなサイドバー フォルダー 行 複数行 ブランチ プルリクエスト 詳細 beta boring sidebar",
@@ -22496,10 +22543,22 @@
   "99787fcc8906b220": "絵文字",
   "9f218771174cc38d": "モノグラム",
   "d181b3bad4079daa": [
-    ["count", "plural", { "other": [["count"], " 件の T3 フィードバックを作成しました"] }]
+    [
+      "count",
+      "plural",
+      {
+        "other": [["count"], " 件の T3 フィードバックを作成しました"]
+      }
+    ]
   ],
   "e7c9da1231bedb7a": [
-    ["count", "plural", { "other": [["count"], " 件の T3 フィードバックの作成を試みました"] }]
+    [
+      "count",
+      "plural",
+      {
+        "other": [["count"], " 件の T3 フィードバックの作成を試みました"]
+      }
+    ]
   ],
   "99d5c1ebf7b55fa5": [
     [
@@ -22516,10 +22575,22 @@
     ]
   ],
   "7691b8f075264bbf": [
-    ["count", "plural", { "other": ["T3 ツールを ", ["count"], " 回検索しました"] }]
+    [
+      "count",
+      "plural",
+      {
+        "other": ["T3 ツールを ", ["count"], " 回検索しました"]
+      }
+    ]
   ],
   "8da6d26f2524bdc3": [
-    ["count", "plural", { "other": ["T3 ツールの検索を ", ["count"], " 回試みました"] }]
+    [
+      "count",
+      "plural",
+      {
+        "other": ["T3 ツールの検索を ", ["count"], " 回試みました"]
+      }
+    ]
   ],
   "0bbbf11cb77ddc50": [
     [
@@ -22594,8 +22665,22 @@
   "a0a40e4f3b7652dd": [["label"], "の項目"],
   "6bfbb7478e35f0f6": "辞書",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" (", { "i": 3, "v": "v" }, " 経由)"] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " (",
+        {
+          "i": 3,
+          "v": "v"
+        },
+        " 経由)"
+      ]
+    }
   ],
   "1d39176684bf17b3": "スキルの指示を挿入できませんでした。読み取り可能な完全なローカルスキルファイルを選択してください。",
   "215ec8bfe5df602c": "スキルの指示をまだこのメッセージに挿入しています。",

@@ -642,7 +642,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           const run = item.runId === null ? undefined : runsById.get(item.runId);
           if (!run) return [message];
           const usageLimitResume =
-            run.usageLimitContinuationOfRunId !== undefined &&
+            (run.usageLimitContinuationOfRunId !== undefined ||
+              run.accountRotationOfRunId !== undefined) &&
             item.type === "user_message" &&
             item.messageId === run.userMessageId;
           return [

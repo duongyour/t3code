@@ -549,6 +549,18 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
+    id: "account-rotation-enabled",
+    title: msg("Auto-rotate accounts on usage limit"),
+    to: "/settings/threads",
+    searchTerms: [msg("account rotation switch fallback quota rate limit multi-account pro")],
+  },
+  {
+    id: "account-rotation-instances",
+    title: msg("Account rotation pool"),
+    to: "/settings/threads",
+    searchTerms: [msg("account rotation pool instances accounts antigravity providers")],
+  },
+  {
     id: "working-shelf",
     title: msg("Working section"),
     to: "/settings/general",

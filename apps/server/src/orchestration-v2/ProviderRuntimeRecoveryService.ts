@@ -608,7 +608,11 @@ export const make = Effect.gen(function* () {
         });
       }
       const unsentResumeRunIds = runs.flatMap((run) =>
-        run.startedAt === null && run.usageLimitContinuationOfRunId !== undefined ? [run.id] : [],
+        run.startedAt === null &&
+        (run.usageLimitContinuationOfRunId !== undefined ||
+          run.accountRotationOfRunId !== undefined)
+          ? [run.id]
+          : [],
       );
       const limitRecovery = projection.thread.limitRecovery;
       // The unsent resume spent the worker's request id, so a fresh one lets it send again. An

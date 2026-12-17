@@ -19,6 +19,7 @@ import {
   type IdleCompactionMode,
   globalIdleCompaction,
   ProviderDriverKind,
+  PROVIDER_DISPLAY_NAMES,
   type ProviderInstanceId,
   type SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
@@ -101,6 +102,7 @@ import {
 } from "../../state/environments";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -554,6 +556,10 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.snoozeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads
       ? [gt`Snooze until limits reset`]
       : []),
+    ...(settings.accountRotationEnabled !== DEFAULT_UNIFIED_SETTINGS.accountRotationEnabled
+      ? [gt`Auto-rotate accounts on usage limit`]
+      : []),
+    ...(settings.accountRotationInstanceIds.length > 0 ? [gt`Account rotation pool`] : []),
     ...(!sameSnoozePresets(settings.snoozePresets, DEFAULT_UNIFIED_SETTINGS.snoozePresets)
       ? [gt`Snooze options`]
       : []),
@@ -749,6 +755,8 @@ export function useSettingsRestore(onRestored?: () => void) {
       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
       autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
       snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
+      accountRotationEnabled: DEFAULT_UNIFIED_SETTINGS.accountRotationEnabled,
+      accountRotationInstanceIds: DEFAULT_UNIFIED_SETTINGS.accountRotationInstanceIds,
       snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
       responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
       enableProviderUpdateChecks: DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks,
@@ -2044,6 +2052,10 @@ export function ThreadsSettingsPanel() {
     (environment?.serverConfig
       ? providersByEnvironment.get(environment.environmentId)
       : undefined) ?? EMPTY_SERVER_PROVIDERS;
+  const rotatableProviders = serverProviders.filter(
+    (provider) =>
+      provider.enabled && provider.installed && provider.supportsTextGeneration !== false,
+  );
   const supportsAutoSettlementScope = connectedEnvironments.every(
     (target) => target.serverConfig?.environment.capabilities.threadAutoSettlementScope === true,
   );
@@ -2192,6 +2204,82 @@ export function ThreadsSettingsPanel() {
             />
           }
         />
+        <SettingsRow
+          serverScoped
+          {...setting("account-rotation-enabled")}
+          description={gt`Automatically switch to another signed-in account of the same provider when a turn hits its usage limit.`}
+          settingKeys={["accountRotationEnabled"]}
+          control={
+            <ScopedSwitch
+              settingKeys={["accountRotationEnabled"]}
+              checked={settings.accountRotationEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ accountRotationEnabled: Boolean(checked) })
+              }
+              aria-label={gt`Auto-rotate accounts on usage limit`}
+            />
+          }
+        />
+        <SettingsRow
+          serverScoped
+          {...setting("account-rotation-instances")}
+          description={
+            settings.accountRotationInstanceIds.length === 0
+              ? gt`Leave all unchecked to rotate across every signed-in account of the same provider. Select specific accounts below to limit rotation.`
+              : gt`Rotate only among the selected accounts below when their usage limits are hit.`
+          }
+          settingKeys={["accountRotationInstanceIds"]}
+          resetAction={
+            settings.accountRotationInstanceIds.length > 0 ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset account rotation pool`}
+                onClick={() => updateSettings({ accountRotationInstanceIds: [] })}
+              />
+            ) : null
+          }
+        >
+          {rotatableProviders.length === 0 ? (
+            <p className="pb-2 text-xs text-muted-foreground">
+              {gt`No enabled providers available.`}
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-2 pb-2">
+              {rotatableProviders.map((provider) => {
+                const selected = settings.accountRotationInstanceIds.includes(provider.instanceId);
+                const label =
+                  provider.displayName ??
+                  PROVIDER_DISPLAY_NAMES[provider.driver] ??
+                  provider.instanceId;
+                const email = provider.auth.email?.trim();
+                return (
+                  <label
+                    key={provider.instanceId}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-background/50 px-2.5 py-1.5 text-xs transition-colors hover:bg-muted/40"
+                  >
+                    <Checkbox
+                      checked={selected}
+                      onCheckedChange={(checked) => {
+                        const isChecked = checked === true;
+                        const current = settings.accountRotationInstanceIds;
+                        const next = isChecked
+                          ? current.includes(provider.instanceId)
+                            ? current
+                            : [...current, provider.instanceId]
+                          : current.filter((id) => id !== provider.instanceId);
+                        updateSettings({ accountRotationInstanceIds: next });
+                      }}
+                    />
+                    <span className="font-medium text-foreground">{label}</span>
+                    {email ? <span className="text-muted-foreground">{email}</span> : null}
+                    {provider.auth.status !== "authenticated" ? (
+                      <span className="text-muted-foreground">{gt`(not signed in)`}</span>
+                    ) : null}
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </SettingsRow>
       </SettingsSection>
 
       {hasServerTargets ? (
