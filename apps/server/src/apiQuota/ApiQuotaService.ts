@@ -64,6 +64,12 @@ interface MinuteEntry {
   readonly requests: number;
 }
 
+export interface QuotaUsageScope {
+  readonly tier: ApiQuotaTier;
+  readonly provider: string;
+  readonly modelKey: string;
+}
+
 export interface ApiQuotaRotationStatus {
   readonly managed: boolean;
   readonly exhausted: boolean;
@@ -170,6 +176,10 @@ export class ApiQuotaService extends Context.Service<
       readonly nowMs?: number;
     }) => Effect.Effect<void>;
     readonly clearInstanceCooldown: (instanceId: string) => Effect.Effect<void>;
+    readonly getUsageScope: (
+      instanceId: string,
+      model: string,
+    ) => Effect.Effect<QuotaUsageScope | null>;
     readonly getRotationStatus: (input: {
       readonly instanceId: string;
       readonly model: string;
@@ -458,6 +468,14 @@ const make = Effect.gen(function* () {
   });
 
   return ApiQuotaService.of({
+    getUsageScope: Effect.fn("ApiQuotaService.getUsageScope")((instanceId, model) =>
+      Effect.sync(() => {
+        const tier = tierCache.get(instanceId);
+        if (tier === undefined) return null;
+        const modelKey = normalizeApiQuotaModelKey(model);
+        return { tier, provider: resolveUsageProvider(tier, model, modelKey), modelKey };
+      }),
+    ),
     getSnapshot: buildSnapshot,
     updateLimit: Effect.fn("ApiQuotaService.updateLimit")(function* (input) {
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);

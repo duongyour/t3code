@@ -1607,6 +1607,37 @@ function timelineItemsWithinBudget(
     : { items, start: 0 };
 }
 
+// Reconstruct the retry id after restart. Only a recorded rejection permits a new id.
+export const resolveCompletionDelivery = Effect.fn(
+  "OrchestratorMcpService.resolveCompletionDelivery",
+)(function* (
+  batchId: string,
+  sender: ThreadId,
+  read: ThreadManagementService.ThreadManagementServiceShape["getCommandReceipt"],
+) {
+  const mergeCommandId = CommandId.make(`notify-done-merge:${batchId}`);
+  const merge = yield* read(mergeCommandId);
+  if (Option.isSome(merge)) {
+    if (merge.value.threadId !== sender) return { state: "conflict" } as const;
+    if (merge.value.status === "accepted") return { state: "delivered" } as const;
+  }
+  for (let generation = 0; ; generation++) {
+    const commandId = CommandId.make(
+      generation === 0 ? `notify-done:${batchId}` : `notify-done-retry:${generation}:${batchId}`,
+    );
+    const receipt = yield* read(commandId);
+    if (Option.isNone(receipt)) {
+      return {
+        state: "pending",
+        commandId,
+        mergeCommandId: Option.isNone(merge) ? mergeCommandId : null,
+      } as const;
+    }
+    if (receipt.value.threadId !== sender) return { state: "conflict" } as const;
+    if (receipt.value.status === "accepted") return { state: "delivered" } as const;
+  }
+});
+
 const make = Effect.gen(function* () {
   const observe = yield* HistoryReads.HistoryReads;
   const random = yield* SecureRandom.SecureRandom;
@@ -1721,11 +1752,27 @@ const make = Effect.gen(function* () {
   setCompletionNotificationDispatcher((notification) => {
     if (deliveredBatchIds.has(notification.batchId)) return;
     markPendingDeliveryRuns(notification.senderThreadId, notification.reports, true);
-    const commandId = CommandId.make(`notify-done:${notification.batchId}`);
+    const finishDelivery = () => {
+      markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
+      recordDeliveredBatchId(
+        notification.batchId,
+        notification.senderThreadId,
+        notification.reports,
+      );
+      markBatchDelivered(notification.batchId);
+      return null;
+    };
     const messageId = MessageId.make(`notify-done:${notification.batchId}`);
     const retryDelaysLast = retryDelaysMs[retryDelaysMs.length - 1]!;
     let deadlineMs =
       notification.createdAtMs > 0 ? notification.createdAtMs + maxBatchRetryTtlMs : 0;
+
+    const retryDelay = Effect.fn("OrchestratorMcpService.retryDelay")(function* (attempt: number) {
+      const remainingMs = deadlineMs - DateTime.toEpochMillis(yield* DateTime.now);
+      if (remainingMs > 0) return Math.min(retryDelaysMs[attempt] ?? retryDelaysLast, remainingMs);
+      markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
+      return null;
+    });
 
     // #17: Hold senderDispatchChains only for a single attempt so a failing batch never blocks
     // later batches (including immediate reports) during retry backoff.
@@ -1759,16 +1806,23 @@ const make = Effect.gen(function* () {
                 report.forcedByCaller ||
                 latestSettings?.notifySenderOnDoneByThread[report.targetThreadId] !== false,
             );
-            if (allowedReports.length === 0) {
-              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
-              recordDeliveredBatchId(
-                notification.batchId,
-                notification.senderThreadId,
-                notification.reports,
-              );
-              markBatchDelivered(notification.batchId);
-              return null;
-            }
+            if (allowedReports.length === 0) return finishDelivery();
+            const delivery = yield* resolveCompletionDelivery(
+              notification.batchId,
+              notification.senderThreadId,
+              threadManagement.getCommandReceipt,
+            ).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Cannot check completion receipts", {
+                  batchId: notification.batchId,
+                  cause,
+                }).pipe(Effect.as(null)),
+              ),
+            );
+            if (delivery === null || delivery.state === "conflict")
+              return yield* retryDelay(attempt);
+            if (delivery.state === "delivered") return finishDelivery();
+            const { commandId, mergeCommandId } = delivery;
             const enrichedReports = yield* Effect.forEach(allowedReports, (report) => {
               if (report.finalMessage !== null && report.finalMessage.trim().length > 0) {
                 return Effect.succeed(report);
@@ -1836,32 +1890,7 @@ const make = Effect.gen(function* () {
                 }),
               );
             });
-            const mergeCommandId = CommandId.make(`notify-done-merge:${notification.batchId}`);
-            const alreadyAccepted = Option.isSome(sqlOpt)
-              ? yield* sqlOpt.value<{ readonly ok: number }>`
-                  SELECT 1 AS ok
-                  FROM orchestration_command_receipts
-                  WHERE command_id IN (${commandId}, ${mergeCommandId})
-                    AND aggregate_kind = 'thread'
-                    AND aggregate_id = ${notification.senderThreadId}
-                    AND status = 'accepted'
-                  LIMIT 1
-                `.pipe(
-                  Effect.map((rows) => rows.length > 0),
-                  Effect.orElseSucceed(() => false),
-                )
-              : false;
-            if (alreadyAccepted) {
-              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
-              recordDeliveredBatchId(
-                notification.batchId,
-                notification.senderThreadId,
-                notification.reports,
-              );
-              markBatchDelivered(notification.batchId);
-              return null;
-            }
-            if (Option.isSome(orchestratorOpt)) {
+            if (mergeCommandId !== null && Option.isSome(orchestratorOpt)) {
               const orchestrator = orchestratorOpt.value;
               const senderRecords = yield* threadManagement
                 .getThreadRecords(notification.senderThreadId, ["runs", "messages"], {
@@ -1895,7 +1924,7 @@ const make = Effect.gen(function* () {
                   const merged = yield* orchestrator
                     .dispatch({
                       type: "queued-run.edit",
-                      commandId: CommandId.make(`notify-done-merge:${notification.batchId}`),
+                      commandId: mergeCommandId,
                       threadId: notification.senderThreadId,
                       runId: queuedNotifyRun.id,
                       text: mergedText,
@@ -1904,20 +1933,9 @@ const make = Effect.gen(function* () {
                       Effect.as(true),
                       Effect.orElseSucceed(() => false),
                     );
-                  if (merged) {
-                    markPendingDeliveryRuns(
-                      notification.senderThreadId,
-                      notification.reports,
-                      false,
-                    );
-                    recordDeliveredBatchId(
-                      notification.batchId,
-                      notification.senderThreadId,
-                      notification.reports,
-                    );
-                    markBatchDelivered(notification.batchId);
-                    return null;
-                  }
+                  // A lost response may follow a committed edit. Recheck before falling back to send.
+                  if (!merged) return yield* retryDelay(attempt);
+                  return finishDelivery();
                 }
               }
             }
@@ -1945,22 +1963,8 @@ const make = Effect.gen(function* () {
                   }).pipe(Effect.as(false)),
                 ),
               );
-            if (sent) {
-              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
-              recordDeliveredBatchId(
-                notification.batchId,
-                notification.senderThreadId,
-                notification.reports,
-              );
-              markBatchDelivered(notification.batchId);
-              return null;
-            }
-            const remainingMs = deadlineMs - DateTime.toEpochMillis(yield* DateTime.now);
-            if (remainingMs > 0) {
-              return Math.min(retryDelaysMs[attempt] ?? retryDelaysLast, remainingMs);
-            }
-            markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
-            return null;
+            if (sent) return finishDelivery();
+            return yield* retryDelay(attempt);
           }),
         );
       const attemptPromise = previousDispatch.then(runAttempt, runAttempt);

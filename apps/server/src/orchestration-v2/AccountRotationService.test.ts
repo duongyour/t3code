@@ -1,4 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ApiQuotaService from "../apiQuota/ApiQuotaService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
@@ -473,6 +476,87 @@ describe("AccountRotationService unit behavior", () => {
       });
       assert.equal(planCooldown.nextInstanceId, PRO_3);
     }).pipe(Effect.provide(layerAccountRotationUnit())),
+  );
+
+  it.effect(
+    "resets only the matching quota sources across accounts, including shared pools and RAM-only limits",
+    () =>
+      Effect.gen(function* () {
+        const rotation = yield* AccountRotationService.AccountRotationService;
+        const quota = yield* ApiQuotaService.ApiQuotaService;
+        const providers = [makeProvider(PRO_1), makeProvider(PRO_2), makeProvider(PRO_3)];
+        const next = (model: string) => {
+          const failedRun = makeRun({ id: "run:quota", ordinal: 1, instanceId: PRO_1, model });
+          return rotation
+            .planRotation({
+              threadId: ThreadId.make("thread:quota-reset"),
+              failedRun,
+              failure: { class: "usage_limit", resetAt: null },
+              runs: [failedRun],
+              providers,
+              settings: makeRotationSettings(),
+              nowMs: BASE_MS + 1000,
+            })
+            .pipe(Effect.map((plan) => plan.nextInstanceId));
+        };
+        for (const instanceId of [PRO_2, PRO_3]) {
+          yield* quota.updateLimit({ action: "set-tier", instanceId, tier: "free" });
+          for (const model of [`anthropic/${CLAUDE_MODEL}`, `google/${GEMINI_MODEL}`]) {
+            yield* rotation.recordUsageLimitFailure({
+              instanceId,
+              driver: ANTIGRAVITY_DRIVER,
+              model,
+              resetAt: null,
+              nowMs: BASE_MS,
+            });
+          }
+        }
+        yield* rotation.recordUsageLimitFailure({
+          instanceId: PRO_2,
+          driver: ANTIGRAVITY_DRIVER,
+          model: `alt/${CLAUDE_MODEL}`,
+          resetAt: null,
+          nowMs: BASE_MS,
+        });
+        assert.isNull(yield* next(CLAUDE_MODEL));
+        yield* rotation.clearQuotaCooldowns({
+          action: "reset",
+          provider: "anthropic",
+          tier: "paid",
+        });
+        assert.isNull(yield* next(CLAUDE_MODEL));
+        yield* rotation.clearQuotaCooldowns({
+          action: "reset",
+          provider: "anthropic",
+          tier: "free",
+        });
+        assert.equal(yield* next(CLAUDE_MODEL), PRO_3);
+        assert.isNull(yield* next(GEMINI_MODEL));
+        yield* rotation.clearQuotaCooldowns({
+          action: "reset",
+          instanceId: PRO_2,
+          provider: "alt",
+          modelKey: CLAUDE_MODEL,
+        });
+        assert.equal(yield* next(CLAUDE_MODEL), PRO_2);
+        yield* rotation.clearQuotaCooldowns({
+          action: "reset",
+          provider: "google",
+          modelKey: GEMINI_MODEL,
+        });
+        assert.equal(yield* next(GEMINI_MODEL), PRO_2);
+      }).pipe(
+        Effect.provide(
+          layerAccountRotationUnit().pipe(
+            Layer.provideMerge(
+              ApiQuotaService.layer.pipe(
+                Layer.provide(SqlitePersistence.layerMemory),
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
+          ),
+        ),
+      ),
   );
 
   it.effect("stops infinite loops across a rotation chain even if earlier cooldowns expire", () =>

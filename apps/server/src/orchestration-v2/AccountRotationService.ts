@@ -1,5 +1,7 @@
 import {
   DEFAULT_MODEL_BY_PROVIDER,
+  normalizeApiQuotaModelKey,
+  type ApiQuotaUpdateUsageInput,
   resolveProjectProviderInstanceEnabled,
   type ModelSelection,
   type OrchestrationV2ProviderFailure,
@@ -44,13 +46,16 @@ export const DEFAULT_USAGE_LIMIT_COOLDOWN_MS = 5 * 60_000;
 /** Proactively rotate before starting a new turn once an account reaches 95% used (<= 5% left). */
 export const PRE_TURN_ROTATION_REMAINING_THRESHOLD = 5;
 
+type QuotaReset = Extract<ApiQuotaUpdateUsageInput, { action: "reset" }>;
+
 interface CooldownRecord {
+  readonly scope: ApiQuotaService.QuotaUsageScope | null;
   readonly untilMs: number;
   readonly knownResetAtMs: number | null;
 }
 
 interface RotationState {
-  readonly cooldowns: Map<string, CooldownRecord>;
+  readonly cooldowns: Map<string, ReadonlyArray<CooldownRecord>>;
   readonly cycleAnchorsByThread: Map<ThreadId, RunId>;
 }
 
@@ -81,6 +86,20 @@ export interface PlanRotationInput {
 
 function cooldownKey(instanceId: ProviderInstanceId, poolKey: string): string {
   return `${instanceId}\0${poolKey}`;
+}
+
+function poolCooldown(state: RotationState, key: string) {
+  const records = state.cooldowns.get(key);
+  if (!records?.length) return undefined;
+  let untilMs = 0;
+  let knownResetAtMs: number | null = null;
+  for (const record of records) {
+    untilMs = Math.max(untilMs, record.untilMs);
+    if (record.knownResetAtMs !== null) {
+      knownResetAtMs = Math.max(knownResetAtMs ?? 0, record.knownResetAtMs);
+    }
+  }
+  return { untilMs, knownResetAtMs };
 }
 
 export function resolvePoolKey(
@@ -378,6 +397,7 @@ export class AccountRotationService extends Context.Service<
       readonly resetAt: string | null | undefined;
       readonly nowMs: number;
     }) => Effect.Effect<void>;
+    readonly clearQuotaCooldowns: (input: QuotaReset) => Effect.Effect<void>;
     readonly clearCooldown: (
       instanceId: ProviderInstanceId,
       options?: { readonly clearApiQuota?: boolean; readonly poolKey?: string },
@@ -434,44 +454,68 @@ export class AccountRotationService extends Context.Service<
           const key = cooldownKey(input.instanceId, poolKey);
           const knownReset = parseFutureMs(input.resetAt, input.nowMs);
           const untilMs = knownReset ?? input.nowMs + DEFAULT_USAGE_LIMIT_COOLDOWN_MS;
+          // A pool can be shared by several providers or models. Keep each source until
+          // expiry so resetting one quota cannot unlock another, even without a resetAt.
+          const scope = Option.isSome(apiQuotaOption)
+            ? yield* apiQuotaOption.value.getUsageScope(input.instanceId, input.model)
+            : null;
           yield* Ref.update(stateRef, (state) => {
-            const nextCooldowns = new Map<string, CooldownRecord>();
-            for (const [entryKey, record] of state.cooldowns) {
-              if (record.untilMs > input.nowMs) {
-                nextCooldowns.set(entryKey, record);
-              }
+            const cooldowns: RotationState["cooldowns"] = new Map();
+            for (const [entryKey, records] of state.cooldowns) {
+              const active = records.filter((record) => record.untilMs > input.nowMs);
+              if (active.length) cooldowns.set(entryKey, active);
             }
-            const previous = nextCooldowns.get(key);
-            const nextKnownReset =
-              knownReset !== null
-                ? Math.max(previous?.knownResetAtMs ?? 0, knownReset)
-                : (previous?.knownResetAtMs ?? null);
-            nextCooldowns.set(key, {
-              untilMs: Math.max(previous?.untilMs ?? 0, untilMs),
-              knownResetAtMs:
-                nextKnownReset !== null && nextKnownReset > input.nowMs ? nextKnownReset : null,
-            });
-            return { ...state, cooldowns: nextCooldowns };
+            const records = cooldowns.get(key) ?? [];
+            const previous = records.find(
+              (record) =>
+                record.scope?.tier === scope?.tier &&
+                record.scope?.provider === scope?.provider &&
+                record.scope?.modelKey === scope?.modelKey,
+            );
+            const knownResetAtMs = Math.max(previous?.knownResetAtMs ?? 0, knownReset ?? 0);
+            cooldowns.set(key, [
+              ...records.filter((record) => record !== previous),
+              {
+                scope,
+                untilMs: Math.max(previous?.untilMs ?? 0, untilMs),
+                knownResetAtMs: knownResetAtMs > input.nowMs ? knownResetAtMs : null,
+              },
+            ]);
+            return { ...state, cooldowns };
           });
-          // Only persist cooldowns to ApiQuotaService when this instance is managed there
-          // so non-API-quota accounts don't leak synthetic 5m resets or survive clearCooldown.
-          if (Option.isSome(apiQuotaOption) && knownReset !== null) {
-            const status = yield* apiQuotaOption.value.getRotationStatus({
+          if (scope !== null && Option.isSome(apiQuotaOption) && knownReset !== null) {
+            yield* apiQuotaOption.value.recordRateLimitCooldown({
               instanceId: input.instanceId,
               model: input.model,
+              resetAtMs: knownReset,
               nowMs: input.nowMs,
             });
-            if (status.managed) {
-              yield* apiQuotaOption.value.recordRateLimitCooldown({
-                instanceId: input.instanceId,
-                model: input.model,
-                resetAtMs: knownReset,
-                nowMs: input.nowMs,
-              });
-            }
           }
         },
       );
+
+      const clearQuotaCooldowns = Effect.fnUntraced(function* (input: QuotaReset) {
+        const provider = input.provider?.trim().toLowerCase();
+        const modelKey =
+          input.modelKey === undefined ? undefined : normalizeApiQuotaModelKey(input.modelKey);
+        yield* Ref.update(stateRef, (state) => {
+          const cooldowns = new Map(state.cooldowns);
+          for (const [key, records] of cooldowns) {
+            if (input.instanceId !== undefined && !key.startsWith(`${input.instanceId}\0`))
+              continue;
+            const remaining = records.filter(
+              ({ scope }) =>
+                scope === null ||
+                (input.tier !== undefined && scope.tier !== input.tier) ||
+                (provider !== undefined && scope.provider !== provider) ||
+                (modelKey !== undefined && scope.modelKey !== modelKey),
+            );
+            if (remaining.length) cooldowns.set(key, remaining);
+            else cooldowns.delete(key);
+          }
+          return { ...state, cooldowns };
+        });
+      });
 
       const clearCooldown = Effect.fnUntraced(function* (
         instanceId: ProviderInstanceId,
@@ -608,7 +652,7 @@ export class AccountRotationService extends Context.Service<
               ? input.failedRun.modelSelection.model
               : null);
           if (compatibleModel === null) return null;
-          const memCooldown = state.cooldowns.get(cooldownKey(candidate.instanceId, poolKey));
+          const memCooldown = poolCooldown(state, cooldownKey(candidate.instanceId, poolKey));
           if (memCooldown !== undefined && memCooldown.untilMs > input.nowMs) {
             return null;
           }
@@ -675,7 +719,7 @@ export class AccountRotationService extends Context.Service<
                 ? input.failedRun.modelSelection.model
                 : null);
             if (compatibleModel === null) continue;
-            const memRecord = state.cooldowns.get(cooldownKey(member.instanceId, poolKey));
+            const memRecord = poolCooldown(state, cooldownKey(member.instanceId, poolKey));
             const memResetMs =
               memRecord !== undefined &&
               memRecord.knownResetAtMs !== null &&
@@ -898,7 +942,7 @@ export class AccountRotationService extends Context.Service<
           };
 
           const isBlocked = (candidate: ServerProvider, model: string): boolean => {
-            const memCooldown = state.cooldowns.get(cooldownKey(candidate.instanceId, poolKey));
+            const memCooldown = poolCooldown(state, cooldownKey(candidate.instanceId, poolKey));
             if (memCooldown !== undefined && memCooldown.untilMs > nowMs) return true;
             if (exhaustedUsageWindow(candidate, nowMs, model) !== undefined) return true;
             const apiStatus = apiQuotaStatuses?.get(candidate.instanceId);
@@ -965,6 +1009,7 @@ export class AccountRotationService extends Context.Service<
 
       return {
         recordUsageLimitFailure,
+        clearQuotaCooldowns,
         clearCooldown,
         setCycleAnchor,
         clearCycleAnchor,

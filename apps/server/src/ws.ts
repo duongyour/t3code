@@ -2,7 +2,6 @@ import {
   AgentToolsListError,
   GitCommandError,
   OrchestrationDispatchCommandError,
-  ProviderInstanceId,
 } from "@t3tools/contracts";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
@@ -3993,101 +3992,13 @@ const layerWsRpc = (
           [WS_METHODS.apiQuotaUpdateLimit]: (input) => apiQuota.updateLimit(input),
           [WS_METHODS.apiQuotaUpdateUsage]: (input) =>
             apiQuota.updateUsage(input).pipe(
-              Effect.tap((snapshot) => {
-                if (input.action !== "reset") {
-                  return Effect.void;
-                }
+              Effect.tap(() => {
+                if (input.action !== "reset") return Effect.void;
                 return Effect.serviceOption(AccountRotationService.AccountRotationService).pipe(
-                  Effect.flatMap((rotationService) =>
-                    Effect.gen(function* () {
-                      if (Option.isNone(rotationService)) return;
-                      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-                      const registryOption = yield* Effect.serviceOption(
-                        ProviderRegistry.ProviderRegistry,
-                      );
-                      const providers = Option.isSome(registryOption)
-                        ? yield* registryOption.value.getProviders.pipe(
-                            Effect.orElseSucceed(() => []),
-                          )
-                        : [];
-                      const providerById = new Map(
-                        providers.map((provider) => [provider.instanceId, provider]),
-                      );
-                      const modelWithProvider = (
-                        modelKey: string,
-                        providerHint: string | undefined,
-                      ): string => {
-                        const trimmed = modelKey.trim();
-                        if (trimmed.includes("/") || !providerHint) return trimmed;
-                        return `${providerHint.trim().toLowerCase()}/${trimmed}`;
-                      };
-                      const poolKeyForInstanceModel = (
-                        instanceId: string,
-                        modelKey: string,
-                        providerHint: string | undefined,
-                      ): string => {
-                        const provider = providerById.get(ProviderInstanceId.make(instanceId));
-                        if (provider === undefined) return "default";
-                        return AccountRotationService.resolvePoolKey(
-                          provider.driver,
-                          modelWithProvider(modelKey, providerHint),
-                          provider.models,
-                        );
-                      };
-                      const hasRemainingCooldownForPool = (
-                        instanceId: string,
-                        targetPoolKey: string | undefined,
-                      ): boolean =>
-                        snapshot.usage.some((row) => {
-                          if (
-                            row.instanceId !== instanceId ||
-                            row.cooldownUntilMs === null ||
-                            row.cooldownUntilMs <= nowMs
-                          ) {
-                            return false;
-                          }
-                          if (targetPoolKey === undefined) return true;
-                          return (
-                            poolKeyForInstanceModel(instanceId, row.modelKey, row.provider) ===
-                            targetPoolKey
-                          );
-                        });
-                      const clearInstanceIfReady = (instanceId: string) => {
-                        const targetPoolKey =
-                          input.modelKey !== undefined
-                            ? poolKeyForInstanceModel(instanceId, input.modelKey, input.provider)
-                            : undefined;
-                        if (hasRemainingCooldownForPool(instanceId, targetPoolKey)) {
-                          return Effect.void;
-                        }
-                        return rotationService.value.clearCooldown(
-                          ProviderInstanceId.make(instanceId),
-                          {
-                            clearApiQuota: false,
-                            ...(targetPoolKey !== undefined ? { poolKey: targetPoolKey } : {}),
-                          },
-                        );
-                      };
-                      if (input.instanceId !== undefined) {
-                        yield* clearInstanceIfReady(input.instanceId);
-                        return;
-                      }
-                      if (input.provider !== undefined && input.modelKey === undefined) {
-                        return;
-                      }
-                      const candidateIds = new Set<string>([
-                        ...Object.keys(snapshot.tierByInstance),
-                        ...snapshot.usage.map((row) => row.instanceId),
-                      ]);
-                      yield* Effect.forEach(
-                        Array.from(candidateIds).filter((instanceId) => {
-                          const instanceTier = snapshot.tierByInstance[instanceId] ?? "free";
-                          return input.tier === undefined || instanceTier === input.tier;
-                        }),
-                        clearInstanceIfReady,
-                        { discard: true },
-                      );
-                    }),
+                  Effect.flatMap((rotation) =>
+                    Option.isSome(rotation)
+                      ? rotation.value.clearQuotaCooldowns(input)
+                      : Effect.void,
                   ),
                 );
               }),

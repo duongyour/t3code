@@ -115,6 +115,7 @@ import { useClientSettingsHydrated } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { environmentPresentations } from "../../state/presentation";
 import {
+  type AutoReviewRequest,
   approvalRedirectNotice,
   composerDraftContentChanged,
   loadBalancingSendWarning,
@@ -467,8 +468,18 @@ export function useComposerSend(input: ComposerSendInput) {
       readonly prompt: string;
       readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
     },
+    autoReview?: AutoReviewRequest,
   ) => {
     e?.preventDefault();
+    if (
+      autoReview &&
+      (autoReview.thread.environmentId !== environmentId ||
+        autoReview.thread.threadId !== activeThread?.id ||
+        currentRouteThreadKeyRef.current !== routeThreadKey ||
+        queuedRunEdit.isEditing ||
+        promptRef.current !== autoReview.prompt)
+    )
+      return;
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     let promptAtSend = detachedOverride ? detachedOverride.prompt : promptRef.current;
@@ -1184,7 +1195,7 @@ export function useComposerSend(input: ComposerSendInput) {
     const outgoingMessageContext = buildOutgoingMessageContext(
       composerAttachmentsSnapshot.map((attachment) => attachment.id),
     );
-    const messageIdForSend = newMessageId();
+    const messageIdForSend = autoReview?.messageId ?? newMessageId();
     const messageCreatedAt = new Date().toISOString();
     const outgoingMessageText = formatOutgoingPrompt({
       provider: ctxSelectedProvider,
@@ -1979,6 +1990,7 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       if (!sendQueuesBehindSetup && isCurrentRouteThread()) resetLocalDispatch();
     }
+    if (autoReview && turnStartSucceeded) return messageIdForSend;
   };
 
   const onSendLatest = useStableCallback(onSend);
@@ -2035,5 +2047,10 @@ export function useComposerSend(input: ComposerSendInput) {
   // No load-balancing refresh: it bails once the draft is no longer displayed, which is the
   // only time a detached send runs, so the draft keeps the environment it was dictated for.
   const captureDetachedSend = useStableCallback(() => onSend);
-  return { onSend: onSendWithRouting, captureDetachedSend };
+  const sendAutoReview = useStableCallback(
+    async (request: AutoReviewRequest) =>
+      (await onSendWithRouting(undefined, "queue", "foreground", undefined, undefined, request)) ===
+      request.messageId,
+  );
+  return { onSend: onSendWithRouting, captureDetachedSend, sendAutoReview };
 }

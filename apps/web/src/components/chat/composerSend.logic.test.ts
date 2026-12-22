@@ -1,13 +1,28 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { describe, expect, it } from "vite-plus/test";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import {
+  autoReviewOutcome,
   composerDraftContentChanged,
   environmentsReadingEveryThread,
   multipleModelSendBlock,
 } from "./composerSend.logic";
+
+it("waits for the submitted review message even when projections lag or other turns finish", () => {
+  const id = MessageId.make("review");
+  const other = { userMessageId: MessageId.make("other"), status: "completed" } as const;
+  expect(autoReviewOutcome(id, [])).toBe("pending");
+  expect(autoReviewOutcome(id, [other])).toBe("pending");
+  for (const status of ["queued", "preparing", "running", "waiting"] as const) {
+    expect(autoReviewOutcome(id, [{ userMessageId: id, status }, other])).toBe("pending");
+  }
+  for (const status of ["failed", "cancelled", "interrupted", "rolled_back"] as const) {
+    expect(autoReviewOutcome(id, [{ userMessageId: id, status }, other])).toBe("failed");
+  }
+  expect(autoReviewOutcome(id, [{ userMessageId: id, status: "completed" }])).toBe("completed");
+});
 
 const local = EnvironmentId.make("local");
 const localThread = threadContextRecord(scopeThreadRef(local, ThreadId.make("a")), "Local");

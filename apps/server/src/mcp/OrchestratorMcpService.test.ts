@@ -105,6 +105,66 @@ const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
 
 const EPOCH = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 
+it.effect("recovers completion delivery after rejection, lost acknowledgement and restart", () =>
+  Effect.gen(function* () {
+    const store = yield* CommandReceiptStore.CommandReceiptStoreV2;
+    const sender = ThreadId.make("sender");
+    const lookup = (batch: string) =>
+      OrchestratorMcpService.resolveCompletionDelivery(batch, sender, store.getByCommandId);
+    const record = (id: string, status: "accepted" | "rejected", threadId = sender) =>
+      store.insertIfAbsent({
+        commandId: CommandId.make(id),
+        threadId,
+        commandType: id.startsWith("notify-done-merge:") ? "queued-run.edit" : "message.dispatch",
+        acceptedAt: EPOCH,
+        resultSequence: 1,
+        status,
+        error: status === "rejected" ? "archived" : null,
+      });
+
+    yield* record("notify-done:b", "rejected");
+    yield* record("notify-done-merge:b", "rejected");
+    const retry = yield* lookup("b");
+    assert.equal(retry.state, "pending");
+    if (retry.state !== "pending") return;
+    assert.notEqual(retry.commandId, "notify-done:b");
+    assert.isNull(retry.mergeCommandId);
+    assert.deepEqual(yield* lookup("b"), retry);
+    yield* record(retry.commandId, "rejected");
+    const next = yield* lookup("b");
+    assert.equal(next.state, "pending");
+    if (next.state !== "pending") return;
+    assert.notEqual(next.commandId, retry.commandId);
+    yield* record(next.commandId, "accepted");
+    assert.equal((yield* lookup("b")).state, "delivered");
+    yield* record("notify-done-merge:c", "accepted");
+    assert.equal((yield* lookup("c")).state, "delivered");
+    yield* record("notify-done:d", "accepted", ThreadId.make("other"));
+    assert.equal((yield* lookup("d")).state, "conflict");
+  }).pipe(
+    Effect.provide(
+      CommandReceiptStore.layer.pipe(
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+it.effect("does not authorize a fresh completion send on a receipt read failure", () =>
+  Effect.gen(function* () {
+    const result = yield* OrchestratorMcpService.resolveCompletionDelivery(
+      "lost-response",
+      ThreadId.make("sender"),
+      (commandId) =>
+        commandId.startsWith("notify-done-merge:")
+          ? Effect.succeedNone
+          : Effect.fail(new CommandReceiptStore.CommandReceiptStoreReadError({ commandId })),
+    ).pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(result));
+  }),
+);
+
 const defaultEnvDescriptor: ExecutionEnvironmentDescriptor = {
   environmentId: EnvironmentId.make("environment:mcp-service-test"),
   label: "MCP Test",

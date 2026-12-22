@@ -1,8 +1,38 @@
-import type { EnvironmentId, ThreadContextRecord } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  MessageId,
+  OrchestrationV2Run,
+  ScopedThreadRef,
+  ThreadContextRecord,
+} from "@t3tools/contracts";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "../../lib/composerContextReferences";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
+
+export interface AutoReviewRequest {
+  readonly thread: ScopedThreadRef;
+  readonly messageId: MessageId;
+  readonly prompt: string;
+}
+
+export function autoReviewOutcome(
+  messageId: MessageId,
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "userMessageId" | "status">>,
+): "pending" | "completed" | "failed" {
+  const run = runs.find((item) => item.userMessageId === messageId);
+  switch (run?.status) {
+    case "completed":
+      return "completed";
+    case "cancelled":
+    case "interrupted":
+    case "rolled_back":
+    case "failed":
+      return "failed";
+    default:
+      return "pending";
+  }
+}
 
 /** Compare user content, including edited image bytes, without treating upload metadata as an edit. */
 export function composerDraftContentChanged(
