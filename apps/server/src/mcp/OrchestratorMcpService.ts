@@ -4,6 +4,7 @@ import {
   type CompletionTerminalStatus,
   composeAssistantRunReport,
   formatCompletionNotificationMessage,
+  hasCompletionNotifyEntry,
   markBatchDelivered,
   mergeCompletionNotificationMessages,
   type PersistedCompletionNotifyBatch,
@@ -1660,166 +1661,199 @@ const make = Effect.gen(function* () {
   };
   let completionDbWriteChain: Promise<void> = Promise.resolve();
   const deliveredBatchIds = new Set<string>();
-  const recordDeliveredBatchId = (batchId: string) => {
+  const deliveredRunKeys = new Set<string>();
+  const deliveryRunKey = (senderThreadId: string, targetThreadId: string, runId: string) =>
+    `${senderThreadId}\0${targetThreadId}\0${runId}`;
+  const recordDeliveredBatchId = (
+    batchId: string,
+    senderThreadId?: string,
+    reports?: ReadonlyArray<{
+      readonly targetThreadId: string;
+      readonly expectedRunId: string | null;
+    }>,
+  ) => {
     deliveredBatchIds.add(batchId);
     if (deliveredBatchIds.size > 1024) {
       const oldest = deliveredBatchIds.values().next().value;
       if (oldest !== undefined) deliveredBatchIds.delete(oldest);
     }
+    if (senderThreadId && reports) {
+      for (const report of reports) {
+        if (!report.expectedRunId) continue;
+        deliveredRunKeys.add(
+          deliveryRunKey(senderThreadId, report.targetThreadId, report.expectedRunId),
+        );
+        if (deliveredRunKeys.size > 4096) {
+          const oldest = deliveredRunKeys.values().next().value;
+          if (oldest !== undefined) deliveredRunKeys.delete(oldest);
+        }
+      }
+    }
   };
   const enqueueCompletionDbWrite = (task: () => Promise<void>) => {
     completionDbWriteChain = completionDbWriteChain.then(task, task).catch(() => {});
   };
+  const retryDelaysMs = [5_000, 15_000, 45_000, 120_000, 300_000];
+  const maxBatchRetryTtlMs = 6 * 60 * 60 * 1000;
   setCompletionNotificationDispatcher((notification) => {
     if (deliveredBatchIds.has(notification.batchId)) return;
     const commandId = CommandId.make(`notify-done:${notification.batchId}`);
     const messageId = MessageId.make(`notify-done:${notification.batchId}`);
-    const previousDispatch =
-      senderDispatchChains.get(notification.senderThreadId) ?? Promise.resolve();
-    const runTask = () =>
-      runCompletionDb(
-        Effect.gen(function* () {
-          if (deliveredBatchIds.has(notification.batchId)) return;
-          const latestSettings = yield* serverSettings.getSettings.pipe(
-            Effect.orElseSucceed(() => null),
-          );
-          const allowedReports = notification.reports.filter(
-            (report) =>
-              report.forcedByCaller ||
-              latestSettings?.notifySenderOnDoneByThread[report.targetThreadId] !== false,
-          );
-          if (allowedReports.length === 0) {
-            recordDeliveredBatchId(notification.batchId);
-            markBatchDelivered(notification.batchId);
-            return;
-          }
-          const enrichedReports = yield* Effect.forEach(allowedReports, (report) => {
-            if (report.finalMessage !== null && report.finalMessage.trim().length > 0) {
-              return Effect.succeed(report);
+    let deadlineMs =
+      notification.createdAtMs > 0 ? notification.createdAtMs + maxBatchRetryTtlMs : 0;
+
+    // #17: Hold senderDispatchChains only for a single attempt so a failing batch never blocks
+    // later batches (including immediate reports) during retry backoff.
+    const scheduleAttempt = (attempt: number) => {
+      if (deliveredBatchIds.has(notification.batchId)) return;
+      const previousDispatch =
+        senderDispatchChains.get(notification.senderThreadId) ?? Promise.resolve();
+      const runAttempt = (): Promise<number | null> =>
+        runCompletionDb(
+          Effect.gen(function* () {
+            if (deliveredBatchIds.has(notification.batchId)) return null;
+            if (deadlineMs === 0) {
+              deadlineMs = DateTime.toEpochMillis(yield* DateTime.now) + maxBatchRetryTtlMs;
             }
-            const runMessagesEffect =
-              report.expectedRunId === null
-                ? Effect.succeed<string | null>(null)
-                : threadManagement
-                    .getThreadRecords(report.targetThreadId, ["turnItems"], {
-                      turnItemRunId: report.expectedRunId,
-                      turnItemTypes: ["assistant_message"],
+            const latestSettings = yield* serverSettings.getSettings.pipe(
+              Effect.orElseSucceed(() => null),
+            );
+            const allowedReports = notification.reports.filter(
+              (report) =>
+                report.forcedByCaller ||
+                latestSettings?.notifySenderOnDoneByThread[report.targetThreadId] !== false,
+            );
+            if (allowedReports.length === 0) {
+              recordDeliveredBatchId(
+                notification.batchId,
+                notification.senderThreadId,
+                notification.reports,
+              );
+              markBatchDelivered(notification.batchId);
+              return null;
+            }
+            const enrichedReports = yield* Effect.forEach(allowedReports, (report) => {
+              if (report.finalMessage !== null && report.finalMessage.trim().length > 0) {
+                return Effect.succeed(report);
+              }
+              const runMessagesEffect =
+                report.expectedRunId === null
+                  ? Effect.succeed<string | null>(null)
+                  : threadManagement
+                      .getThreadRecords(report.targetThreadId, ["turnItems"], {
+                        turnItemRunId: report.expectedRunId,
+                        turnItemTypes: ["assistant_message"],
+                      })
+                      .pipe(
+                        Effect.map((records) => {
+                          const messages = records.turnItems
+                            .filter(
+                              (
+                                item,
+                              ): item is Extract<
+                                OrchestrationV2TurnItem,
+                                { readonly type: "assistant_message" }
+                              > => item.type === "assistant_message" && !item.streaming,
+                            )
+                            .toSorted((left, right) => left.ordinal - right.ordinal)
+                            .map((item) => ({ text: item.text, phase: item.phase }));
+                          return composeAssistantRunReport(messages);
+                        }),
+                        Effect.orElseSucceed(() => null),
+                      );
+              return runMessagesEffect.pipe(
+                Effect.flatMap((composed) => {
+                  if (composed !== null) {
+                    return Effect.succeed({ ...report, finalMessage: composed });
+                  }
+                  // Never fall back to an earlier unrelated run's message when watching a specific run.
+                  if (report.expectedRunId !== null) {
+                    return Effect.succeed(report);
+                  }
+                  return threadManagement
+                    .getTimelinePage(report.targetThreadId, {
+                      view: "messages",
+                      beforePosition: Number.MAX_SAFE_INTEGER,
+                      limit: 10,
                     })
                     .pipe(
-                      Effect.map((records) => {
-                        const messages = records.turnItems
-                          .filter(
-                            (
-                              item,
-                            ): item is Extract<
-                              OrchestrationV2TurnItem,
-                              { readonly type: "assistant_message" }
-                            > => item.type === "assistant_message" && !item.streaming,
-                          )
-                          .toSorted((left, right) => left.ordinal - right.ordinal)
-                          .map((item) => ({ text: item.text, phase: item.phase }));
-                        return composeAssistantRunReport(messages);
+                      Effect.map((page) => {
+                        const lastAssistant = [...page.items]
+                          .reverse()
+                          .find(
+                            (entry) =>
+                              entry.item.type === "assistant_message" &&
+                              !entry.item.streaming &&
+                              entry.item.text.trim().length > 0,
+                          );
+                        return {
+                          ...report,
+                          finalMessage:
+                            lastAssistant?.item.type === "assistant_message"
+                              ? lastAssistant.item.text
+                              : report.finalMessage,
+                        };
                       }),
-                      Effect.orElseSucceed(() => null),
+                      Effect.orElseSucceed(() => report),
                     );
-            return runMessagesEffect.pipe(
-              Effect.flatMap((composed) => {
-                if (composed !== null) {
-                  return Effect.succeed({ ...report, finalMessage: composed });
-                }
-                // Never fall back to an earlier unrelated run's message when watching a specific run.
-                if (report.expectedRunId !== null) {
-                  return Effect.succeed(report);
-                }
-                return threadManagement
-                  .getTimelinePage(report.targetThreadId, {
-                    view: "messages",
-                    beforePosition: Number.MAX_SAFE_INTEGER,
-                    limit: 10,
-                  })
-                  .pipe(
-                    Effect.map((page) => {
-                      const lastAssistant = [...page.items]
-                        .reverse()
-                        .find(
-                          (entry) =>
-                            entry.item.type === "assistant_message" &&
-                            !entry.item.streaming &&
-                            entry.item.text.trim().length > 0,
-                        );
-                      return {
-                        ...report,
-                        finalMessage:
-                          lastAssistant?.item.type === "assistant_message"
-                            ? lastAssistant.item.text
-                            : report.finalMessage,
-                      };
-                    }),
-                    Effect.orElseSucceed(() => report),
-                  );
-              }),
-            );
-          });
-          if (Option.isSome(orchestratorOpt)) {
-            const orchestrator = orchestratorOpt.value;
-            const senderRecords = yield* threadManagement
-              .getThreadRecords(notification.senderThreadId, ["runs", "messages"], {
-                runStatuses: ["queued"],
-                messageRoles: ["user"],
-              })
-              .pipe(Effect.orElseSucceed(() => null));
-            const queuedNotifyRun = senderRecords?.runs
-              .filter((run) => run.status === "queued" && run.userMessageId !== null)
-              .toSorted((left, right) => right.ordinal - left.ordinal)
-              .find((run) => {
-                const msg = senderRecords.messages.find((m) => m.id === run.userMessageId);
-                return (
-                  msg !== undefined &&
-                  msg.id.startsWith("notify-done:") &&
-                  msg.delegatedCompletion === undefined &&
-                  msg.notification === undefined
-                );
-              });
-            const queuedNotifyMessage =
-              queuedNotifyRun === undefined
-                ? undefined
-                : senderRecords?.messages.find((m) => m.id === queuedNotifyRun.userMessageId);
-            if (queuedNotifyRun !== undefined && queuedNotifyMessage !== undefined) {
-              const mergedText = mergeCompletionNotificationMessages(
-                queuedNotifyMessage.text,
-                enrichedReports,
+                }),
               );
-              if (mergedText !== null) {
-                const merged = yield* orchestrator
-                  .dispatch({
-                    type: "queued-run.edit",
-                    commandId: CommandId.make(`notify-done-merge:${notification.batchId}`),
-                    threadId: notification.senderThreadId,
-                    runId: queuedNotifyRun.id,
-                    text: mergedText,
-                  })
-                  .pipe(
-                    Effect.as(true),
-                    Effect.orElseSucceed(() => false),
+            });
+            if (Option.isSome(orchestratorOpt)) {
+              const orchestrator = orchestratorOpt.value;
+              const senderRecords = yield* threadManagement
+                .getThreadRecords(notification.senderThreadId, ["runs", "messages"], {
+                  runStatuses: ["queued"],
+                  messageRoles: ["user"],
+                })
+                .pipe(Effect.orElseSucceed(() => null));
+              const queuedNotifyRun = senderRecords?.runs
+                .filter((run) => run.status === "queued" && run.userMessageId !== null)
+                .toSorted((left, right) => right.ordinal - left.ordinal)
+                .find((run) => {
+                  const msg = senderRecords.messages.find((m) => m.id === run.userMessageId);
+                  return (
+                    msg !== undefined &&
+                    msg.id.startsWith("notify-done:") &&
+                    msg.delegatedCompletion === undefined &&
+                    msg.notification === undefined
                   );
-                if (merged) {
-                  recordDeliveredBatchId(notification.batchId);
-                  markBatchDelivered(notification.batchId);
-                  return;
+                });
+              const queuedNotifyMessage =
+                queuedNotifyRun === undefined
+                  ? undefined
+                  : senderRecords?.messages.find((m) => m.id === queuedNotifyRun.userMessageId);
+              if (queuedNotifyRun !== undefined && queuedNotifyMessage !== undefined) {
+                const mergedText = mergeCompletionNotificationMessages(
+                  queuedNotifyMessage.text,
+                  enrichedReports,
+                );
+                if (mergedText !== null) {
+                  const merged = yield* orchestrator
+                    .dispatch({
+                      type: "queued-run.edit",
+                      commandId: CommandId.make(`notify-done-merge:${notification.batchId}`),
+                      threadId: notification.senderThreadId,
+                      runId: queuedNotifyRun.id,
+                      text: mergedText,
+                    })
+                    .pipe(
+                      Effect.as(true),
+                      Effect.orElseSucceed(() => false),
+                    );
+                  if (merged) {
+                    recordDeliveredBatchId(
+                      notification.batchId,
+                      notification.senderThreadId,
+                      notification.reports,
+                    );
+                    markBatchDelivered(notification.batchId);
+                    return null;
+                  }
                 }
               }
             }
-          }
-          const message = formatCompletionNotificationMessage(enrichedReports);
-          const retryDelaysMs = [5_000, 15_000, 45_000, 120_000, 300_000];
-          const maxRetryDurationMs = 6 * 60 * 60 * 1000;
-          const startedRetryAtMs = DateTime.toEpochMillis(yield* DateTime.now);
-          let delivered = false;
-          for (let attempt = 0; ; attempt += 1) {
-            if (deliveredBatchIds.has(notification.batchId)) {
-              delivered = true;
-              break;
-            }
+            const message = formatCompletionNotificationMessage(enrichedReports);
             const sent = yield* threadManagement
               .sendToThread({
                 projectId: notification.senderProjectId,
@@ -1844,28 +1878,46 @@ const make = Effect.gen(function* () {
                 ),
               );
             if (sent) {
-              delivered = true;
-              break;
+              recordDeliveredBatchId(
+                notification.batchId,
+                notification.senderThreadId,
+                notification.reports,
+              );
+              markBatchDelivered(notification.batchId);
+              return null;
             }
             const nowRetryMs = DateTime.toEpochMillis(yield* DateTime.now);
-            if (nowRetryMs - startedRetryAtMs >= maxRetryDurationMs) {
-              break;
+            if (nowRetryMs < deadlineMs) {
+              return retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1]!;
             }
-            const delayMs = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1]!;
-            yield* Effect.sleep(Duration.millis(delayMs));
-          }
-          if (delivered) {
-            recordDeliveredBatchId(notification.batchId);
-            markBatchDelivered(notification.batchId);
-          }
-        }),
+            return null;
+          }),
+        );
+      const attemptPromise = previousDispatch.then(runAttempt, runAttempt);
+      const lockReleased = attemptPromise.then(
+        () => undefined,
+        () => undefined,
       );
-    const nextDispatch = previousDispatch.then(runTask, runTask).finally(() => {
-      if (senderDispatchChains.get(notification.senderThreadId) === nextDispatch) {
-        senderDispatchChains.delete(notification.senderThreadId);
-      }
-    });
-    senderDispatchChains.set(notification.senderThreadId, nextDispatch);
+      const nextDispatch = lockReleased.finally(() => {
+        if (senderDispatchChains.get(notification.senderThreadId) === nextDispatch) {
+          senderDispatchChains.delete(notification.senderThreadId);
+        }
+      });
+      senderDispatchChains.set(notification.senderThreadId, nextDispatch);
+      // Sleep outside senderDispatchChains so later batches run immediately while retrying.
+      void attemptPromise.then(
+        (delayMs) => {
+          if (delayMs === null || deliveredBatchIds.has(notification.batchId)) return;
+          void runCompletionDb(Effect.sleep(Duration.millis(delayMs))).then(
+            () => scheduleAttempt(attempt + 1),
+            () => undefined,
+          );
+        },
+        () => undefined,
+      );
+    };
+
+    scheduleAttempt(0);
   });
   if (Option.isSome(sqlOpt)) {
     const sql = sqlOpt.value;
@@ -4816,26 +4868,35 @@ const make = Effect.gen(function* () {
           ),
         );
       if (input.rotationGroupId !== undefined && !result.dispatch.replayed) {
-        yield* serverSettings
-          .updateSettings({
-            accountRotationByThread: {
-              [input.threadId]: {
-                enabled: input.rotationGroupId !== null,
-                groupId: input.rotationGroupId,
-              },
+        const persistGroup = serverSettings.updateSettings({
+          accountRotationByThread: {
+            [input.threadId]: {
+              enabled: input.rotationGroupId !== null,
+              groupId: input.rotationGroupId,
             },
-          })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to update thread account rotation group", {
-                threadId: input.threadId,
-                rotationGroupId: input.rotationGroupId,
-                cause,
-              }),
-            ),
-          );
+          },
+        });
+        yield* persistGroup.pipe(
+          Effect.catchCause(() => persistGroup),
+          Effect.catchCause((cause) =>
+            Effect.logError("Failed to persist thread account rotation group after accepted send", {
+              threadId: input.threadId,
+              rotationGroupId: input.rotationGroupId,
+              cause,
+            }),
+          ),
+        );
       }
-      if (result.dispatch.replayed) {
+      const alreadyNotifiedOrRegistered =
+        result.dispatch.replayed &&
+        parent !== undefined &&
+        (deliveredRunKeys.has(deliveryRunKey(parent.thread.id, target.thread.id, result.run.id)) ||
+          hasCompletionNotifyEntry({
+            senderThreadId: parent.thread.id,
+            targetThreadId: target.thread.id,
+            expectedRunId: result.run.id,
+          }));
+      if (alreadyNotifiedOrRegistered) {
         return {
           threadId: input.threadId,
           link: threadLinkFor(scope, input.threadId, target.thread.title),

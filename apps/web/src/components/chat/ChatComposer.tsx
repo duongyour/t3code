@@ -3287,7 +3287,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !hasDraftExtras;
   const lastAutoTabKeyByThreadRef = useRef<Map<string, string>>(new Map());
   const reviewedCompletedPlanRef = useRef<Set<string>>(new Set());
-  const reviewInFlightThreadRef = useRef<Map<string, string>>(new Map());
+  const reviewInFlightThreadRef = useRef<
+    Map<string, { readonly baselineRunId: string; reviewRunId: string | null }>
+  >(new Map());
+  const reviewFailedThreadRef = useRef<Set<string>>(new Set());
   const autoTabRoundsRef = useRef<Map<string, number>>(new Map());
   const activeThreadIdRef = useRef(routeThreadId);
   activeThreadIdRef.current = routeThreadId;
@@ -3381,16 +3384,46 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (!reviewOnDoneEnabled || props.todoListAllCompleted !== true) {
       reviewedCompletedPlanRef.current.delete(threadId);
       reviewInFlightThreadRef.current.delete(threadId);
+      reviewFailedThreadRef.current.delete(threadId);
     }
-    const awaitingReviewBaselineRun = reviewInFlightThreadRef.current.get(threadId);
-    if (awaitingReviewBaselineRun !== undefined) {
-      if (phase !== "running" && latestRunId !== awaitingReviewBaselineRun) {
-        reviewInFlightThreadRef.current.delete(threadId);
-        reviewedCompletedPlanRef.current.add(threadId);
+    const reviewTracking = reviewInFlightThreadRef.current.get(threadId);
+    if (reviewTracking !== undefined) {
+      if (reviewTracking.reviewRunId === null && latestRunId !== reviewTracking.baselineRunId) {
+        const matchedRun = activeThreadRuns.find((run) => run.id === latestRunId);
+        if (matchedRun !== undefined) {
+          reviewTracking.reviewRunId = matchedRun.id;
+        }
+      }
+      if (reviewTracking.reviewRunId !== null) {
+        const reviewRun = activeThreadRuns.find((run) => run.id === reviewTracking.reviewRunId);
+        if (reviewRun !== undefined) {
+          if (reviewRun.status === "completed") {
+            reviewInFlightThreadRef.current.delete(threadId);
+            reviewedCompletedPlanRef.current.add(threadId);
+          } else if (
+            reviewRun.status === "failed" ||
+            reviewRun.status === "cancelled" ||
+            reviewRun.status === "interrupted"
+          ) {
+            reviewInFlightThreadRef.current.delete(threadId);
+            reviewFailedThreadRef.current.add(threadId);
+            updateThreadSettingsRef.current({ autoTabByThread: { [threadId]: false } });
+            toastManager.add({
+              type: "warning",
+              title: gt`Auto Tab paused: review did not complete`,
+            });
+            return;
+          } else {
+            return;
+          }
+        } else {
+          return;
+        }
       } else {
         return;
       }
     }
+    if (reviewFailedThreadRef.current.has(threadId)) return;
     const canAutoSubmit =
       !isComposerApprovalState &&
       !activePendingProgress &&
@@ -3408,7 +3441,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const timer = window.setTimeout(() => {
         if (!autoSubmitReadyRef.current || reviewInFlightThreadRef.current.has(threadId)) return;
         const baselineRunId = latestRunId;
-        reviewInFlightThreadRef.current.set(threadId, baselineRunId);
+        reviewInFlightThreadRef.current.set(threadId, { baselineRunId, reviewRunId: null });
         const reviewPrompt =
           "Review the completed plan steps against the goal (read-only: check for bugs, missing tests, broken callers, and edge cases).";
         dismissPromptSuggestion();
@@ -3420,9 +3453,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           [],
           true,
         );
-        void Promise.resolve(onSend({ preventDefault: () => {} })).catch(() => {
-          reviewInFlightThreadRef.current.delete(threadId);
-        });
+        void Promise.resolve(onSend({ preventDefault: () => {} }))
+          .then(() => {
+            window.setTimeout(() => {
+              const current = reviewInFlightThreadRef.current.get(threadId);
+              if (
+                current !== undefined &&
+                current.baselineRunId === baselineRunId &&
+                current.reviewRunId === null &&
+                activeThreadIdRef.current === threadId
+              ) {
+                reviewInFlightThreadRef.current.delete(threadId);
+              }
+            }, 3_000);
+          })
+          .catch(() => {
+            reviewInFlightThreadRef.current.delete(threadId);
+          });
       }, 1000);
       return () => window.clearTimeout(timer);
     }

@@ -27,6 +27,7 @@ export interface ReadyCompletionNotification {
   readonly batchId: string;
   readonly senderThreadId: ThreadId;
   readonly senderProjectId: ProjectId;
+  readonly createdAtMs: number;
   readonly reports: ReadonlyArray<{
     readonly targetThreadId: ThreadId;
     readonly targetTitle: string;
@@ -238,6 +239,7 @@ function finalizeBatchIfReady(
     batchId: batch.batchId,
     senderThreadId: batch.senderThreadId,
     senderProjectId: batch.senderProjectId,
+    createdAtMs: batch.createdAtMs,
     reports: Array.from(batch.entries.values(), (item) => ({
       targetThreadId: item.targetThreadId,
       targetTitle: item.targetTitle,
@@ -248,6 +250,24 @@ function finalizeBatchIfReady(
         item.bufferedMessages.length > 0 ? item.bufferedMessages.join("\n\n") : item.finalMessage,
     })),
   };
+}
+
+export function hasCompletionNotifyEntry(input: {
+  readonly senderThreadId: ThreadId;
+  readonly targetThreadId: ThreadId;
+  readonly expectedRunId: RunId;
+}): boolean {
+  const batchKeys = targetToBatchKeys.get(input.targetThreadId);
+  if (batchKeys === undefined) return false;
+  for (const batchKey of batchKeys) {
+    const batch = batches.get(batchKey);
+    if (batch === undefined || batch.senderThreadId !== input.senderThreadId) continue;
+    const matched = findEntryForRun(batch, input.targetThreadId, input.expectedRunId);
+    if (matched !== null && matched.entry.expectedRunId === input.expectedRunId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function markBatchDelivered(batchId: string): void {

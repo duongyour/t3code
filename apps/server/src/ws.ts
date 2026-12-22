@@ -3998,33 +3998,43 @@ const layerWsRpc = (
                   return Effect.void;
                 }
                 return Effect.serviceOption(AccountRotationService.AccountRotationService).pipe(
-                  Effect.flatMap((rotationService) => {
-                    if (Option.isNone(rotationService)) {
-                      return Effect.void;
-                    }
-                    // R5 & #22: only clear rotation cooldown when the reset actually covers the
-                    // instance's active tier and isn't narrowed to a single unrelated model.
-                    if (input.modelKey !== undefined) {
-                      return Effect.void;
-                    }
-                    if (input.instanceId !== undefined) {
-                      const activeTier = snapshot.tierByInstance[input.instanceId] ?? "free";
-                      if (input.tier !== undefined && input.tier !== activeTier) {
-                        return Effect.void;
+                  Effect.flatMap((rotationService) =>
+                    Effect.gen(function* () {
+                      if (Option.isNone(rotationService)) return;
+                      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+                      const hasRemainingCooldown = (instanceId: string): boolean =>
+                        snapshot.usage.some(
+                          (row) =>
+                            row.instanceId === instanceId &&
+                            row.cooldownUntilMs !== null &&
+                            row.cooldownUntilMs > nowMs,
+                        );
+                      // R5 & #22: never call clearInstanceCooldown across unrelated tiers/providers;
+                      // clear only AccountRotationService's memory cooldown when no DB cooldown remains.
+                      if (input.instanceId !== undefined) {
+                        if (hasRemainingCooldown(input.instanceId)) return;
+                        yield* rotationService.value.clearCooldown(
+                          ProviderInstanceId.make(input.instanceId),
+                          { clearApiQuota: false },
+                        );
+                        return;
                       }
-                      return rotationService.value.clearCooldown(
-                        ProviderInstanceId.make(input.instanceId),
+                      const candidateIds = new Set<string>([
+                        ...Object.keys(snapshot.tierByInstance),
+                        ...snapshot.usage.map((row) => row.instanceId),
+                      ]);
+                      yield* Effect.forEach(
+                        Array.from(candidateIds).filter(
+                          (instanceId) => !hasRemainingCooldown(instanceId),
+                        ),
+                        (instanceId) =>
+                          rotationService.value.clearCooldown(ProviderInstanceId.make(instanceId), {
+                            clearApiQuota: false,
+                          }),
+                        { discard: true },
                       );
-                    }
-                    return Effect.forEach(
-                      Object.entries(snapshot.tierByInstance).filter(
-                        ([, tier]) => input.tier === undefined || tier === input.tier,
-                      ),
-                      ([instanceId]) =>
-                        rotationService.value.clearCooldown(ProviderInstanceId.make(instanceId)),
-                      { discard: true },
-                    );
-                  }),
+                    }),
+                  ),
                 );
               }),
             ),

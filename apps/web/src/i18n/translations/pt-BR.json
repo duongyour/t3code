@@ -23949,6 +23949,7 @@
   "70b1946aa87eca2f": [["tokens"], " tokens used"],
   "55ae5044bc9dc7fa": "Goal appears complete",
   "1d63b68dd9298986": "Waiting for your decision",
+  "0d6535f492046e80": "Auto Tab paused: review did not complete",
   "5a31e4ee37db32b0": "Assistant stopped after 10 auto-sent rounds",
   "7b708b52a66b15f9": "Assistant paused: unavailable",
   "401c522a333bc583": "Assistant stopped: goal completed",

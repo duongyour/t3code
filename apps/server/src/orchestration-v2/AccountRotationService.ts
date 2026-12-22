@@ -378,7 +378,10 @@ export class AccountRotationService extends Context.Service<
       readonly resetAt: string | null | undefined;
       readonly nowMs: number;
     }) => Effect.Effect<void>;
-    readonly clearCooldown: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
+    readonly clearCooldown: (
+      instanceId: ProviderInstanceId,
+      options?: { readonly clearApiQuota?: boolean },
+    ) => Effect.Effect<void>;
     readonly setCycleAnchor: (
       threadId: ThreadId,
       boundaryParentRunId: RunId,
@@ -470,7 +473,10 @@ export class AccountRotationService extends Context.Service<
         },
       );
 
-      const clearCooldown = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
+      const clearCooldown = Effect.fnUntraced(function* (
+        instanceId: ProviderInstanceId,
+        options?: { readonly clearApiQuota?: boolean },
+      ) {
         const prefix = `${instanceId}\0`;
         yield* Ref.update(stateRef, (state) => {
           let changed = false;
@@ -483,7 +489,7 @@ export class AccountRotationService extends Context.Service<
           }
           return changed ? { ...state, cooldowns: nextCooldowns } : state;
         });
-        if (Option.isSome(apiQuotaOption)) {
+        if (options?.clearApiQuota !== false && Option.isSome(apiQuotaOption)) {
           yield* apiQuotaOption.value.clearInstanceCooldown(instanceId);
         }
       });

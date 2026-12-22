@@ -792,6 +792,12 @@ const make = Effect.gen(function* () {
       });
       const cwd = input.cwd?.trim() || process.cwd();
       for (const candidate of providerCandidates.slice(0, 4)) {
+        const latestStatus = yield* apiQuota.getRotationStatus({
+          instanceId: candidate.instanceId,
+          model: candidate.selection.model,
+          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+        });
+        if (latestStatus.managed && latestStatus.exhausted) continue;
         const outcome = yield* runProviderCandidate(candidate, cwd, markerPrompt);
         if (outcome._tag === "Success") return outcome.result;
         lastError = outcome.detail;

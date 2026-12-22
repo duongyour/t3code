@@ -1074,7 +1074,7 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
                   const isLocked =
                     rule.rpmLimit === 0 || rule.tpmLimit === 0 || rule.rpdLimit === 0;
                   return (
-                    <TableRow key={`${rule.tier}:${rule.modelKey}`}>
+                    <TableRow key={`${rule.tier}:${rule.provider}:${rule.modelKey}`}>
                       <TableCell>
                         <div className={cn("flex items-center gap-2", isLocked && "opacity-65")}>
                           <span className="font-medium text-foreground">{rule.displayName}</span>
