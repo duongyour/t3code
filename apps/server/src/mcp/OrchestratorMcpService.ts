@@ -1836,9 +1836,21 @@ const make = Effect.gen(function* () {
                 }),
               );
             });
-            const alreadyAccepted = yield* threadManagement
-              .hasReceipt(commandId)
-              .pipe(Effect.orElseSucceed(() => false));
+            const mergeCommandId = CommandId.make(`notify-done-merge:${notification.batchId}`);
+            const alreadyAccepted = Option.isSome(sqlOpt)
+              ? yield* sqlOpt.value<{ readonly ok: number }>`
+                  SELECT 1 AS ok
+                  FROM orchestration_command_receipts
+                  WHERE command_id IN (${commandId}, ${mergeCommandId})
+                    AND aggregate_kind = 'thread'
+                    AND aggregate_id = ${notification.senderThreadId}
+                    AND status = 'accepted'
+                  LIMIT 1
+                `.pipe(
+                  Effect.map((rows) => rows.length > 0),
+                  Effect.orElseSucceed(() => false),
+                )
+              : false;
             if (alreadyAccepted) {
               markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
               recordDeliveredBatchId(

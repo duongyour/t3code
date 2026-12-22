@@ -4002,27 +4002,42 @@ const layerWsRpc = (
                     Effect.gen(function* () {
                       if (Option.isNone(rotationService)) return;
                       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-                      // P1-03: Scope RAM cooldown clears by poolKey when resetting a single model
-                      // so unrelated pools (e.g. opencode-go) stay protected, and support model reset across all accounts.
-                      const poolKeyForModel = (rawModel: string): string => {
-                        const lower = rawModel.trim().toLowerCase();
-                        if (lower.startsWith("opencode-go/")) return "opencode-go";
-                        if (
-                          lower.startsWith("3p") ||
-                          lower.includes("claude") ||
-                          lower.includes("opus") ||
-                          lower.includes("sonnet") ||
-                          lower.includes("haiku") ||
-                          lower.includes("gpt")
-                        ) {
-                          return "3p";
-                        }
-                        if (lower.includes("gemini")) return "gemini";
-                        return "default";
+                      const registryOption = yield* Effect.serviceOption(
+                        ProviderRegistry.ProviderRegistry,
+                      );
+                      const providers = Option.isSome(registryOption)
+                        ? yield* registryOption.value.getProviders.pipe(
+                            Effect.orElseSucceed(() => []),
+                          )
+                        : [];
+                      const providerById = new Map(
+                        providers.map((provider) => [provider.instanceId, provider]),
+                      );
+                      const modelWithProvider = (
+                        modelKey: string,
+                        providerHint: string | undefined,
+                      ): string => {
+                        const trimmed = modelKey.trim();
+                        if (trimmed.includes("/") || !providerHint) return trimmed;
+                        return `${providerHint.trim().toLowerCase()}/${trimmed}`;
                       };
-                      const poolKey =
-                        input.modelKey !== undefined ? poolKeyForModel(input.modelKey) : undefined;
-                      const hasRemainingCooldownForPool = (instanceId: string): boolean =>
+                      const poolKeyForInstanceModel = (
+                        instanceId: string,
+                        modelKey: string,
+                        providerHint: string | undefined,
+                      ): string => {
+                        const provider = providerById.get(ProviderInstanceId.make(instanceId));
+                        if (provider === undefined) return "default";
+                        return AccountRotationService.resolvePoolKey(
+                          provider.driver,
+                          modelWithProvider(modelKey, providerHint),
+                          provider.models,
+                        );
+                      };
+                      const hasRemainingCooldownForPool = (
+                        instanceId: string,
+                        targetPoolKey: string | undefined,
+                      ): boolean =>
                         snapshot.usage.some((row) => {
                           if (
                             row.instanceId !== instanceId ||
@@ -4031,19 +4046,30 @@ const layerWsRpc = (
                           ) {
                             return false;
                           }
-                          if (poolKey === undefined) return true;
-                          return poolKeyForModel(row.modelKey) === poolKey;
+                          if (targetPoolKey === undefined) return true;
+                          return (
+                            poolKeyForInstanceModel(instanceId, row.modelKey, row.provider) ===
+                            targetPoolKey
+                          );
                         });
-                      const clearOpts = {
-                        clearApiQuota: false,
-                        ...(poolKey !== undefined ? { poolKey } : {}),
+                      const clearInstanceIfReady = (instanceId: string) => {
+                        const targetPoolKey =
+                          input.modelKey !== undefined
+                            ? poolKeyForInstanceModel(instanceId, input.modelKey, input.provider)
+                            : undefined;
+                        if (hasRemainingCooldownForPool(instanceId, targetPoolKey)) {
+                          return Effect.void;
+                        }
+                        return rotationService.value.clearCooldown(
+                          ProviderInstanceId.make(instanceId),
+                          {
+                            clearApiQuota: false,
+                            ...(targetPoolKey !== undefined ? { poolKey: targetPoolKey } : {}),
+                          },
+                        );
                       };
                       if (input.instanceId !== undefined) {
-                        if (hasRemainingCooldownForPool(input.instanceId)) return;
-                        yield* rotationService.value.clearCooldown(
-                          ProviderInstanceId.make(input.instanceId),
-                          clearOpts,
-                        );
+                        yield* clearInstanceIfReady(input.instanceId);
                         return;
                       }
                       if (input.provider !== undefined && input.modelKey === undefined) {
@@ -4056,14 +4082,9 @@ const layerWsRpc = (
                       yield* Effect.forEach(
                         Array.from(candidateIds).filter((instanceId) => {
                           const instanceTier = snapshot.tierByInstance[instanceId] ?? "free";
-                          if (input.tier !== undefined && instanceTier !== input.tier) return false;
-                          return !hasRemainingCooldownForPool(instanceId);
+                          return input.tier === undefined || instanceTier === input.tier;
                         }),
-                        (instanceId) =>
-                          rotationService.value.clearCooldown(
-                            ProviderInstanceId.make(instanceId),
-                            clearOpts,
-                          ),
+                        clearInstanceIfReady,
                         { discard: true },
                       );
                     }),

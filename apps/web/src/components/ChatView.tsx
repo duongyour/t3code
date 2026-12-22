@@ -4416,6 +4416,21 @@ export default function ChatView(props: ChatViewProps) {
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
+                                latestAutoReviewRunId={(() => {
+                                  const items = serverProjection?.turnItems ?? EMPTY_TURN_ITEMS;
+                                  for (let i = items.length - 1; i >= 0; i -= 1) {
+                                    const item = items[i];
+                                    if (
+                                      item?.type === "user_message" &&
+                                      item.runId !== null &&
+                                      item.text.trim() ===
+                                        "Review the completed plan steps against the goal (read-only: check for bugs, missing tests, broken callers, and edge cases)."
+                                    ) {
+                                      return item.runId;
+                                    }
+                                  }
+                                  return null;
+                                })()}
                                 todoListSteps={(() => {
                                   const items = serverProjection?.turnItems ?? EMPTY_TURN_ITEMS;
                                   let nativeSteps: ReadonlyArray<{

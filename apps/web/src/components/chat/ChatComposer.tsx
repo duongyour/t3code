@@ -489,6 +489,7 @@ export interface ChatComposerHandle {
 export interface ChatComposerProps {
   todoListAllCompleted?: boolean | undefined;
   todoListSteps?: ReadonlyArray<{ readonly title: string; readonly status: string }> | undefined;
+  latestAutoReviewRunId?: string | null | undefined;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -3398,8 +3399,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     prevAssistantAutoSendByThreadRef.current.set(threadId, assistantAutoSend);
     const reviewTracking = reviewInFlightThreadRef.current.get(threadId);
     if (reviewTracking !== undefined) {
-      if (reviewTracking.reviewRunId === null && latestRunId !== reviewTracking.baselineRunId) {
-        const matchedRun = activeThreadRuns.find((run) => run.id === latestRunId);
+      if (
+        reviewTracking.reviewRunId === null &&
+        props.latestAutoReviewRunId &&
+        props.latestAutoReviewRunId !== reviewTracking.baselineRunId
+      ) {
+        const matchedRun = activeThreadRuns.find((run) => run.id === props.latestAutoReviewRunId);
         if (matchedRun !== undefined) {
           reviewTracking.reviewRunId = matchedRun.id;
         }
@@ -3454,7 +3459,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (reviewPending) {
       const timer = window.setTimeout(() => {
         if (!autoSubmitReadyRef.current || reviewInFlightThreadRef.current.has(threadId)) return;
-        const baselineRunId = latestRunId;
+        const baselineRunId = props.latestAutoReviewRunId ?? "";
         reviewInFlightThreadRef.current.set(threadId, { baselineRunId, reviewRunId: null });
         const reviewPrompt =
           "Review the completed plan steps against the goal (read-only: check for bugs, missing tests, broken callers, and edge cases).";
