@@ -158,6 +158,10 @@ import { androidBottomChromeLine, showAlert } from "../../ui/uikit.ts";
 import { openAttachment } from "../files/openAttachment.ts";
 import { AttachButton, AttachmentStrip, CompactAttachments } from "./AttachmentStrip.tsx";
 import {
+  ComposerPromptTemplatesButton,
+  ComposerPromptTemplatesCard,
+} from "./ComposerPromptTemplatesCard.tsx";
+import {
   assistantCitationDraftWithinLimit,
   openAssistantCitationSheet,
 } from "./AssistantCitationSheet.tsx";
@@ -641,6 +645,7 @@ export const Composer = memo(function Composer(props: {
   const [trigger, setTrigger] = useState<ComposerTrigger | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [usageOpenedAt, setUsageOpenedAt] = useState<number | null>(null);
+  const [isPromptTemplatesOpen, setIsPromptTemplatesOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [uploading, setUploading] = useState(false);
   // The handed-off text stays visible; this keeps it from being sent again or edited into the
@@ -1447,12 +1452,20 @@ export const Composer = memo(function Composer(props: {
   };
 
   const attachButton = (
-    <AttachButton
-      size={BUTTON}
-      enabled={editable}
-      supportsFiles={supportsFiles}
-      onPick={(source) => void pickDraftAttachments({ key: draftKey, environmentId, source })}
-    />
+    <View layout={{ flexDirection: "row", alignItems: "center" }}>
+      <AttachButton
+        size={BUTTON}
+        enabled={editable}
+        supportsFiles={supportsFiles}
+        onPick={(source) => void pickDraftAttachments({ key: draftKey, environmentId, source })}
+      />
+      <ComposerPromptTemplatesButton
+        size={BUTTON}
+        open={isPromptTemplatesOpen}
+        enabled={editable}
+        onToggle={() => setIsPromptTemplatesOpen((prev) => !prev)}
+      />
+    </View>
   );
   const compactControl =
     compaction.tokens === null ? null : (
@@ -1563,6 +1576,19 @@ export const Composer = memo(function Composer(props: {
       }}
       layout={outerLayout}
     >
+      {isPromptTemplatesOpen && trigger === null ? (
+        <ComposerPromptTemplatesCard
+          environmentId={environmentId}
+          onInsert={(content) => {
+            const current = draftRef.current;
+            const prefix = current.length > 0 && !/\s$/.test(current) ? "\n" : "";
+            replaceDraft(`${current}${prefix}${content}`);
+            setIsPromptTemplatesOpen(false);
+            editor.current?.focus();
+          }}
+          onClose={() => setIsPromptTemplatesOpen(false)}
+        />
+      ) : null}
       <ComposerCommandMenu
         threadRef={props.threadRef}
         draftKey={draftKey}

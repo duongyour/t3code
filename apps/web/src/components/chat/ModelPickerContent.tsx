@@ -30,6 +30,7 @@ import {
 import { ChevronRightIcon } from "lucide-react";
 import { ModelListRow } from "./ModelListRow";
 import { ModelPickerSidebar } from "./ModelPickerSidebar";
+import { ModelPickerAccountQuotaHeader } from "../usage/AccountQuotaDisplay";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
 import { getProviderStatusMessage, hasProviderSetup } from "./ProviderStatusBanner";
 import {
@@ -180,6 +181,7 @@ const MODEL_LIST_ESTIMATED_ITEM_SIZE = 32;
 const ROW_UNITS = 8;
 const ROW_SEPARATOR_UNITS = 0.5;
 const LIST_CHROME_UNITS = 15.5;
+const QUOTA_HEADER_UNITS = 16;
 
 function ModelListSeparator() {
   return <div className="h-0.5" />;
@@ -301,7 +303,7 @@ function ModelPickerList({
     <div
       className={cn(
         "relative min-h-0 overflow-hidden pr-px",
-        itemKeys.length > 0 ? "flex-1" : "h-0",
+        itemKeys.length > 0 ? "min-h-14 flex-1" : "h-0",
       )}
     >
       <ComboboxListVirtualized>
@@ -644,6 +646,30 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         : [],
     ),
   );
+  const hasQuotaHeaderUnits = instanceEntries.some((entry) => {
+    if (!matchesLockedProvider(entry)) return false;
+    const limits = entry.snapshot.usageLimits;
+    if (
+      !entry.enabled ||
+      !entry.installed ||
+      entry.snapshot.availability === "unavailable" ||
+      !limits
+    ) {
+      return false;
+    }
+    if (limits.unavailable) {
+      return (
+        entry.snapshot.auth.status !== "unauthenticated" &&
+        limits.unavailable.reason === "probeFailed"
+      );
+    }
+    if (limits.needsUsageAccess) {
+      return entry.snapshot.auth.status !== "unauthenticated";
+    }
+    return limits.windows.length > 0;
+  })
+    ? QUOTA_HEADER_UNITS
+    : 0;
   const isLocked = lockedProvider !== null;
   const isSearching = searchQuery.trim().length > 0;
   // Fit the tallest tab so switching tabs never resizes the popup and moves the rail under the cursor.
@@ -976,7 +1002,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       <div
         ref={pickerContentRef}
         className={cn(
-          "relative flex w-screen max-w-90 flex-row overflow-hidden",
+          "relative flex w-screen max-w-120 flex-row overflow-hidden",
           props.docked ? "max-sm:h-56 max-sm:w-full max-sm:max-w-none" : "max-h-86.5",
         )}
         // Docked, the popup sets the height; a minimum here would overflow short windows.
@@ -986,7 +1012,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             : isSearching
               ? { height: searchHeight }
               : {
-                  minHeight: `min(calc(var(--spacing) * ${tallestTabUnits + LIST_CHROME_UNITS} + 1px), calc(var(--spacing) * 86.5))`,
+                  minHeight: `min(calc(var(--spacing) * ${tallestTabUnits + LIST_CHROME_UNITS + hasQuotaHeaderUnits} + 1px), calc(var(--spacing) * 86.5))`,
                 }
         }
         data-model-picker-content="true"
@@ -997,7 +1023,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             onSelectInstance={handleSelectInstance}
             onFocusSearch={focusSearchInput}
             instanceEntries={sidebarInstanceEntries}
-            badgeTextByInstanceId={badgeTextByInstanceId}
             showFavorites
             {...(props.onAddProvider ? { onAddProvider: props.onAddProvider } : {})}
             {...(selectableUnavailableInstanceIds ? { selectableUnavailableInstanceIds } : {})}
@@ -1154,6 +1179,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               onMouseDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
             />
+
+            {!isSearching && selectedEntry ? (
+              <ModelPickerAccountQuotaHeader
+                environmentId={props.environmentId}
+                entry={selectedEntry}
+              />
+            ) : null}
 
             <ModelPickerList
               listRef={modelListRef}

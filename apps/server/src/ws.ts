@@ -2,6 +2,7 @@ import {
   AgentToolsListError,
   GitCommandError,
   OrchestrationDispatchCommandError,
+  ProviderInstanceId,
 } from "@t3tools/contracts";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
@@ -17,6 +18,7 @@ import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequ
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
+import * as AccountRotationService from "./orchestration-v2/AccountRotationService.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import { CanRememberProjectApproval } from "./orchestration-v2/CommandPolicy.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
@@ -157,6 +159,8 @@ import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.t
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
+import * as ApiQuotaService from "./apiQuota/ApiQuotaService.ts";
+import * as MainReplyAssistantService from "./apiQuota/MainReplyAssistantService.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
@@ -3381,6 +3385,8 @@ const layerWsRpc = (
         const providerSessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
         const scheduledTasks = yield* ScheduledTasks.ScheduledTaskService;
         const homeWidgets = yield* HomeWidgets.HomeWidgetService;
+        const apiQuota = yield* ApiQuotaService.ApiQuotaService;
+        const mainReplyAssistant = yield* MainReplyAssistantService.MainReplyAssistantService;
         const workflows = yield* Workflows.Workflows;
         const workflowDefinitions = yield* WorkflowRuntime.WorkflowDefinitions;
         // The service's messages are built from its own attributes, so they are safe to send.
@@ -3983,6 +3989,27 @@ const layerWsRpc = (
             Effect.annotateCurrentSpan({ "home_widget.id": input.id }).pipe(
               Effect.andThen(homeWidgets.delete(input.id)),
             ),
+          [WS_METHODS.apiQuotaGet]: (_input) => apiQuota.getSnapshot(),
+          [WS_METHODS.apiQuotaUpdateLimit]: (input) => apiQuota.updateLimit(input),
+          [WS_METHODS.apiQuotaUpdateUsage]: (input) =>
+            apiQuota.updateUsage(input).pipe(
+              Effect.tap(() => {
+                if (input.action !== "reset" || input.modelKey !== undefined) {
+                  return Effect.void;
+                }
+                return Effect.serviceOption(AccountRotationService.AccountRotationService).pipe(
+                  Effect.flatMap((rotationService) => {
+                    if (Option.isNone(rotationService) || input.instanceId === undefined) {
+                      return Effect.void;
+                    }
+                    return rotationService.value.clearCooldown(
+                      ProviderInstanceId.make(input.instanceId),
+                    );
+                  }),
+                );
+              }),
+            ),
+          [WS_METHODS.apiQuotaSuggestMainReply]: (input) => mainReplyAssistant.suggest(input),
           [WS_METHODS.scheduledTasksDelete]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.delete(input)),
@@ -4226,6 +4253,14 @@ const layerWsRpc = (
                     }),
                 ),
               );
+              if (outcome === "reset") {
+                const rotationService = yield* Effect.serviceOption(
+                  AccountRotationService.AccountRotationService,
+                );
+                if (Option.isSome(rotationService)) {
+                  yield* rotationService.value.clearCooldown(input.instanceId);
+                }
+              }
               return { outcome };
             }),
           [WS_METHODS.providerAuthStart]: (input) => providerAuth.start(input, currentSessionId),

@@ -17,6 +17,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV, PORTABLE_PROVIDER_HOME_ENV } from "@t3tools/shared/portableMode";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -2444,4 +2445,98 @@ describe("parseAgentSessionTranscript", () => {
         : { title: thread.title, texts: thread.messages.map((message) => message.text) },
     ).toEqual(expected);
   });
+});
+
+it.layer(NodeServices.layer)("AgentSessionScanner portable isolation", (it) => {
+  it.effect("ignores host Claude/Codex/Pi homes and only scans portable directories", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-scanner-portable-" });
+      const hostHome = path.join(root, "host-home");
+      const hostWorkspace = path.join(root, "host-workspace");
+      const portableDir = path.join(root, "portable", "data");
+      const portableBaseDir = path.join(portableDir, "t3-home");
+      const portableProviderHome = path.join(portableDir, "provider-home");
+      const portableWorkspace = path.join(root, "portable-workspace");
+
+      yield* fs.makeDirectory(hostWorkspace, { recursive: true });
+      yield* fs.makeDirectory(portableWorkspace, { recursive: true });
+      yield* fs.makeDirectory(path.join(hostHome, ".claude", "projects", "-host"), {
+        recursive: true,
+      });
+      yield* fs.writeFileString(
+        path.join(hostHome, ".claude", "projects", "-host", "host-session.jsonl"),
+        `${JSON.stringify({
+          type: "user",
+          cwd: hostWorkspace,
+          sessionId: "host-claude-1",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          message: { role: "user", content: "Host prompt" },
+        })}\n`,
+      );
+
+      yield* fs.makeDirectory(
+        path.join(portableProviderHome, ".codex", "sessions", "2026", "01", "01"),
+        { recursive: true },
+      );
+      yield* fs.writeFileString(
+        path.join(
+          portableProviderHome,
+          ".codex",
+          "sessions",
+          "2026",
+          "01",
+          "01",
+          "rollout-portable-1.jsonl",
+        ),
+        `${JSON.stringify({
+          type: "session_meta",
+          payload: { id: "portable-codex-1", cwd: portableWorkspace },
+        })}\n${JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Portable prompt" }],
+          },
+        })}\n`,
+      );
+
+      const portableLayer = AgentSessionScanner.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              providerInstances: {
+                [ProviderInstanceId.make("claudeAgent")]: {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                },
+                [ProviderInstanceId.make("codex")]: {
+                  driver: ProviderDriverKind.make("codex"),
+                },
+              },
+            }),
+            ServerConfig.layerTest(portableWorkspace, portableBaseDir),
+            layerSeededStores({ claudeHomePath: hostHome, codexHomePath: hostHome }),
+          ),
+        ),
+        Layer.provideMerge(Layer.succeed(HostProcess.HomeDirectory, hostHome)),
+        Layer.provideMerge(
+          Layer.succeed(HostProcess.Environment, {
+            HOME: hostHome,
+            USERPROFILE: hostHome,
+            CODEX_HOME: path.join(hostHome, "env-codex"),
+            [PORTABLE_DIR_ENV]: portableDir,
+            [PORTABLE_PROVIDER_HOME_ENV]: portableProviderHome,
+          }),
+        ),
+      );
+
+      const result = yield* Effect.gen(function* () {
+        return yield* (yield* AgentSessionScanner.AgentSessionScanner).scan;
+      }).pipe(Effect.provide(portableLayer));
+
+      expect(result.candidates.map((candidate) => candidate.path)).toEqual([portableWorkspace]);
+    }),
+  );
 });

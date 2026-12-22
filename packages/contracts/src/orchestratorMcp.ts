@@ -477,6 +477,14 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   /** Absent from linked environments that predate it. */
   pinned: Schema.optional(Schema.Boolean),
   group: Schema.optional(ThreadGroup),
+  /** User-assigned thread identity (role and optional tag) for @mention resolution. */
+  identity: Schema.optional(
+    Schema.Struct({
+      role: Schema.String,
+      tag: Schema.optional(Schema.String),
+    }),
+  ),
+  subagentsDisabled: Schema.optional(Schema.Boolean),
   /** Absent from linked environments that predate it. */
   blockedOnThreadWait: Schema.optional(Schema.Boolean),
   /** Absent from linked environments that predate it. */
@@ -563,6 +571,14 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   /** Absent from linked environments that predate it. */
   pinned: Schema.optional(Schema.Boolean),
   group: Schema.optional(ThreadGroup),
+  /** User-assigned thread identity (role and optional tag) for @mention resolution. */
+  identity: Schema.optional(
+    Schema.Struct({
+      role: Schema.String,
+      tag: Schema.optional(Schema.String),
+    }),
+  ),
+  subagentsDisabled: Schema.optional(Schema.Boolean),
   /** Absent from linked environments that predate it. */
   blockedOnThreadWait: Schema.optional(Schema.Boolean),
   /** Absent from linked environments that predate it. */
@@ -631,6 +647,21 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
   threadId: ThreadId,
   message: OrchestratorMcpPrompt,
   mode: Schema.optional(Schema.Literals(["auto", "queue", "steer", "restart"])),
+  instanceId: Schema.optional(ProviderInstanceId),
+  model: Schema.optional(TrimmedNonEmptyString),
+  rotationGroupId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  notifyOnDone: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Override the target thread's 'Notify on done' setting. When true, always notify the calling thread once this thread finishes (batched across threads sent in the same turn unless notifyGroup is set), including its final assistant message, even if the user left the checkbox unchecked. When false, suppress notification even if checked. Omit to follow the user's checkbox.",
+    }),
+  ),
+  notifyGroup: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        'Optional completion-report mode per thread (implies notifyOnDone: true when notifyOnDone is omitted). Pass "immediate" to report this thread as soon as it finishes without waiting for others. Pass any group name (e.g. "bc", "phase-1") to batch together threads sharing that name within the current turn (each new turn creates a fresh group). Omit to use the default same-turn batch.',
+    }),
+  ),
   freshContext: Schema.optional(
     Schema.Boolean.annotate({
       description:

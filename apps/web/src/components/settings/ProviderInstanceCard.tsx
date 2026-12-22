@@ -17,11 +17,12 @@ import {
 } from "lucide-react";
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
-import { Fragment, useState, type ReactElement, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactElement, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   isProviderDriverKind,
   resolveProviderInstanceEnabled,
+  type ApiQuotaTier,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   type ProviderInstanceId,
@@ -69,6 +70,11 @@ import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { PROVIDER_PRESENTATION } from "../usage/usageProviders";
 import { UsageAccessReads } from "../usage/UsageAccessReads";
+import {
+  ProviderEditorQuotaContent,
+  ProviderListQuotaSummary,
+  shouldShowProviderListQuota,
+} from "../usage/AccountQuotaDisplay";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
@@ -89,7 +95,185 @@ import {
   getProviderVersionLabel,
   providerAuthLabel,
 } from "./providerStatus";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  computeFreeApiHiddenModels,
+  isApiQuotaAccount,
+  isFreeApiModel,
+  readFreeApiAutoHiddenModels,
+  writeFreeApiAutoHiddenModels,
+} from "./apiQuotaHelpers";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+
+function useProviderApiQuotaTier(
+  environmentId: EnvironmentId | undefined,
+  instanceId: ProviderInstanceId,
+  enabled: boolean,
+) {
+  const getApiQuota = useAtomCommand(serverEnvironment.getApiQuota, { reportFailure: false });
+  const updateApiQuotaLimit = useAtomCommand(serverEnvironment.updateApiQuotaLimit, {
+    reportFailure: false,
+  });
+  const scopeKey = `${environmentId ?? ""}:${instanceId}`;
+  const [tierEntry, setTierEntry] = useState<{
+    readonly key: string;
+    readonly value: ApiQuotaTier | null;
+    readonly limits: ReadonlyArray<import("@t3tools/contracts").ApiQuotaLimitRule> | undefined;
+  }>({ key: scopeKey, value: null, limits: undefined });
+  const tier = tierEntry.key === scopeKey ? tierEntry.value : null;
+  const freeRules = tierEntry.key === scopeKey ? tierEntry.limits : undefined;
+  const [saving, setSaving] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the instance's saved API quota tier from the selected environment server
+  useEffect(() => {
+    if (!enabled || environmentId === undefined) return;
+    let active = true;
+    void getApiQuota({ environmentId, input: {} }).then((result) => {
+      if (!active || result._tag !== "Success") return;
+      setTierEntry({
+        key: `${environmentId}:${instanceId}`,
+        value: result.value.tierByInstance[instanceId] ?? null,
+        limits: result.value.limits,
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [enabled, environmentId, getApiQuota, instanceId]);
+
+  const setApiTier = async (nextTier: ApiQuotaTier): Promise<boolean> => {
+    if (environmentId === undefined) return false;
+    setSaving(true);
+    const result = await updateApiQuotaLimit({
+      environmentId,
+      input: { action: "set-tier", instanceId, tier: nextTier },
+    });
+    setSaving(false);
+    if (result._tag !== "Success") return false;
+    setTierEntry({
+      key: scopeKey,
+      value: nextTier,
+      limits: result.value.limits,
+    });
+    return true;
+  };
+
+  return { tier, freeRules, saving, setApiTier };
+}
+
+function ProviderFreeApiRow({
+  environmentId,
+  instanceId,
+  displayName,
+  tier,
+  freeRules,
+  saving,
+  models,
+  hiddenModels,
+  readOnly,
+  onSetTier,
+  onHiddenModelsChange,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+  readonly displayName: string;
+  readonly tier: ApiQuotaTier | null;
+  readonly freeRules: ReadonlyArray<import("@t3tools/contracts").ApiQuotaLimitRule> | undefined;
+  readonly saving: boolean;
+  readonly models: ReadonlyArray<ServerProviderModel>;
+  readonly hiddenModels: ReadonlyArray<string>;
+  readonly readOnly: boolean;
+  readonly onSetTier: (nextTier: ApiQuotaTier) => Promise<boolean>;
+  readonly onHiddenModelsChange: (
+    next: ReadonlyArray<string>,
+    affectedModels: ReadonlyArray<string>,
+  ) => void;
+}) {
+  const gt = useGT();
+  const hiddenSet = new Set(hiddenModels);
+  const paidEnabledCount = models.filter(
+    (model) => !model.isCustom && !isFreeApiModel(model, freeRules) && !hiddenSet.has(model.slug),
+  ).length;
+
+  const applyFreeFilter = () => {
+    const affected = models.filter((model) => !model.isCustom).map((model) => model.slug);
+    if (affected.length === 0) return;
+    const paidHidden = computeFreeApiHiddenModels(models, freeRules);
+    const newlyHidden = paidHidden.filter((slug) => !hiddenSet.has(slug));
+    const existingAutoHidden = readFreeApiAutoHiddenModels(environmentId, instanceId);
+    writeFreeApiAutoHiddenModels(environmentId, instanceId, [
+      ...existingAutoHidden,
+      ...newlyHidden,
+    ]);
+    const nextHidden = Array.from(new Set([...hiddenModels, ...paidHidden]));
+    const enabledCount = affected.length - paidHidden.length;
+    onHiddenModelsChange(nextHidden, affected);
+    toastManager.add(
+      stackedThreadToast({
+        type: "success",
+        title: gt`Free API enabled`,
+        description: gt`Selected ${{ enabledCount }} free models and hid ${{ hiddenCount: paidHidden.length }} paid-only models.`,
+      }),
+    );
+  };
+
+  const handleToggle = async (checked: boolean) => {
+    const nextTier: ApiQuotaTier = checked ? "free" : "paid";
+    const ok = await onSetTier(nextTier);
+    if (!ok) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Could not update Free API setting`,
+        }),
+      );
+      return;
+    }
+    const affected = models.filter((model) => !model.isCustom).map((model) => model.slug);
+    if (affected.length === 0) return;
+    if (checked) {
+      applyFreeFilter();
+    } else {
+      const autoHiddenSet = new Set(readFreeApiAutoHiddenModels(environmentId, instanceId));
+      writeFreeApiAutoHiddenModels(environmentId, instanceId, []);
+      if (autoHiddenSet.size > 0) {
+        const nextHidden = hiddenModels.filter((slug) => !autoHiddenSet.has(slug));
+        onHiddenModelsChange(nextHidden, Array.from(autoHiddenSet));
+      }
+    }
+  };
+
+  return (
+    <SettingsRow
+      title={gt`Free API`}
+      description={gt`Keep only free-tier models enabled and track this account under API Free quota.`}
+      control={
+        <div className="flex items-center gap-2">
+          {tier === "free" && paidEnabledCount > 0 ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={readOnly || saving}
+              onClick={applyFreeFilter}
+            >
+              <T>
+                Sync <Var>{paidEnabledCount}</Var> paid models
+              </T>
+            </Button>
+          ) : null}
+          <Switch
+            checked={tier === "free"}
+            disabled={readOnly || saving}
+            onCheckedChange={(checked) => void handleToggle(Boolean(checked))}
+            aria-label={gt`Free API for ${{ provider: displayName }}`}
+          />
+        </div>
+      }
+    />
+  );
+}
 
 const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
@@ -981,10 +1165,23 @@ export function ProviderInstanceCard({
       return onUpdate({ ...rest, config: nextConfig } as ProviderInstanceConfig);
     },
   );
-  const modelsForDisplay = deriveProviderModelsForDisplay({
+  const isApiAccount = isApiQuotaAccount(liveProvider, instance);
+  const apiQuota = useProviderApiQuotaTier(
+    environmentId,
+    instanceId,
+    mode === "editor" && isApiAccount,
+  );
+  const isFreeApiMode = isApiAccount && apiQuota.tier === "free";
+  const allModelsForDisplay = deriveProviderModelsForDisplay({
     liveModels: liveProvider?.models,
     customModels,
   });
+  const paidOnlyModelsFiltered = isFreeApiMode
+    ? allModelsForDisplay.filter((model) => !model.isCustom && !isFreeApiModel(model)).length
+    : 0;
+  const modelsForDisplay = isFreeApiMode
+    ? allModelsForDisplay.filter((model) => model.isCustom || isFreeApiModel(model))
+    : allModelsForDisplay;
   const updateDisplayName = (value: string) => {
     const trimmed = value.trim();
     const { displayName: _omit, ...rest } = instance;
@@ -1226,12 +1423,25 @@ export function ProviderInstanceCard({
     </Popover>
   ) : null;
 
+  const limits = liveProvider?.usageLimits;
+  const showEditorQuotaRow =
+    enabled &&
+    liveProvider !== undefined &&
+    limits !== undefined &&
+    (limits.windows.length > 0 ||
+      limits.needsUsageAccess === true ||
+      limits.externalUsage !== undefined ||
+      limits.resetCredits !== undefined ||
+      (limits.unavailable?.reason === "probeFailed" &&
+        liveProvider.auth.status !== "unauthenticated"));
+
   if (mode === "list") {
+    const showListQuota = shouldShowProviderListQuota(enabled, liveProvider);
     return (
       <div
         data-slot="settings-row"
         className={cn(
-          "group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
+          "@container/provider-row group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
           selected
             ? "bg-foreground/[0.06] forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2"
             : "hover:bg-muted/25",
@@ -1251,42 +1461,65 @@ export function ProviderInstanceCard({
             aria-pressed={selected}
           />
           {titleIconNode}
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-2">
-              <span dir="auto" className="truncate text-sm font-medium text-foreground">
-                {displayName}
-              </span>
-              {versionLabel ? (
-                <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
-                  {versionLabel}
-                </code>
-              ) : null}
-              {versionAdvisoryNode}
-            </span>
-            <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
-              {statusDotNode && !updateProgress ? (
-                <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
-              ) : null}
-              <ProviderStatusDiagnostic detail={statusDiagnostic}>
-                <span
-                  tabIndex={statusDiagnostic ? 0 : undefined}
-                  aria-live="polite"
-                  className="pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]"
-                >
-                  {updateProgress ? (
-                    gt`Updating · ${{ progress: updateProgress }}`
-                  ) : (
-                    <>
-                      {summary.headline}
-                      {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
-                    </>
-                  )}
+          <div className="flex min-w-0 flex-1 flex-col gap-2 @min-[28rem]/provider-row:flex-row @min-[28rem]/provider-row:items-center @min-[28rem]/provider-row:justify-between @min-[28rem]/provider-row:gap-4">
+            <span
+              className={cn(
+                "min-w-0",
+                showListQuota
+                  ? "@min-[28rem]/provider-row:w-38 @min-[35rem]/provider-row:w-44 @min-[28rem]/provider-row:shrink-0"
+                  : "@min-[28rem]/provider-row:flex-1",
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <span dir="auto" className="truncate text-sm font-medium text-foreground">
+                  {displayName}
                 </span>
-              </ProviderStatusDiagnostic>
+                {versionLabel ? (
+                  <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
+                    {versionLabel}
+                  </code>
+                ) : null}
+                {versionAdvisoryNode}
+              </span>
+              <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
+                {statusDotNode && !updateProgress ? (
+                  <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
+                ) : null}
+                <ProviderStatusDiagnostic detail={statusDiagnostic}>
+                  <span
+                    tabIndex={statusDiagnostic ? 0 : undefined}
+                    aria-live="polite"
+                    className="pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]"
+                  >
+                    {updateProgress ? (
+                      gt`Updating · ${{ progress: updateProgress }}`
+                    ) : (
+                      <>
+                        {summary.headline}
+                        {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
+                      </>
+                    )}
+                  </span>
+                </ProviderStatusDiagnostic>
+              </span>
             </span>
-          </span>
+            {showListQuota ? (
+              <div className="min-w-0 @min-[28rem]/provider-row:flex @min-[28rem]/provider-row:flex-1 @min-[28rem]/provider-row:justify-center">
+                <ProviderListQuotaSummary
+                  instanceId={instanceId}
+                  driver={instance.driver}
+                  provider={liveProvider}
+                  accentColor={accentColor}
+                  enabled={enabled}
+                  readOnly={readOnly}
+                  onSelect={onSelect}
+                  onAllowUsageAccess={() => updateUsageAccess(true)}
+                />
+              </div>
+            ) : null}
+          </div>
         </div>
-        <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
+        <span className="pointer-events-none relative z-10 flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
           {projectOverride?.value !== undefined ? (
             <span className="flex items-center">
               <ProjectOverrideInheritance
@@ -1484,6 +1717,33 @@ export function ProviderInstanceCard({
             }
           />
         ) : null}
+        {showEditorQuotaRow ? (
+          <SettingsRow title={gt`Usage limits`}>
+            <ProviderEditorQuotaContent
+              environmentId={environmentId}
+              instanceId={instanceId}
+              provider={liveProvider}
+              accentColor={accentColor}
+              readOnly={readOnly}
+              onAllowUsageAccess={() => updateUsageAccess(true)}
+            />
+          </SettingsRow>
+        ) : null}
+        {environmentId !== undefined && isApiAccount ? (
+          <ProviderFreeApiRow
+            environmentId={environmentId}
+            instanceId={instanceId}
+            displayName={displayName}
+            tier={apiQuota.tier}
+            freeRules={apiQuota.freeRules}
+            saving={apiQuota.saving}
+            models={allModelsForDisplay}
+            hiddenModels={hiddenModels}
+            readOnly={readOnly}
+            onSetTier={apiQuota.setApiTier}
+            onHiddenModelsChange={onHiddenModelsChange}
+          />
+        ) : null}
       </SettingsSection>
 
       {setup || environmentFields.length > 0 ? (
@@ -1583,10 +1843,17 @@ export function ProviderInstanceCard({
         <SettingsSection title={gt`Models`}>
           <div className="px-3 py-3 sm:px-4">
             <p className="mb-3 text-xs text-muted-foreground">
-              <T>
-                Model preferences and custom models are saved on the selected environment and shared
-                across connected devices.
-              </T>
+              {isFreeApiMode && paidOnlyModelsFiltered > 0 ? (
+                <T>
+                  Free API is active: showing free models only (<Var>{paidOnlyModelsFiltered}</Var>{" "}
+                  paid-only models hidden). Turn off Free API to show all models.
+                </T>
+              ) : (
+                <T>
+                  Model preferences and custom models are saved on the selected environment and
+                  shared across connected devices.
+                </T>
+              )}
             </p>
             <ProviderModelsSection
               canManageCustomModels={!readOnly}

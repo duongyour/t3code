@@ -8,6 +8,7 @@ import type {
 } from "@t3tools/provider-core/server/usage";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -138,6 +139,10 @@ const make = Effect.gen(function* () {
   const dataRoots = Effect.fn("AntigravityUsage.dataRoots")(function* (
     environment: NodeJS.ProcessEnv,
   ) {
+    const hostEnvironment = yield* HostProcess.Environment;
+    if (isPortableModeEnv(environment) || isPortableModeEnv(hostEnvironment)) {
+      return [];
+    }
     const home = yield* HostProcess.HomeDirectory;
     const configured = environment["ANTIGRAVITY_DATA_DIR"]
       ?.split(",")

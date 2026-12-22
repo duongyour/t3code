@@ -5,20 +5,23 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { CodexSettings } from "@t3tools/contracts";
+import { CodexSettings, ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { PORTABLE_DIR_ENV, PORTABLE_PROVIDER_HOME_ENV } from "@t3tools/shared/portableMode";
 import {
   CodexShadowHomeEntryConflictError,
   CodexShadowHomePathConflictError,
   materializeCodexShadowHome,
+  resolveCodexEnvironmentHome,
   resolveCodexHomeLayout,
+  resolveCodexIsolatedHomePath,
 } from "./CodexHomeLayout.ts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 const decodeCodexSettingsValue = Schema.decodeSync(CodexSettings);
 
 const decodeCodexSettings = (input: {
   readonly enabled?: boolean;
+  readonly setupMode?: "existing" | "managed";
   readonly homePath?: string;
   readonly shadowHomePath?: string;
   readonly customModels?: readonly string[];
@@ -87,6 +90,88 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             effectiveHomePath: expectedSharedHome,
             continuationKey: `codex:home:${expectedSharedHome}`,
           });
+        }),
+    );
+
+    it.effect(
+      "auto-isolates non-default Codex instances into distinct stateDir directories unless explicitly configured",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const stateDir = yield* makeTempDir("t3code-codex-state-");
+          const portableRoot = yield* makeTempDir("t3code-portable-codex-");
+          const portableProviderHome = path.join(portableRoot, "provider-home");
+
+          const codexDefault = yield* resolveCodexHomeLayout(decodeCodexSettings({}), {
+            instanceId: ProviderInstanceId.make("codex"),
+            stateDir,
+          }).pipe(
+            Effect.provideService(HostProcess.Environment, {
+              [PORTABLE_DIR_ENV]: portableRoot,
+              [PORTABLE_PROVIDER_HOME_ENV]: portableProviderHome,
+            }),
+          );
+
+          const codexSecond = yield* resolveCodexHomeLayout(
+            decodeCodexSettings({ setupMode: "existing" }),
+            {
+              instanceId: ProviderInstanceId.make("codex_2"),
+              stateDir,
+            },
+          ).pipe(
+            Effect.provideService(HostProcess.Environment, {
+              [PORTABLE_DIR_ENV]: portableRoot,
+              [PORTABLE_PROVIDER_HOME_ENV]: portableProviderHome,
+            }),
+          );
+
+          const codexCaseUpper = yield* resolveCodexHomeLayout(decodeCodexSettings({}), {
+            instanceId: ProviderInstanceId.make("codex_Work"),
+            stateDir,
+          });
+          const codexCaseLower = yield* resolveCodexHomeLayout(decodeCodexSettings({}), {
+            instanceId: ProviderInstanceId.make("codex_work"),
+            stateDir,
+          });
+
+          const customHome = path.join(stateDir, "custom-codex");
+          const explicitOverride = yield* resolveCodexHomeLayout(
+            decodeCodexSettings({ homePath: customHome }),
+            {
+              instanceId: ProviderInstanceId.make("codex_3"),
+              stateDir,
+            },
+          );
+
+          expect(codexDefault.effectiveHomePath).toBe(path.join(portableProviderHome, ".codex"));
+          expect(codexSecond.effectiveHomePath).toBe(
+            resolveCodexIsolatedHomePath(path, stateDir, ProviderInstanceId.make("codex_2")),
+          );
+          expect(codexSecond.effectiveHomePath).not.toBe(codexDefault.effectiveHomePath);
+          expect(codexSecond.continuationKey).not.toBe(codexDefault.continuationKey);
+          expect(codexCaseUpper.effectiveHomePath).not.toBe(codexCaseLower.effectiveHomePath);
+          expect(explicitOverride.effectiveHomePath).toBe(customHome);
+          expect(
+            resolveCodexEnvironmentHome({
+              instanceId: ProviderInstanceId.make("codex_2"),
+              isPortable: false,
+              inheritedCodexHome: "/host/.codex",
+            }),
+          ).toBeUndefined();
+          expect(
+            resolveCodexEnvironmentHome({
+              instanceId: ProviderInstanceId.make("codex"),
+              isPortable: false,
+              inheritedCodexHome: "/host/.codex",
+            }),
+          ).toBe("/host/.codex");
+          expect(
+            resolveCodexEnvironmentHome({
+              instanceId: ProviderInstanceId.make("codex"),
+              isPortable: true,
+              inheritedCodexHome: "/host/.codex",
+            }),
+          ).toBeUndefined();
         }),
     );
   });

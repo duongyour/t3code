@@ -73,6 +73,7 @@ import {
 } from "../mcp/mcpEnvironmentReferences.ts";
 import { readLoginShellVariables } from "../os-jank.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { resolveThreadRotationPolicy } from "./AccountRotationService.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -3205,20 +3206,23 @@ export const layerWithOptions = (
         };
         // Stops the stalled turn; its interrupted terminal is then reported as the retry's failure.
         const stopStalledRetry = Effect.fn("ProviderSessionManager.stopStalledRetry")(
-          function* (item: ProviderRetryItem) {
-            if (runningRetries.get(item.providerTurnId) !== item) return;
+          function* (item: ProviderRetryItem, skipIfActive: boolean) {
+            if (runningRetries.get(item.providerTurnId) !== item) return true;
             // The terminal this stop causes must not interrupt the stop itself.
             stallTimers.delete(item.providerTurnId);
             const current = (yield* Ref.get(sessions)).get(
               sessionKey(entry.runtime.providerSessionId),
             );
-            if (current?.runtime !== entry.runtime) return;
+            if (current?.runtime !== entry.runtime) return true;
             const { providerThread } = yield* projectionStore.getProviderControlContext(
               item.threadId,
               { providerThreadId: item.providerThreadId, providerTurnId: item.providerTurnId },
             );
             if (providerThread === undefined || runningRetries.get(item.providerTurnId) !== item)
-              return;
+              return false;
+            if (skipIfActive && activeSinceCheck.has(item.providerTurnId)) {
+              return false;
+            }
             stalledRetries.set(item.providerTurnId, item);
             yield* entry.exposedRuntime
               .interruptTurn({ providerThread, providerTurnId: item.providerTurnId })
@@ -3339,18 +3343,56 @@ export const layerWithOptions = (
               return;
             }
             yield* stopStallTimer(item.providerTurnId);
+            const retryDelayMs = item.retry.retryDelayMs ?? 0;
+            // Daily/long-horizon usage limits (e.g. Google Free 20 RPD returning 15m+ retries)
+            // should fail immediately so account rotation or the user can recover without hanging.
+            const isLongUsageLimitRetry =
+              item.failure.class === "usage_limit" &&
+              (retryDelayMs >= 5 * 60_000 ||
+                /requests per day|per day on free tier|daily limit|retry in \d+h/i.test(
+                  item.failure.message,
+                ));
             const window = Duration.sum(
               PROVIDER_RETRY_STALL_TIMEOUT,
-              Duration.millis(item.retry.retryDelayMs ?? 0),
+              Duration.millis(retryDelayMs),
             );
-            const timer = yield* Effect.gen(function* () {
+            const runNormalWatchdog = Effect.gen(function* () {
               // Only a thread that stayed silent for a whole window has stalled.
               do {
                 activeSinceCheck.delete(item.providerTurnId);
                 yield* Effect.sleep(window);
               } while (activeSinceCheck.has(item.providerTurnId));
-              yield* stopStalledRetry(item);
-            }).pipe(Effect.forkChild({ startImmediately: true }));
+              yield* stopStalledRetry(item, false);
+            });
+            const rotationEnabledForThread =
+              isLongUsageLimitRetry && Option.isSome(serverSettings)
+                ? yield* serverSettings.value.getSettings.pipe(
+                    Effect.map(
+                      (settings) => resolveThreadRotationPolicy(settings, item.threadId).enabled,
+                    ),
+                    Effect.orElseSucceed(() => false),
+                  )
+                : false;
+            if (isLongUsageLimitRetry && rotationEnabledForThread) {
+              // Fork so the current retry event finishes ingesting and interruptTurn cannot block the pump.
+              // Clear activity marker first and fall back to the normal watchdog if streaming recovers.
+              activeSinceCheck.delete(item.providerTurnId);
+              const immediateTimer = yield* Effect.gen(function* () {
+                yield* Effect.sleep(Duration.millis(250));
+                if (!activeSinceCheck.has(item.providerTurnId)) {
+                  const stopped = yield* stopStalledRetry(item, true);
+                  if (stopped !== false) return;
+                }
+                if (runningRetries.get(item.providerTurnId) === item) {
+                  yield* runNormalWatchdog;
+                }
+              }).pipe(Effect.forkChild({ startImmediately: true }));
+              stallTimers.set(item.providerTurnId, immediateTimer);
+              return;
+            }
+            const timer = yield* runNormalWatchdog.pipe(
+              Effect.forkChild({ startImmediately: true }),
+            );
             stallTimers.set(item.providerTurnId, timer);
           }),
         };

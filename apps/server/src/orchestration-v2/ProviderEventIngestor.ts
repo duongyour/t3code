@@ -1,3 +1,4 @@
+import { triggerCompletionNotify } from "./ThreadCompletionNotifier.ts";
 import {
   NodeId,
   CommandId,
@@ -24,6 +25,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlError from "effect/sql/SqlError";
 
@@ -42,6 +44,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failure";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ApiQuotaService from "../apiQuota/ApiQuotaService.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
@@ -276,12 +279,15 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const apiQuotaOption = yield* Effect.serviceOption(ApiQuotaService.ApiQuotaService);
     const analytics = yield* ProviderTurnAnalytics;
     const agentScope = yield* AgentScope;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
+    const completedTurnNotify = new Set<string>();
+    const seenTurnStepUsage = new Map<string, Set<string>>();
 
     const makeDomainEvent =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -1063,27 +1069,117 @@ export const layer: Layer.Layer<
                     return;
                   let providerTurn: OrchestrationV2ProviderTurn | undefined;
                   for (const { event } of storedEvents) {
+                    if (event.type !== "provider-turn.updated") continue;
+                    const turnKey = `${input.providerInstanceId}:${event.payload.id}`;
+                    const step = event.payload.tokenUsage;
                     if (
-                      event.type === "provider-turn.updated" &&
-                      isEndedProviderTurn(event.payload.status)
-                    )
+                      step !== undefined &&
+                      ((step.inputTokens ?? 0) > 0 ||
+                        (step.outputTokens ?? 0) > 0 ||
+                        step.usedTokens > 0)
+                    ) {
+                      let fingerprints = seenTurnStepUsage.get(turnKey);
+                      if (fingerprints === undefined) {
+                        fingerprints = new Set<string>();
+                        seenTurnStepUsage.set(turnKey, fingerprints);
+                        if (seenTurnStepUsage.size > 4096) {
+                          const oldestKey = seenTurnStepUsage.keys().next().value;
+                          if (oldestKey !== undefined) seenTurnStepUsage.delete(oldestKey);
+                        }
+                      }
+                      fingerprints.add(
+                        `${step.updatedAt}:${step.inputTokens ?? 0}:${step.outputTokens ?? 0}:${step.usedTokens}`,
+                      );
+                    }
+                    if (isEndedProviderTurn(event.payload.status)) {
                       providerTurn = event.payload;
+                    }
                   }
                   if (providerTurn === undefined) return;
                   const key = `${input.providerInstanceId}:${providerTurn.id}`;
-                  if (completedTurnAnalytics.has(key)) return;
-                  completedTurnAnalytics.add(key);
-                  if (completedTurnAnalytics.size > 4096) {
-                    const oldest = completedTurnAnalytics.values().next().value;
-                    if (oldest !== undefined) completedTurnAnalytics.delete(oldest);
+                  const trackedStepCount = seenTurnStepUsage.get(key)?.size ?? 0;
+                  seenTurnStepUsage.delete(key);
+                  const alreadyRecordedAnalytics = completedTurnAnalytics.has(key);
+                  const alreadyNotified = completedTurnNotify.has(key);
+                  if (alreadyRecordedAnalytics && alreadyNotified) return;
+                  const turnNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+                  let endedRunId = input.runId;
+                  if (endedRunId === undefined && providerTurn.runAttemptId !== null) {
+                    const nodeRecords = yield* projections
+                      .getThreadRecords(input.threadId, ["nodes"], {
+                        nodeIds: [providerTurn.nodeId],
+                      })
+                      .pipe(Effect.orElseSucceed(() => null));
+                    endedRunId = nodeRecords?.nodes[0]?.runId ?? undefined;
                   }
-                  yield* analytics.turnCompleted({
-                    driver: input.event.driver,
-                    providerTurn,
-                    ...(input.analyticsContext === undefined
-                      ? {}
-                      : { context: input.analyticsContext }),
-                  });
+                  if (!alreadyRecordedAnalytics) {
+                    completedTurnAnalytics.add(key);
+                    if (completedTurnAnalytics.size > 4096) {
+                      const oldest = completedTurnAnalytics.values().next().value;
+                      if (oldest !== undefined) completedTurnAnalytics.delete(oldest);
+                    }
+                    yield* analytics.turnCompleted({
+                      driver: input.event.driver,
+                      providerTurn,
+                      ...(input.analyticsContext === undefined
+                        ? {}
+                        : { context: input.analyticsContext }),
+                    });
+                    const turnUsage = providerTurn.turnTokenUsage;
+                    const stepUsage = providerTurn.tokenUsage;
+                    const hasTurnTokens =
+                      turnUsage?.inputTokens !== undefined || turnUsage?.outputTokens !== undefined;
+                    if (Option.isSome(apiQuotaOption) && turnUsage?.localCommand !== true) {
+                      let resolvedModel = providerTurn.model ?? turnUsage?.models?.[0];
+                      if (resolvedModel === undefined && endedRunId !== undefined) {
+                        const runRecords = yield* projections
+                          .getThreadRecords(input.threadId, ["runs"], { runIds: [endedRunId] })
+                          .pipe(Effect.orElseSucceed(() => null));
+                        resolvedModel = runRecords?.runs[0]?.modelSelection.model;
+                      }
+                      if (resolvedModel) {
+                        const inputTokens = hasTurnTokens
+                          ? turnUsage?.inputTokens
+                          : stepUsage?.inputTokens;
+                        const outputTokens = hasTurnTokens
+                          ? turnUsage?.outputTokens
+                          : stepUsage?.outputTokens;
+                        const totalTokens =
+                          inputTokens !== undefined || outputTokens !== undefined
+                            ? (inputTokens ?? 0) + (outputTokens ?? 0)
+                            : stepUsage?.usedTokens;
+                        yield* apiQuotaOption.value.recordTurnUsage({
+                          instanceId: input.providerInstanceId,
+                          model: resolvedModel,
+                          requestCount: Math.max(1, trackedStepCount),
+                          ...(inputTokens !== undefined ? { inputTokens } : {}),
+                          ...(outputTokens !== undefined ? { outputTokens } : {}),
+                          ...(totalTokens !== undefined ? { totalTokens } : {}),
+                          nowMs: turnNowMs,
+                        });
+                      }
+                    }
+                  }
+                  if (providerTurn.runAttemptId === null) return;
+                  if (providerTurn.status === "pending" || providerTurn.status === "running") {
+                    return;
+                  }
+                  if (!alreadyNotified && endedRunId !== undefined) {
+                    completedTurnNotify.add(key);
+                    if (completedTurnNotify.size > 4096) {
+                      const oldest = completedTurnNotify.values().next().value;
+                      if (oldest !== undefined) completedTurnNotify.delete(oldest);
+                    }
+                  }
+                  if (!alreadyNotified) {
+                    triggerCompletionNotify({
+                      targetThreadId: input.threadId,
+                      finalMessage: null,
+                      runId: endedRunId ?? null,
+                      status: providerTurn.status,
+                      nowMs: turnNowMs,
+                    });
+                  }
                 }),
               ),
               (effect) =>

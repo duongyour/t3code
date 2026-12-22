@@ -7,6 +7,10 @@ import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
 import {
+  ThreadAccountRotationControl,
+  ThreadRotationInlineControl,
+} from "./ThreadAccountRotationControl";
+import {
   ComposerFooterModeControls,
   ComposerModelPicker,
   type RuntimeModeOption,
@@ -31,6 +35,101 @@ import {
 } from "./ComposerModelEffort";
 import type { useComposerProviderModel } from "./useComposerProviderModel";
 import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
+import { useAccountQuotaStatus } from "../usage/AccountQuotaDisplay";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { quotaWindowFamily, selectSummaryQuotaWindows } from "../usage/accountQuota";
+
+function compactQuotaWindowLabel(
+  driver: string,
+  windowId: string,
+  kind: string,
+  gt: ReturnType<typeof useGT>,
+): string {
+  if (driver === "antigravity") {
+    if (windowId === "gemini-5h") return gt`Gem 5h`;
+    if (windowId === "gemini-weekly") return gt`Gem W`;
+    if (windowId === "3p-5h") return gt`3P 5h`;
+    if (windowId === "3p-weekly") return gt`3P W`;
+  }
+  return kind === "session" ? gt`5h` : kind === "weekly" ? gt`W` : windowId;
+}
+
+function ActiveAccountFiveHourQuotaBar({
+  provider,
+  activeModel,
+}: {
+  provider: ServerProvider | undefined;
+  activeModel?: string | undefined;
+}) {
+  const gt = useGT();
+  const { status } = useAccountQuotaStatus(provider);
+  if (!provider || !status || status.kind !== "windows") return null;
+  const allPrimary = selectSummaryQuotaWindows(provider.driver, status);
+  const prefersThirdParty =
+    provider.driver === "antigravity" && activeModel !== undefined && !/gemini/i.test(activeModel);
+  const prioritized =
+    provider.driver === "antigravity"
+      ? [
+          ...allPrimary.filter(
+            (entry) =>
+              quotaWindowFamily(provider.driver, entry.window.id) ===
+              (prefersThirdParty ? "thirdParty" : "gemini"),
+          ),
+          ...allPrimary.filter(
+            (entry) =>
+              quotaWindowFamily(provider.driver, entry.window.id) !==
+              (prefersThirdParty ? "thirdParty" : "gemini"),
+          ),
+        ]
+      : allPrimary;
+  const windows = prioritized.slice(0, 2);
+  if (windows.length === 0) return null;
+  return (
+    <div
+      className="flex w-full min-w-0 max-w-56 items-center gap-2 overflow-hidden px-1.5 text-3xs leading-none text-muted-foreground"
+      data-composer-quota-bar="true"
+    >
+      {windows.map((entry) => {
+        const percent = Math.max(0, Math.min(100, Math.round(entry.displayedPercent)));
+        const label = compactQuotaWindowLabel(
+          provider.driver,
+          entry.window.id,
+          entry.window.kind,
+          gt,
+        );
+        const fullLabel = entry.window.label ?? label;
+        const fillClassName =
+          entry.tone === "error"
+            ? "bg-error"
+            : entry.tone === "warning"
+              ? "bg-warning"
+              : "bg-foreground/75";
+        return (
+          <Tooltip key={entry.window.id}>
+            <TooltipTrigger
+              render={
+                <div
+                  className="flex min-w-0 flex-1 items-center gap-1"
+                  aria-label={`${fullLabel}: ${percent}%`}
+                />
+              }
+            >
+              <span className="shrink-0 opacity-75">{label}</span>
+              <span className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
+                <span
+                  className={cn("block h-full rounded-full transition-[width]", fillClassName)}
+                  style={{ width: `${percent}%` }}
+                />
+              </span>
+              <span className="shrink-0 tabular-nums">{percent}%</span>
+            </TooltipTrigger>
+            <TooltipPopup side="top">{`${fullLabel}: ${percent}%`}</TooltipPopup>
+          </Tooltip>
+        );
+      })}
+    </div>
+  );
+}
 
 /**
  * The composer footer controls: the model picker (which also holds effort, speed and
@@ -228,12 +327,33 @@ export function ComposerControlsBar(props: {
       }
       effortColumn={<ComposerEffortColumn traits={traitsInput} />}
       footer={
-        <ComposerPickerFooter
-          traits={traitsInput}
-          runtimeMode={compatibleRuntimeMode}
-          runtimeModeOptions={compatibleRuntimeModeOptions}
-          onRuntimeModeChange={handleRuntimeModeChange}
-        />
+        <>
+          <ComposerPickerFooter
+            traits={traitsInput}
+            runtimeMode={compatibleRuntimeMode}
+            runtimeModeOptions={compatibleRuntimeModeOptions}
+            onRuntimeModeChange={handleRuntimeModeChange}
+            middleContent={
+              environmentId && routeThreadRef?.threadId ? (
+                <ThreadRotationInlineControl
+                  environmentId={environmentId}
+                  threadId={routeThreadRef.threadId}
+                  activeInstanceId={
+                    providerCatalogPending
+                      ? (activeThreadModelSelection?.instanceId ?? selectedInstanceId)
+                      : selectedInstanceId
+                  }
+                />
+              ) : null
+            }
+          />
+          {environmentId && routeThreadRef?.threadId ? (
+            <ThreadAccountRotationControl
+              environmentId={environmentId}
+              threadId={routeThreadRef.threadId}
+            />
+          ) : null}
+        </>
       }
       terminalOpen={terminalOpen}
       open={modelPickerOpen}
@@ -251,6 +371,13 @@ export function ComposerControlsBar(props: {
       {...(onAddProvider ? { onAddProvider } : {})}
     />
   );
+  const activeInstanceIdForQuota = providerCatalogPending
+    ? (activeThreadModelSelection?.instanceId ?? selectedInstanceId)
+    : selectedInstanceId;
+  const activeProviderForQuota = providerInstanceEntries.find(
+    (entry) => entry.instanceId === activeInstanceIdForQuota,
+  )?.snapshot;
+
   return showProviderUnavailable ? (
     <ComposerControl
       type="button"
@@ -268,7 +395,17 @@ export function ComposerControlsBar(props: {
     </ComposerControl>
   ) : (
     <>
-      {composerModelPicker}
+      <div className="flex min-w-0 max-w-full flex-col items-end gap-0.5">
+        {composerModelPicker}
+        <ActiveAccountFiveHourQuotaBar
+          provider={activeProviderForQuota}
+          activeModel={
+            providerCatalogPending
+              ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
+              : selectedModelForPickerWithCustomFallback
+          }
+        />
+      </div>
 
       <>
         {restingBlockDefs.map((def, index) => {

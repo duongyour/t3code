@@ -102,6 +102,7 @@ import {
 } from "../../state/environments";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { Button } from "../ui/button";
+import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { Checkbox } from "../ui/checkbox";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
@@ -2269,6 +2270,13 @@ export function ThreadsSettingsPanel() {
                         updateSettings({ accountRotationInstanceIds: next });
                       }}
                     />
+                    <ProviderInstanceIcon
+                      driverKind={provider.driver}
+                      displayName={label}
+                      accentColor={provider.accentColor}
+                      className="size-4 shrink-0"
+                      iconClassName="size-3.5"
+                    />
                     <span className="font-medium text-foreground">{label}</span>
                     {email ? <span className="text-muted-foreground">{email}</span> : null}
                     {provider.auth.status !== "authenticated" ? (
@@ -2277,6 +2285,128 @@ export function ThreadsSettingsPanel() {
                   </label>
                 );
               })}
+            </div>
+          )}
+        </SettingsRow>
+        <SettingsRow
+          serverScoped
+          title={gt`Rotation groups`}
+          description={gt`Create named groups of accounts so each thread can choose its own rotation pool.`}
+          settingKeys={["accountRotationGroups"]}
+          control={
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                const groups = settings.accountRotationGroups;
+                const id = `group-${Date.now()}-${groups.length + 1}`;
+                const name = gt`Group ${{ number: groups.length + 1 }}`;
+                updateSettings({
+                  accountRotationGroups: [...groups, { id, name, instanceIds: [] }],
+                });
+              }}
+            >
+              {gt`Add group`}
+            </Button>
+          }
+        >
+          {settings.accountRotationGroups.length === 0 ? (
+            <p className="pb-2 text-xs text-muted-foreground">
+              {gt`No rotation groups yet. Click Add group to create one.`}
+            </p>
+          ) : (
+            <div className="flex flex-col gap-3 pb-2">
+              {settings.accountRotationGroups.map((group) => (
+                <div
+                  key={group.id}
+                  className="flex flex-col gap-2 rounded-lg border border-border/60 bg-background/40 p-3"
+                >
+                  <div className="flex items-center gap-2">
+                    <DraftInput
+                      size="sm"
+                      value={group.name}
+                      aria-label={gt`Rotation group name`}
+                      onCommit={(nextName) => {
+                        const trimmed = nextName.trim();
+                        if (!trimmed) return;
+                        updateSettings({
+                          accountRotationGroups: settings.accountRotationGroups.map((entry) =>
+                            entry.id === group.id ? { ...entry, name: trimmed } : entry,
+                          ),
+                        });
+                      }}
+                    />
+                    <Button
+                      size="xs"
+                      variant="ghost-destructive"
+                      onClick={() => {
+                        const clearedThreads = Object.fromEntries(
+                          Object.entries(settings.accountRotationByThread)
+                            .filter(([, pref]) => pref.groupId === group.id)
+                            .map(([id]) => [id, { enabled: false, groupId: null }] as const),
+                        );
+                        updateSettings({
+                          accountRotationGroups: settings.accountRotationGroups.filter(
+                            (entry) => entry.id !== group.id,
+                          ),
+                          ...(Object.keys(clearedThreads).length > 0
+                            ? { accountRotationByThread: clearedThreads }
+                            : {}),
+                        });
+                      }}
+                    >
+                      {gt`Remove`}
+                    </Button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {rotatableProviders.map((provider) => {
+                      const selected = group.instanceIds.includes(provider.instanceId);
+                      const label =
+                        provider.displayName ??
+                        PROVIDER_DISPLAY_NAMES[provider.driver] ??
+                        provider.instanceId;
+                      const email = provider.auth.email?.trim();
+                      return (
+                        <label
+                          key={provider.instanceId}
+                          className="flex cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-background/50 px-2.5 py-1.5 text-xs transition-colors hover:bg-muted/40"
+                        >
+                          <Checkbox
+                            checked={selected}
+                            onCheckedChange={(checked) => {
+                              const isChecked = checked === true;
+                              const nextIds = isChecked
+                                ? group.instanceIds.includes(provider.instanceId)
+                                  ? group.instanceIds
+                                  : [...group.instanceIds, provider.instanceId]
+                                : group.instanceIds.filter((id) => id !== provider.instanceId);
+                              updateSettings({
+                                accountRotationGroups: settings.accountRotationGroups.map((entry) =>
+                                  entry.id === group.id
+                                    ? { ...entry, instanceIds: nextIds }
+                                    : entry,
+                                ),
+                              });
+                            }}
+                          />
+                          <ProviderInstanceIcon
+                            driverKind={provider.driver}
+                            displayName={label}
+                            accentColor={provider.accentColor}
+                            className="size-4 shrink-0"
+                            iconClassName="size-3.5"
+                          />
+                          <span className="font-medium text-foreground">{label}</span>
+                          {email ? <span className="text-muted-foreground">{email}</span> : null}
+                          {provider.auth.status !== "authenticated" ? (
+                            <span className="text-muted-foreground">{gt`(not signed in)`}</span>
+                          ) : null}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </SettingsRow>

@@ -3547,6 +3547,7 @@
   "a1959ad320a84f28": "Comandos",
   "3625049ca3119da9": "Skills",
   "f7ac5250636f5042": "Menções",
+  "2b8780d54e52a3f1": "Template",
   "1dababaacd5f2de7": "Os pull requests não estão disponíveis para este projeto.",
   "0da821c9ea7d44c7": "Nenhum pull request correspondente.",
   "134dda79db45a126": "Copiar ID",
@@ -4023,6 +4024,9 @@
   "e83195b8efce45d6": "O chat paralelo não está mais disponível.",
   "9f2c6d51d49ab51c": "Não foi possível definir o modo de permissão do chat paralelo.",
   "ca4a81232e0343af": "Não foi possível enviar a mensagem do chat paralelo.",
+  "ff441dd6821bc0ec": "Message templates",
+  "251368af0ab34e29": "Tap + to add a template",
+  "8c4fb3b865c03817": "Enter template message...",
   "f79e35cb72c72980": "Enfileirar",
   "106be1e8dc6f2be8": "Direcionar",
   "c09ec4b564598a2f": "Reiniciar",
@@ -8071,7 +8075,13 @@
   "82aeb2358dc16045": ["Aguardando ", ["groups"]],
   "1bd9dfcadea4c554": ["Executando ", ["groups"]],
   "5caab9cd43475707": ["Aguardando você · ", ["kind"]],
-  "ece450a743ee54dc": ["Aguardando você · ", { "i": 1, "v": "v" }],
+  "ece450a743ee54dc": [
+    "Aguardando você · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3e1325a7c4923f84": "Precisa de você",
   "94d9357656f20c22": ["Aguardando você · ", ["tasks"]],
   "d0a56145cb89b208": "Aguardando um subagente",
@@ -12393,6 +12403,9 @@
   "3a850760ba5ca0fb": "Nenhum resultado.",
   "eb14f029220a1981": "Dispensar erro",
   "faa445c38ffaeb3f": "Dispensar aviso de feedback",
+  "13ac658b97b7f226": "Add template",
+  "51f1f693787b4885": "Edit template",
+  "f07a19c902fc7f41": "Delete template",
   "916d94493a523a44": "Cancelar a edição da mensagem na fila",
   "b2ec7dff2dde1179": "Editando mensagem da fila",
   "3cf5edff32d8b019": "Dispensar limites de uso",
@@ -13629,7 +13642,14 @@
   "9f93cd2411723c4a": "Toque e segure uma thread. Escolha “Mais” → “Adicionar ao grupo” ou, se já estiver em um grupo, “Mais” → “Grupo”. Forks e threads iniciadas pelo agente entram automaticamente. Os subagentes ficam separados.",
   "3842b7c563d94e76": "Toque e segure uma thread. Em “Mais” e depois “Organizar”, se aparecer, escolha “Adicionar ao grupo” ou “Mover para o grupo”. Forks e threads iniciadas pelo agente entram automaticamente. Os subagentes ficam separados.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " thread"], "other": [["shown"], " threads"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " thread"],
+        "other": [["shown"], " threads"]
+      }
+    ]
   ],
   "5ca008b1629ffacb": ["Pull requests: ", ["count"]],
   "3e9a8eef15d24479": "Mostra as threads do grupo.",

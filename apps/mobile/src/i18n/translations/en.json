@@ -3488,6 +3488,7 @@
   "a1959ad320a84f28": "Commands",
   "3625049ca3119da9": "Skills",
   "f7ac5250636f5042": "Mentions",
+  "2b8780d54e52a3f1": "Template",
   "1dababaacd5f2de7": "Pull requests are unavailable for this project.",
   "0da821c9ea7d44c7": "No matching pull requests.",
   "134dda79db45a126": "Copy ID",
@@ -3957,6 +3958,9 @@
   "e83195b8efce45d6": "The side chat is no longer available.",
   "9f2c6d51d49ab51c": "Could not set the side chat's permission mode.",
   "ca4a81232e0343af": "Could not send the side chat message.",
+  "ff441dd6821bc0ec": "Message templates",
+  "251368af0ab34e29": "Tap + to add a template",
+  "8c4fb3b865c03817": "Enter template message...",
   "f79e35cb72c72980": "Queue",
   "106be1e8dc6f2be8": "Steer",
   "c09ec4b564598a2f": "Restart",
@@ -7920,7 +7924,13 @@
   "82aeb2358dc16045": ["Waiting on ", ["groups"]],
   "1bd9dfcadea4c554": ["Running ", ["groups"]],
   "5caab9cd43475707": ["Waiting on you · ", ["kind"]],
-  "ece450a743ee54dc": ["Waiting on you · ", { "i": 1, "v": "v" }],
+  "ece450a743ee54dc": [
+    "Waiting on you · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3e1325a7c4923f84": "Needs you",
   "94d9357656f20c22": ["Waiting on you · ", ["tasks"]],
   "d0a56145cb89b208": "Waiting on a subagent",
@@ -12203,6 +12213,9 @@
   "3a850760ba5ca0fb": "No results.",
   "eb14f029220a1981": "Dismiss error",
   "faa445c38ffaeb3f": "Dismiss feedback notice",
+  "13ac658b97b7f226": "Add template",
+  "51f1f693787b4885": "Edit template",
+  "f07a19c902fc7f41": "Delete template",
   "916d94493a523a44": "Cancel editing queued message",
   "b2ec7dff2dde1179": "Editing queued message",
   "3cf5edff32d8b019": "Dismiss usage limits",
@@ -13416,7 +13429,14 @@
   "9f93cd2411723c4a": "Long-press a thread. Choose More → Add to group, or More → Group if already grouped. Forks and agent-started threads join automatically. Subagents stay separate.",
   "3842b7c563d94e76": "Long-press a thread. Under More (then Organize if shown), choose Add to group or Move to group. Forks and agent-started threads join automatically. Subagents stay separate.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " thread"], "other": [["shown"], " threads"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " thread"],
+        "other": [["shown"], " threads"]
+      }
+    ]
   ],
   "5ca008b1629ffacb": ["Pull requests: ", ["count"]],
   "3e9a8eef15d24479": "Shows the group's threads.",

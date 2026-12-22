@@ -273,6 +273,7 @@ const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(
   ),
 );
 
+const layerAccountRotationProvided = AccountRotationService.layer;
 const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImporter.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -280,6 +281,7 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
       layerLegacyV1ThreadImporterProvided,
       layerCommandReceiptStoreProvided,
       layerProviderSessionManagerProvided,
+      layerAccountRotationProvided,
     ),
   ),
 );
@@ -439,8 +441,6 @@ const layerLeaves = Layer.mergeAll(
 export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
 
 export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
-
-const layerAccountRotationProvided = AccountRotationService.layer;
 
 /** Runs the full application orchestration engine, workers, and local recovery loops. */
 export const layerProduction = Layer.mergeAll(

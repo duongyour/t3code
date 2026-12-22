@@ -143,7 +143,81 @@ export function isPortableModeEnv(env: NodeJS.ProcessEnv): boolean {
     return true;
   }
   const flag = trimNonEmpty(readEnvCaseInsensitive(env, PORTABLE_ENV))?.toLowerCase();
+  if (flag !== undefined && FALSY_VALUES.has(flag)) {
+    return false;
+  }
+  if (trimNonEmpty(readEnvCaseInsensitive(env, PORTABLE_PROVIDER_HOME_ENV)) !== undefined) {
+    return true;
+  }
   return flag !== undefined && TRUTHY_VALUES.has(flag);
+}
+
+const HOST_USAGE_DIRECTORY_ENV_KEYS = new Set([
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "GROK_HOME",
+  "PI_CODING_AGENT_DIR",
+  "PI_CODING_AGENT_SESSION_DIR",
+  "OPENCODE_DATA_DIR",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+  "ANTIGRAVITY_DATA_DIR",
+  "GEMINI_CLI_HOME",
+  "MUSE_HOME",
+]);
+
+export function resolvePortableRootDir(
+  env: NodeJS.ProcessEnv,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Default platform matches Node host when omitted.
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const portableDir = trimNonEmpty(readEnvCaseInsensitive(env, PORTABLE_DIR_ENV));
+  return portableDir === undefined
+    ? undefined
+    : pathModuleForPlatform(platform).resolve(portableDir);
+}
+
+export function stripHostUsageDirectoryEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (HOST_USAGE_DIRECTORY_ENV_KEYS.has(key.toUpperCase())) continue;
+    next[key] = value;
+  }
+  return next;
+}
+
+export function isPathWithinAnyRoot(
+  targetPath: string,
+  roots: ReadonlyArray<string>,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Default platform matches Node host when omitted.
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (roots.length === 0) return false;
+  const pathApi = pathModuleForPlatform(platform);
+  const normalize = (value: string) => {
+    const stripped = platform === "win32" && value.startsWith("\\\\?\\") ? value.slice(4) : value;
+    const resolved = pathApi.resolve(stripped);
+    return platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const candidate = normalize(targetPath);
+  return roots.some((root) => {
+    const base = normalize(root);
+    const relative = pathApi.relative(base, candidate);
+    return (
+      relative === "" ||
+      (relative !== ".." &&
+        !relative.startsWith(`..${pathApi.sep}`) &&
+        !pathApi.isAbsolute(relative))
+    );
+  });
 }
 
 export function resolvePortableProviderHome(

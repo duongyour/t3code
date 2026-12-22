@@ -130,6 +130,10 @@ vi.mock("../components/Sidebar.snooze", () => ({
     presets.find((preset) => preset.id === id),
   snoozeWakeDescription: () => "later",
 }));
+vi.mock("./useAddProjectFolder", () => ({
+  findThreadProject: () => ({ id: "project", environmentId: "secondary", workspaceRoot: "/repo" }),
+  useAddProjectFolder: () => async () => recordEffect("add-folder"),
+}));
 vi.mock("./useCopyToClipboard", () => ({
   useCopyToClipboard: () => ({ copyToClipboard: () => recordEffect("copy") }),
 }));

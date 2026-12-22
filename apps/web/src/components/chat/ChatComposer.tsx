@@ -270,6 +270,13 @@ import {
   ComposerRestingImagePreviews,
 } from "./ComposerAttachmentStrip";
 import {
+  ComposerPromptTemplatesButton,
+  ComposerPromptTemplatesCard,
+} from "./ComposerPromptTemplatesCard";
+import { ThreadAssistantControl } from "./ThreadAssistantControl";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import {
   CollapsedComposerStopAction,
   ComposerPrimaryActions,
   type ComposerStopHandle,
@@ -380,6 +387,8 @@ import {
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
 import { composerCommandKeyHandler } from "./composerCommandKey";
+import { useAllThreadShells } from "~/state/entities";
+import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
 
@@ -478,6 +487,8 @@ export interface ChatComposerHandle {
 }
 
 export interface ChatComposerProps {
+  todoListAllCompleted?: boolean | undefined;
+  todoListSteps?: ReadonlyArray<{ readonly title: string; readonly status: string }> | undefined;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -2568,6 +2579,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       return;
     }
+    if (item.type === "prompt-template") {
+      const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, item.content, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+      });
+      if (applied) {
+        setComposerHighlightedItemId(null);
+      }
+      return;
+    }
     if (item.type === "slash-command") {
       if (item.command === "model") {
         const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
@@ -2704,7 +2724,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const shell = readThreadShell(item.thread);
       if (!shell) return;
       const record = threadContextRecord(item.thread, shell.title);
-      const replacement = `${formatInlineContextReference(threadContextReference(record))} `;
+      const replacement = `${formatInlineContextReference(threadContextReference(record))} (use t3_thread_send) `;
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
         snapshot.value,
         trigger.rangeEnd,
@@ -2717,6 +2737,54 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         addComposerDraftThreadContexts(attachmentDraftTarget, [record], {
           appendReference: false,
         });
+        setComposerHighlightedItemId(null);
+      }
+      return;
+    }
+    if (item.type === "subagent") {
+      if (trigger.kind !== "path") return;
+      const replacement = "@Subagent (use delegate_task) ";
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) {
+        setComposerHighlightedItemId(null);
+      }
+      return;
+    }
+    if (item.type === "todo_list") {
+      if (trigger.kind !== "path") return;
+      const replacement = "@TODO_LIST ";
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) {
+        setComposerHighlightedItemId(null);
+      }
+      return;
+    }
+    if (item.type === "thread-identity") {
+      if (trigger.kind !== "path") return;
+      const replacement = `@${item.mention} `;
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) {
         setComposerHighlightedItemId(null);
       }
       return;
@@ -3121,6 +3189,423 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !showProviderUnavailable
       ? promptSuggestion
       : null;
+
+  const routeThreadId = routeThreadRef?.threadId ?? "";
+  const [isPromptTemplatesOpen, setIsPromptTemplatesOpen] = useState(false);
+  const [isApiSuggestBusy, setIsApiSuggestBusy] = useState(false);
+  const suggestMainReply = useAtomCommand(serverEnvironment.suggestMainReply, {
+    reportFailure: false,
+  });
+  const assistantAutoSend = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.assistantAutoSendByThread[routeThreadId] === true,
+  );
+  const assistantModelSelection = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.assistantModelSelectionByThread[routeThreadId] ?? null,
+  );
+  const assistantRotation = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.assistantRotationByThread[routeThreadId],
+  );
+  const assistantPrompt = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.assistantPromptByThread[routeThreadId] ?? "",
+  );
+  const assistantCwd = activeThread?.worktreePath ?? gitCwd ?? undefined;
+  const autoPlanState = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.autoPlanStateByThread?.[routeThreadId] ?? null,
+  );
+  const todoSummary = (() => {
+    const parts: string[] = [];
+    if (autoPlanState?.goal && autoPlanState.goal.trim().length > 0) {
+      parts.push(`Goal: ${autoPlanState.goal.trim()}`);
+    }
+    const effectiveSteps =
+      autoPlanState && autoPlanState.phases.length > 0
+        ? autoPlanState.phases
+        : (props.todoListSteps ?? []);
+    for (const step of effectiveSteps) {
+      const marker =
+        step.status === "completed" ? "[x]" : step.status === "in_progress" ? "[/]" : "[ ]";
+      parts.push(`${marker} ${step.title}`);
+    }
+    return parts.join("\n").slice(0, 1500);
+  })();
+  const latestRunId = activeThreadRuns.at(-1)?.id ?? "";
+  const lastApiSuggestKeyByThreadRef = useRef<Map<string, string>>(new Map());
+  const autoTabEnabled = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.autoTabByThread[routeThreadId] === true,
+  );
+  const autoTabDelaySecondsRaw = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.autoTabDelaySecondsByThread[routeThreadId] ?? 5,
+  );
+  const autoTabDelaySeconds = Number.isFinite(autoTabDelaySecondsRaw)
+    ? Math.max(0, Math.min(300, Math.trunc(autoTabDelaySecondsRaw)))
+    : 5;
+  const reviewOnDoneEnabled = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.reviewOnDoneByThread[routeThreadId] === true,
+  );
+  const updateThreadSettings = useUpdateEnvironmentSettings(environmentId);
+  const updateThreadSettingsRef = useRef(updateThreadSettings);
+  updateThreadSettingsRef.current = updateThreadSettings;
+  const allThreadShells = useAllThreadShells(
+    assistantAutoSend || autoTabEnabled || reviewOnDoneEnabled,
+  );
+  const hasRunningProjectSibling =
+    activeThread !== undefined &&
+    allThreadShells.some(
+      (shell) =>
+        shell.id !== activeThread.id &&
+        shell.environmentId === environmentId &&
+        shell.projectId === activeThread.projectId &&
+        (shell.runtime?.status === "preparing" ||
+          shell.runtime?.status === "running" ||
+          shell.runtime?.status === "queued" ||
+          shell.runtime?.status === "starting" ||
+          shell.runtime?.status === "waiting"),
+    );
+  const hasDraftExtras =
+    composerImages.length > 0 ||
+    allPreparingComposerImages.length > 0 ||
+    composerContextRecords.size > 0 ||
+    voiceInputActive;
+  const autoSubmitReadyRef = useRef(false);
+  autoSubmitReadyRef.current =
+    !backgroundThread &&
+    canOperateThread &&
+    !isComposerApprovalState &&
+    !activePendingProgress &&
+    phase !== "running" &&
+    !isSendBusy &&
+    !hasRunningProjectSibling &&
+    prompt.trim().length === 0 &&
+    !hasDraftExtras;
+  const lastAutoTabKeyByThreadRef = useRef<Map<string, string>>(new Map());
+  const reviewedCompletedPlanRef = useRef<Set<string>>(new Set());
+  const reviewInFlightThreadRef = useRef<Set<string>>(new Set());
+  const autoTabRoundsRef = useRef<Map<string, number>>(new Map());
+  const activeThreadIdRef = useRef(routeThreadId);
+  activeThreadIdRef.current = routeThreadId;
+  const assistantAutoSendRef = useRef(assistantAutoSend);
+  assistantAutoSendRef.current = assistantAutoSend;
+  const apiSuggestRequestSeqRef = useRef(0);
+  const currentPromptRef = useRef(prompt);
+  currentPromptRef.current = prompt;
+  const effectiveAssistantModelSelection = assistantModelSelection ?? selectedModelSelection;
+  const handleSuggestMainReplyClick = async () => {
+    if (!routeThreadRef || isApiSuggestBusy) return;
+    const requestThreadId = routeThreadRef.threadId;
+    const requestId = ++apiSuggestRequestSeqRef.current;
+    const draftBeforeSuggest = currentPromptRef.current;
+    setIsApiSuggestBusy(true);
+    let result: Awaited<ReturnType<typeof suggestMainReply>>;
+    try {
+      result = await suggestMainReply({
+        environmentId,
+        input: {
+          threadId: requestThreadId,
+          ...(todoSummary ? { todoSummary } : {}),
+          workersRunning: hasRunningProjectSibling,
+          ...(effectiveAssistantModelSelection
+            ? { modelSelection: effectiveAssistantModelSelection }
+            : {}),
+          ...(assistantRotation !== undefined
+            ? {
+                rotationEnabled: assistantRotation.enabled,
+                rotationGroupId: assistantRotation.groupId,
+              }
+            : {}),
+          ...(assistantPrompt.trim().length > 0 ? { systemPrompt: assistantPrompt.trim() } : {}),
+          ...(assistantCwd ? { cwd: assistantCwd } : {}),
+        },
+      });
+    } finally {
+      if (apiSuggestRequestSeqRef.current === requestId) {
+        setIsApiSuggestBusy(false);
+      }
+    }
+    if (activeThreadIdRef.current !== requestThreadId) return;
+    if (result._tag !== "Success") {
+      const err = squashAtomCommandFailure(result);
+      const detail = err instanceof Error ? err.message.trim() : String(err ?? "").trim();
+      toastManager.add({
+        type: "error",
+        title: gt`Could not generate API reply`,
+        ...(detail ? { description: detail } : {}),
+      });
+      return;
+    }
+    const payload = result.value;
+    if (payload.action === "reply" && payload.reply.trim().length > 0) {
+      const reply = payload.reply.trim();
+      if (currentPromptRef.current !== draftBeforeSuggest) {
+        toastManager.add({
+          type: "info",
+          title: gt`Draft ready, kept your edits`,
+          description: reply.slice(0, 140),
+        });
+        return;
+      }
+      dismissPromptSuggestion();
+      onPromptChangeStable(reply, reply.length, reply.length, false, [], true);
+      const tokenTotal = (payload.inputTokens ?? 0) + (payload.outputTokens ?? 0);
+      toastManager.add({
+        type: "success",
+        title: payload.model ? gt`Draft ready (${{ model: payload.model }})` : gt`Draft ready`,
+        ...(tokenTotal > 0 ? { description: gt`${{ tokens: tokenTotal }} tokens used` } : {}),
+      });
+    } else if (payload.action === "done") {
+      toastManager.add({
+        type: "success",
+        title: gt`Goal appears complete`,
+        ...(payload.reason ? { description: payload.reason } : {}),
+      });
+    } else {
+      toastManager.add({
+        type: "info",
+        title: gt`Waiting for your decision`,
+        ...(payload.reason ? { description: payload.reason } : {}),
+      });
+    }
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- run one self-review when plan completes (priority over Auto Tab), then draft/auto-submit reply via API assistant or native prompt suggestion after configured delay when MAIN is idle and no project sibling is running
+  useEffect(() => {
+    if (!routeThreadRef || backgroundThread || !canOperateThread) return;
+    const threadId = routeThreadRef.threadId;
+    if (!reviewOnDoneEnabled || props.todoListAllCompleted !== true) {
+      reviewedCompletedPlanRef.current.delete(threadId);
+      reviewInFlightThreadRef.current.delete(threadId);
+    }
+    const canAutoSubmit =
+      !isComposerApprovalState &&
+      !activePendingProgress &&
+      phase !== "running" &&
+      !isSendBusy &&
+      !hasRunningProjectSibling &&
+      prompt.trim().length === 0 &&
+      !hasDraftExtras;
+    const reviewPending =
+      reviewOnDoneEnabled &&
+      props.todoListAllCompleted === true &&
+      !reviewedCompletedPlanRef.current.has(threadId) &&
+      !reviewInFlightThreadRef.current.has(threadId) &&
+      canAutoSubmit;
+    if (reviewPending) {
+      const timer = window.setTimeout(() => {
+        if (!autoSubmitReadyRef.current || reviewInFlightThreadRef.current.has(threadId)) return;
+        reviewInFlightThreadRef.current.add(threadId);
+        const reviewPrompt =
+          "Review the completed plan steps against the goal (read-only: check for bugs, missing tests, broken callers, and edge cases).";
+        dismissPromptSuggestion();
+        onPromptChangeStable(
+          reviewPrompt,
+          reviewPrompt.length,
+          reviewPrompt.length,
+          false,
+          [],
+          true,
+        );
+        void Promise.resolve(onSend({ preventDefault: () => {} }))
+          .then(() => {
+            reviewedCompletedPlanRef.current.add(threadId);
+          })
+          .finally(() => {
+            reviewInFlightThreadRef.current.delete(threadId);
+          });
+      }, 1000);
+      return () => window.clearTimeout(timer);
+    }
+    if (reviewInFlightThreadRef.current.has(threadId)) return;
+    if (assistantAutoSend && latestRunId.length > 0 && canAutoSubmit) {
+      const apiKey = `${threadId}:${latestRunId}`;
+      if (lastApiSuggestKeyByThreadRef.current.get(threadId) !== apiKey) {
+        const rounds = autoTabRoundsRef.current.get(threadId) ?? 0;
+        if (rounds >= 10) {
+          updateThreadSettingsRef.current({
+            assistantAutoSendByThread: { [threadId]: false },
+          });
+          autoTabRoundsRef.current.delete(threadId);
+          toastManager.add({
+            type: "info",
+            title: gt`Assistant stopped after 10 auto-sent rounds`,
+          });
+          return;
+        }
+        let cancelled = false;
+        const timer = window.setTimeout(() => {
+          if (
+            cancelled ||
+            !autoSubmitReadyRef.current ||
+            !assistantAutoSendRef.current ||
+            activeThreadIdRef.current !== threadId
+          ) {
+            return;
+          }
+          lastApiSuggestKeyByThreadRef.current.set(threadId, apiKey);
+          const requestId = ++apiSuggestRequestSeqRef.current;
+          setIsApiSuggestBusy(true);
+          void suggestMainReply({
+            environmentId,
+            input: {
+              threadId,
+              ...(todoSummary ? { todoSummary } : {}),
+              workersRunning: false,
+              ...(effectiveAssistantModelSelection
+                ? { modelSelection: effectiveAssistantModelSelection }
+                : {}),
+              ...(assistantRotation !== undefined
+                ? {
+                    rotationEnabled: assistantRotation.enabled,
+                    rotationGroupId: assistantRotation.groupId,
+                  }
+                : {}),
+              ...(assistantPrompt.trim().length > 0
+                ? { systemPrompt: assistantPrompt.trim() }
+                : {}),
+              ...(assistantCwd ? { cwd: assistantCwd } : {}),
+            },
+          }).then((result) => {
+            if (apiSuggestRequestSeqRef.current === requestId) {
+              setIsApiSuggestBusy(false);
+            }
+            if (activeThreadIdRef.current !== threadId) return;
+            if (cancelled || !autoSubmitReadyRef.current || !assistantAutoSendRef.current) {
+              return;
+            }
+            if (result._tag !== "Success") {
+              const err = squashAtomCommandFailure(result);
+              const detail = err instanceof Error ? err.message.trim() : String(err ?? "").trim();
+              updateThreadSettingsRef.current({
+                assistantAutoSendByThread: { [threadId]: false },
+              });
+              toastManager.add({
+                type: "info",
+                title: gt`Assistant paused: unavailable`,
+                ...(detail ? { description: detail } : {}),
+              });
+              return;
+            }
+            const payload = result.value;
+            if (payload.action === "reply" && payload.reply.trim().length > 0) {
+              const reply = payload.reply.trim();
+              dismissPromptSuggestion();
+              onPromptChangeStable(reply, reply.length, reply.length, false, [], true);
+              autoTabRoundsRef.current.set(threadId, rounds + 1);
+              void onSend({ preventDefault: () => {} });
+            } else if (payload.action === "done") {
+              updateThreadSettingsRef.current({
+                assistantAutoSendByThread: { [threadId]: false },
+                autoTabByThread: { [threadId]: false },
+              });
+              autoTabRoundsRef.current.delete(threadId);
+              toastManager.add({
+                type: "success",
+                title: gt`Assistant stopped: goal completed`,
+                ...(payload.reason ? { description: payload.reason } : {}),
+              });
+            } else {
+              updateThreadSettingsRef.current({
+                assistantAutoSendByThread: { [threadId]: false },
+              });
+              toastManager.add({
+                type: "info",
+                title: gt`Assistant paused for your decision`,
+                ...(payload.reason ? { description: payload.reason } : {}),
+              });
+            }
+          });
+        }, autoTabDelaySeconds * 1000);
+        return () => {
+          cancelled = true;
+          window.clearTimeout(timer);
+        };
+      }
+      return;
+    }
+    if (!autoTabEnabled) return;
+    const rounds = autoTabRoundsRef.current.get(threadId) ?? 0;
+    const reviewCompleted = reviewOnDoneEnabled && reviewedCompletedPlanRef.current.has(threadId);
+    if (
+      props.todoListAllCompleted === true &&
+      (reviewCompleted || (!reviewOnDoneEnabled && rounds > 0))
+    ) {
+      updateThreadSettingsRef.current({
+        autoTabByThread: { [threadId]: false },
+      });
+      autoTabRoundsRef.current.delete(threadId);
+      toastManager.add({
+        type: "success",
+        title: gt`Auto Tab stopped: all plan steps completed`,
+      });
+      return;
+    }
+    if (!canAutoSubmit) return;
+    if (rounds >= 10) {
+      updateThreadSettingsRef.current({
+        autoTabByThread: { [threadId]: false },
+      });
+      autoTabRoundsRef.current.delete(threadId);
+      toastManager.add({
+        type: "info",
+        title: gt`Auto Tab stopped after 10 rounds`,
+      });
+      return;
+    }
+    if (!offeredPromptSuggestion) return;
+    const key = `${threadId}:${offeredPromptSuggestion}`;
+    if (lastAutoTabKeyByThreadRef.current.get(threadId) === key) return;
+    const timer = window.setTimeout(() => {
+      if (!autoSubmitReadyRef.current) return;
+      lastAutoTabKeyByThreadRef.current.set(threadId, key);
+      autoTabRoundsRef.current.set(threadId, rounds + 1);
+      dismissPromptSuggestion();
+      onPromptChangeStable(
+        offeredPromptSuggestion,
+        offeredPromptSuggestion.length,
+        offeredPromptSuggestion.length,
+        false,
+        [],
+        true,
+      );
+      void onSend({ preventDefault: () => {} });
+    }, autoTabDelaySeconds * 1000);
+    return () => window.clearTimeout(timer);
+  }, [
+    activePendingProgress,
+    assistantAutoSend,
+    assistantCwd,
+    assistantModelSelection,
+    assistantPrompt,
+    assistantRotation,
+    autoTabDelaySeconds,
+    autoTabEnabled,
+    backgroundThread,
+    canOperateThread,
+    dismissPromptSuggestion,
+    environmentId,
+    gt,
+    hasDraftExtras,
+    hasRunningProjectSibling,
+    isComposerApprovalState,
+    isSendBusy,
+    latestRunId,
+    offeredPromptSuggestion,
+    onPromptChangeStable,
+    onSend,
+    phase,
+    prompt,
+    props.todoListAllCompleted,
+    reviewOnDoneEnabled,
+    routeThreadRef,
+    suggestMainReply,
+    todoSummary,
+  ]);
 
   const canRecallPromptHistory = useStableCallback(
     (targetKey: string, edge: "start" | "end") =>
@@ -4714,6 +5199,44 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         />
       ) : null}
       <div className="relative">
+        {isPromptTemplatesOpen && environmentId ? (
+          <ComposerPromptTemplatesCard
+            environmentId={environmentId}
+            menuContext={{
+              linkedEnvironments,
+              gitCwd,
+              activeThreadId,
+              pullRequestProjectId,
+              pullRequestRepository,
+              threadPullRequests,
+              sideChatAvailable: props.sideChatAvailable === true,
+              sideChatDisabledReason: props.sideChatDisabledReason ?? null,
+              freshSessionAvailable: props.onFreshSession !== undefined,
+              compactSlashCommandAvailable,
+              selectedProvider,
+              selectedProviderSkills,
+              selectedProviderSlashCommands,
+              showSkillsInSlashMenu: settings.showSkillsInSlashMenu,
+              workspaceSkillsScanning,
+              resolvedTheme,
+              modelMentions: {
+                instanceEntries: providerInstanceEntries,
+                modelOptionsByInstance,
+              },
+            }}
+            onInsert={(content) => {
+              const currentPrompt = promptRef.current;
+              const prefix = currentPrompt.length > 0 && !/\s$/.test(currentPrompt) ? "\n" : "";
+              applyPromptReplacement(
+                currentPrompt.length,
+                currentPrompt.length,
+                `${prefix}${content}`,
+              );
+              setIsPromptTemplatesOpen(false);
+            }}
+            onClose={() => setIsPromptTemplatesOpen(false)}
+          />
+        ) : null}
         <div
           data-chat-composer-main-surface="true"
           className={composerMainSurfaceClassName(composerProviderState.composerFrameClassName)}
@@ -5046,7 +5569,31 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     "hidden sm:flex",
                 )}
               >
-                {composerAttachButton ? <div className="me-2">{composerAttachButton}</div> : null}
+                <div className="me-2 flex shrink-0 items-center gap-0.5">
+                  {composerAttachButton}
+                  {environmentId && !speechInput.freezesEditor ? (
+                    <ComposerPromptTemplatesButton
+                      open={isPromptTemplatesOpen}
+                      onToggle={() => setIsPromptTemplatesOpen((prev) => !prev)}
+                    />
+                  ) : null}
+                  {environmentId && routeThreadRef && !speechInput.freezesEditor ? (
+                    <ThreadAssistantControl
+                      environmentId={environmentId}
+                      threadId={routeThreadRef.threadId}
+                      instanceEntries={providerInstanceEntries}
+                      modelOptionsByInstance={modelOptionsByInstance}
+                      fallbackSelection={selectedModelSelection}
+                      keybindings={keybindings}
+                      isBusy={isApiSuggestBusy}
+                      suggestDisabled={phase === "running"}
+                      workspaceCwd={assistantCwd ?? null}
+                      onOpenProviderSetup={onOpenProviderSetup}
+                      {...(canAddProvider ? { onAddProvider: openAddProvider } : {})}
+                      onRunNow={() => void handleSuggestMainReplyClick()}
+                    />
+                  ) : null}
+                </div>
                 <div
                   data-chat-composer-actions="right"
                   data-chat-composer-transition-actions="true"
@@ -5059,7 +5606,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     ref={attachExpandedComposerControls}
                     data-chat-composer-controls="footer"
                     data-chat-composer-footer-controls="true"
-                    className={cn("relative flex min-w-0 flex-1 items-center justify-end gap-0.5")}
+                    className={cn(
+                      "relative flex min-w-0 flex-1 items-center justify-end gap-0.5 overflow-hidden",
+                    )}
                   >
                     {composerControls}
                   </div>

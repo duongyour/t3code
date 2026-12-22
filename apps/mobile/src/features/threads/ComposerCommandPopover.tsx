@@ -84,6 +84,13 @@ export type ComposerCommandItem =
       readonly option: ModelOption;
       readonly label: string;
       readonly description: string;
+    }
+  | {
+      readonly id: string;
+      readonly type: "prompt-template";
+      readonly content: string;
+      readonly label: string;
+      readonly description: string;
     };
 
 interface ComposerCommandPopoverProps {
@@ -130,6 +137,8 @@ function itemIcon(item: ComposerCommandItem, m: M): AppSymbolName | null {
       return "terminal";
     case "skill":
       return SKILL_SOURCE_SYMBOL_BY_KIND[resolveProviderSkillSourceKind(item.skill)];
+    case "prompt-template":
+      return "doc.text";
     case "path":
     case "model":
       return null;
@@ -239,6 +248,13 @@ const CommandRow = memo(function CommandRow(props: {
         <Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines={1}>
           {props.item.description}
         </Text>
+      ) : null}
+      {props.item.type === "prompt-template" ? (
+        <View className="ml-auto rounded-md bg-subtle-strong px-1.5 py-0.5">
+          <Text className="text-3xs font-t3-medium text-foreground-muted">
+            {m(msg({ context: "prompt template badge" })`Template`)}
+          </Text>
+        </View>
       ) : null}
     </Pressable>
   );

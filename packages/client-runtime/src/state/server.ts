@@ -2072,6 +2072,28 @@ export function createServerEnvironmentAtoms<R, E>(
       scheduler: configScheduler,
       concurrency: configConcurrency,
     }),
+    getApiQuota: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:api-quota:get",
+      tag: WS_METHODS.apiQuotaGet,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    updateApiQuotaLimit: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:api-quota:update-limit",
+      tag: WS_METHODS.apiQuotaUpdateLimit,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    updateApiQuotaUsage: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:api-quota:update-usage",
+      tag: WS_METHODS.apiQuotaUpdateUsage,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    suggestMainReply: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:api-quota:suggest-main-reply",
+      tag: WS_METHODS.apiQuotaSuggestMainReply,
+    }),
     deleteScheduledTask: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:scheduled-task:delete",
       tag: WS_METHODS.scheduledTasksDelete,

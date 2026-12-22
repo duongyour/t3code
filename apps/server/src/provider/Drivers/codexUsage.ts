@@ -14,8 +14,9 @@ import {
 } from "@t3tools/provider-core/server/usage";
 import type { UsageTokenTotals } from "@t3tools/contracts";
 
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 import * as CodexUsageHistory from "../../usage/CodexUsageHistory.ts";
-import { resolveCodexHomeLayout } from "./CodexHomeLayout.ts";
+import { resolveCodexEnvironmentHome, resolveCodexHomeLayout } from "./CodexHomeLayout.ts";
 
 const TokenCount = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const CodexTokenUsage = Schema.Struct({
@@ -563,15 +564,26 @@ export const codexUsageReader: ProviderUsageReader<
     instanceId,
     config,
     environment,
+    instanceEnvironment,
   }) {
     if (config === undefined) return [];
     const path = yield* Path.Path;
-    const environmentHome = environment.CODEX_HOME?.trim();
-    const layout = yield* resolveCodexHomeLayout(
-      config.setupMode !== "managed" && !config.homePath.trim() && environmentHome
-        ? { ...config, homePath: environmentHome }
-        : config,
-    );
+    const stateDir = (yield* ServerConfig).stateDir;
+    const isPortable = isPortableModeEnv(environment);
+    const environmentHome =
+      config.setupMode !== "managed"
+        ? resolveCodexEnvironmentHome({
+            instanceId,
+            isPortable,
+            instanceCodexHome: instanceEnvironment?.CODEX_HOME,
+            inheritedCodexHome: environment.CODEX_HOME,
+          })
+        : undefined;
+    const layout = yield* resolveCodexHomeLayout(config, {
+      instanceId,
+      stateDir,
+      environmentHome,
+    });
     const sessionsDir = path.resolve(layout.sharedHomePath, "sessions");
     return [
       {
@@ -579,7 +591,7 @@ export const codexUsageReader: ProviderUsageReader<
         transcriptDirs: [
           sessionsDir,
           path.resolve(layout.sharedHomePath, "archived_sessions"),
-          CodexSampleUsage.instanceDirectory(path, (yield* ServerConfig).stateDir, instanceId),
+          CodexSampleUsage.instanceDirectory(path, stateDir, instanceId),
         ],
       },
     ];

@@ -75,10 +75,12 @@ describe("buildThreadActionMenuItems", () => {
     const items = buildThreadActionMenuItems({
       ...baseState,
       isRunning: true,
+      canAddFolder: true,
       canTurnIntoProject: true,
       canContinueElsewhere: true,
     });
     expect(items.find((item) => item.id === "archive")?.disabled).toBe(true);
+    expect(items.find((item) => item.id === "add-folder")?.disabled).toBeFalsy();
     expect(items.find((item) => item.id === "turn-into-project")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "continue-elsewhere")?.disabled).toBe(true);
   });
@@ -93,6 +95,7 @@ describe("buildSidebarThreadMenuItems", () => {
       grouped: false,
       branch: "main",
       canShareWithGuest: true,
+      canAddFolder: true,
       canContinueElsewhere: true,
       canMoveWorkspace: true,
       confirmsDelete: true,
@@ -109,9 +112,25 @@ describe("buildSidebarThreadMenuItems", () => {
       "organize",
       "group",
       "move-workspace",
+      "add-folder",
       "continue-elsewhere",
       "archive",
       "delete",
     ]);
+  });
+
+  it("keeps Add folder enabled while a thread is running", () => {
+    const items = buildSidebarThreadMenuItems({
+      ...baseState,
+      isRunning: true,
+      canAddFolder: true,
+      canMoveWorkspace: true,
+      confirmsDelete: true,
+    });
+    const addFolderIndex = items.findIndex((item) => item.id === "add-folder");
+    const moveIndex = items.findIndex((item) => item.id === "move-workspace");
+    expect(addFolderIndex).toBe(moveIndex + 1);
+    expect(moveIndex).toBeGreaterThanOrEqual(0);
+    expect(items[addFolderIndex]?.disabled).toBeFalsy();
   });
 });

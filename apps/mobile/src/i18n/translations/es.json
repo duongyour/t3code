@@ -3549,6 +3549,7 @@
   "a1959ad320a84f28": "Comandos",
   "3625049ca3119da9": "Skills",
   "f7ac5250636f5042": "Menciones",
+  "2b8780d54e52a3f1": "Template",
   "1dababaacd5f2de7": "Las pull requests no están disponibles para este proyecto.",
   "0da821c9ea7d44c7": "No hay pull requests coincidentes.",
   "134dda79db45a126": "Copiar ID",
@@ -4029,6 +4030,9 @@
   "e83195b8efce45d6": "El chat lateral ya no está disponible.",
   "9f2c6d51d49ab51c": "No se pudo definir el modo de permisos del chat lateral.",
   "ca4a81232e0343af": "No se pudo enviar el mensaje del chat lateral.",
+  "ff441dd6821bc0ec": "Message templates",
+  "251368af0ab34e29": "Tap + to add a template",
+  "8c4fb3b865c03817": "Enter template message...",
   "f79e35cb72c72980": "Poner en cola",
   "106be1e8dc6f2be8": "Redirigir",
   "c09ec4b564598a2f": "Reiniciar",
@@ -8071,7 +8075,13 @@
   "82aeb2358dc16045": ["Esperando a ", ["groups"]],
   "1bd9dfcadea4c554": ["Ejecutando ", ["groups"]],
   "5caab9cd43475707": ["Esperándote · ", ["kind"]],
-  "ece450a743ee54dc": ["Esperándote · ", { "i": 1, "v": "v" }],
+  "ece450a743ee54dc": [
+    "Esperándote · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3e1325a7c4923f84": "Te necesita",
   "94d9357656f20c22": ["Esperándote · ", ["tasks"]],
   "d0a56145cb89b208": "Esperando a un subagente",
@@ -12410,6 +12420,9 @@
   "3a850760ba5ca0fb": "Sin resultados.",
   "eb14f029220a1981": "Descartar error",
   "faa445c38ffaeb3f": "Descartar aviso de comentarios",
+  "13ac658b97b7f226": "Add template",
+  "51f1f693787b4885": "Edit template",
+  "f07a19c902fc7f41": "Delete template",
   "916d94493a523a44": "Cancelar la edición del mensaje en cola",
   "b2ec7dff2dde1179": "Editando mensaje en cola",
   "3cf5edff32d8b019": "Descartar límites de uso",
@@ -13637,7 +13650,14 @@
   "9f93cd2411723c4a": "Mantén pulsado un hilo. Elige «Más» → «Añadir al grupo» o, si ya está agrupado, «Más» → «Grupo». Las bifurcaciones y los hilos iniciados por el agente se añaden automáticamente. Los subagentes quedan aparte.",
   "3842b7c563d94e76": "Mantén pulsado un hilo. En «Más» y luego «Organizar» si aparece, elige «Añadir al grupo» o «Mover al grupo». Las bifurcaciones y los hilos iniciados por el agente se añaden automáticamente. Los subagentes quedan aparte.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " hilo"], "other": [["shown"], " hilos"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " hilo"],
+        "other": [["shown"], " hilos"]
+      }
+    ]
   ],
   "5ca008b1629ffacb": ["Pull requests: ", ["count"]],
   "3e9a8eef15d24479": "Muestra los hilos del grupo.",

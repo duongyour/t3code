@@ -63,6 +63,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
+import { findThreadProject, useAddProjectFolder } from "./useAddProjectFolder";
 import { useCopyToClipboard } from "./useCopyToClipboard";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
@@ -107,6 +108,7 @@ export function useThreadActionMenu(input: {
     turnThreadIntoProject,
   } = useThreadActions();
   const setThreadGroups = useSetThreadGroups();
+  const addProjectFolder = useAddProjectFolder();
   const regenerateThreadTitle = useOrchestrationCommand(threadEnvironment.regenerateTitle, {
     reportFailure: false,
   });
@@ -171,6 +173,7 @@ export function useThreadActionMenu(input: {
         supports,
         snoozePresets,
         canShareWithGuest,
+        canAddFolder: findThreadProject(threadRef.environmentId, thread.projectId) !== null,
         canMoveWorkspace:
           thread.lineage.relationshipToParent !== "subagent" &&
           threadCanStartHandoff(thread.handoff) &&
@@ -335,6 +338,9 @@ export function useThreadActionMenu(input: {
         }
         case "mark-unread":
           markThreadUnread(threadRef);
+          return;
+        case "add-folder":
+          await addProjectFolder(findThreadProject(threadRef.environmentId, thread.projectId));
           return;
         case "move-workspace":
           openThreadWorkspaceDialog(threadRef, "project");

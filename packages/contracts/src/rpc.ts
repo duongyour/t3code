@@ -499,6 +499,15 @@ import {
   HomeWidgetListInput,
   HomeWidgetListResult,
 } from "./homeWidget.ts";
+import {
+  ApiQuotaError,
+  ApiQuotaGetInput,
+  ApiQuotaSnapshot,
+  ApiQuotaUpdateLimitInput,
+  ApiQuotaUpdateUsageInput,
+  MainReplySuggestInput,
+  MainReplySuggestResult,
+} from "./apiQuota.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
 import { AgentFeedbackAnswerInput, AgentFeedbackRequestError } from "./agentFeedback.ts";
 import {
@@ -711,6 +720,10 @@ export const WS_METHODS = {
   homeWidgetsSubscribe: "homeWidgets.subscribe",
   homeWidgetsDelete: "homeWidgets.delete",
   homeWidgetsApplyEdits: "homeWidgets.applyEdits",
+  apiQuotaGet: "apiQuota.get",
+  apiQuotaUpdateLimit: "apiQuota.updateLimit",
+  apiQuotaUpdateUsage: "apiQuota.updateUsage",
+  apiQuotaSuggestMainReply: "apiQuota.suggestMainReply",
   scheduledTasksUpsert: "scheduledTasks.upsert",
   scheduledTasksSetEnabled: "scheduledTasks.setEnabled",
   scheduledTasksDelete: "scheduledTasks.delete",
@@ -2693,6 +2706,30 @@ const WsHomeWidgetsApplyEditsRpc = Rpc.make(WS_METHODS.homeWidgetsApplyEdits, {
   error: Schema.Union([HomeWidgetError, EnvironmentAuthorizationError]),
 });
 
+const WsApiQuotaGetRpc = Rpc.make(WS_METHODS.apiQuotaGet, {
+  payload: ApiQuotaGetInput,
+  success: ApiQuotaSnapshot,
+  error: Schema.Union([ApiQuotaError, EnvironmentAuthorizationError]),
+});
+
+const WsApiQuotaUpdateLimitRpc = Rpc.make(WS_METHODS.apiQuotaUpdateLimit, {
+  payload: ApiQuotaUpdateLimitInput,
+  success: ApiQuotaSnapshot,
+  error: Schema.Union([ApiQuotaError, EnvironmentAuthorizationError]),
+});
+
+const WsApiQuotaUpdateUsageRpc = Rpc.make(WS_METHODS.apiQuotaUpdateUsage, {
+  payload: ApiQuotaUpdateUsageInput,
+  success: ApiQuotaSnapshot,
+  error: Schema.Union([ApiQuotaError, EnvironmentAuthorizationError]),
+});
+
+const WsApiQuotaSuggestMainReplyRpc = Rpc.make(WS_METHODS.apiQuotaSuggestMainReply, {
+  payload: MainReplySuggestInput,
+  success: MainReplySuggestResult,
+  error: Schema.Union([ApiQuotaError, EnvironmentAuthorizationError]),
+});
+
 const WsGuestShareCreateRpc = Rpc.make(WS_METHODS.guestShareCreate, {
   payload: GuestShareCreateInput,
   success: GuestShareCreateResult,
@@ -2850,6 +2887,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsHomeWidgetsSubscribeRpc,
   WsHomeWidgetsDeleteRpc,
   WsHomeWidgetsApplyEditsRpc,
+  WsApiQuotaGetRpc,
+  WsApiQuotaUpdateLimitRpc,
+  WsApiQuotaUpdateUsageRpc,
+  WsApiQuotaSuggestMainReplyRpc,
   WsScheduledTasksUpsertRpc,
   WsScheduledTasksSetEnabledRpc,
   WsScheduledTasksDeleteRpc,

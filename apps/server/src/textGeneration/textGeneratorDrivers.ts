@@ -22,6 +22,13 @@ export class TextGeneratorRequestError extends Schema.TaggedError<TextGeneratorR
   { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {}
 
+export interface TextGeneratorGenerateResult {
+  readonly text: string;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly totalTokens?: number;
+}
+
 export interface TextGeneratorDriver {
   readonly kind: TextGeneratorKind;
   readonly generate: (
@@ -29,6 +36,11 @@ export interface TextGeneratorDriver {
     model: string,
     prompt: string,
   ) => Effect.Effect<string, TextGeneratorRequestError, HttpClient.HttpClient>;
+  readonly generateWithUsage: (
+    connection: TextGeneratorConnection,
+    model: string,
+    prompt: string,
+  ) => Effect.Effect<TextGeneratorGenerateResult, TextGeneratorRequestError, HttpClient.HttpClient>;
   readonly listModels: (
     connection: TextGeneratorConnection,
   ) => Effect.Effect<
@@ -142,35 +154,61 @@ const ChatCompletion = Schema.Struct({
       message: Schema.Struct({ content: Schema.optional(Schema.NullOr(Schema.String)) }),
     }),
   ),
+  usage: Schema.optional(
+    Schema.Struct({
+      prompt_tokens: Schema.optional(Schema.Number),
+      completion_tokens: Schema.optional(Schema.Number),
+      total_tokens: Schema.optional(Schema.Number),
+    }),
+  ),
 });
 const OpenAIModelList = Schema.Struct({
   data: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.optional(Schema.String) })),
 });
 
+const openAICompatibleGenerateWithUsage: TextGeneratorDriver["generateWithUsage"] = (
+  connection,
+  model,
+  prompt,
+) => {
+  const { label } = connection;
+  let request = HttpClientRequest.post(endpoint(connection, "/chat/completions")).pipe(
+    HttpClientRequest.bodyJsonUnsafe({ model, messages: [{ role: "user", content: prompt }] }),
+  );
+  if (connection.apiKey) request = HttpClientRequest.bearerToken(request, connection.apiKey);
+  return sendJson(label, request, ChatCompletion).pipe(
+    Effect.flatMap((completion) => {
+      const choice = completion.choices[0];
+      const text = choice?.message.content?.trim();
+      if (choice?.finish_reason === "length") {
+        return Effect.fail(
+          new TextGeneratorRequestError({ detail: `${label} reached its output limit.` }),
+        );
+      }
+      if (!text) {
+        return Effect.fail(new TextGeneratorRequestError({ detail: `${label} returned no text.` }));
+      }
+      const usage = completion.usage;
+      return Effect.succeed({
+        text,
+        ...(usage?.prompt_tokens !== undefined ? { inputTokens: usage.prompt_tokens } : {}),
+        ...(usage?.completion_tokens !== undefined
+          ? { outputTokens: usage.completion_tokens }
+          : {}),
+        ...(usage?.total_tokens !== undefined ? { totalTokens: usage.total_tokens } : {}),
+      });
+    }),
+    withTimeout(label, GENERATE_TIMEOUT),
+  );
+};
+
 const openAICompatible: TextGeneratorDriver = {
   kind: "openaiCompatible",
-  generate: (connection, model, prompt) => {
-    const { label } = connection;
-    let request = HttpClientRequest.post(endpoint(connection, "/chat/completions")).pipe(
-      HttpClientRequest.bodyJsonUnsafe({ model, messages: [{ role: "user", content: prompt }] }),
-    );
-    if (connection.apiKey) request = HttpClientRequest.bearerToken(request, connection.apiKey);
-    return sendJson(label, request, ChatCompletion).pipe(
-      Effect.flatMap((completion) => {
-        const choice = completion.choices[0];
-        const text = choice?.message.content?.trim();
-        if (choice?.finish_reason === "length") {
-          return Effect.fail(
-            new TextGeneratorRequestError({ detail: `${label} reached its output limit.` }),
-          );
-        }
-        return text
-          ? Effect.succeed(text)
-          : Effect.fail(new TextGeneratorRequestError({ detail: `${label} returned no text.` }));
-      }),
-      withTimeout(label, GENERATE_TIMEOUT),
-    );
-  },
+  generate: (connection, model, prompt) =>
+    openAICompatibleGenerateWithUsage(connection, model, prompt).pipe(
+      Effect.map((result) => result.text),
+    ),
+  generateWithUsage: openAICompatibleGenerateWithUsage,
   listModels: (connection) => {
     const { label } = connection;
     let request = HttpClientRequest.get(endpoint(connection, "/models"));
@@ -188,6 +226,12 @@ const AnthropicMessage = Schema.Struct({
   content: Schema.Array(
     Schema.Struct({ type: Schema.String, text: Schema.optional(Schema.String) }),
   ),
+  usage: Schema.optional(
+    Schema.Struct({
+      input_tokens: Schema.optional(Schema.Number),
+      output_tokens: Schema.optional(Schema.Number),
+    }),
+  ),
 });
 const AnthropicModelPage = Schema.Struct({
   data: Schema.Array(
@@ -203,38 +247,56 @@ const anthropicRequest = (request: HttpClientRequest.HttpClientRequest, apiKey: 
     HttpClientRequest.setHeader("anthropic-version", ANTHROPIC_VERSION),
   );
 
+const anthropicGenerateWithUsage: TextGeneratorDriver["generateWithUsage"] = (
+  connection,
+  model,
+  prompt,
+) => {
+  const { label } = connection;
+  const request = anthropicRequest(
+    HttpClientRequest.post(endpoint(connection, "/messages")).pipe(
+      HttpClientRequest.bodyJsonUnsafe({
+        model,
+        max_tokens: 8192,
+        messages: [{ role: "user", content: prompt }],
+      }),
+    ),
+    connection.apiKey,
+  );
+  return sendJson(label, request, AnthropicMessage).pipe(
+    Effect.flatMap((message) => {
+      if (message.stop_reason === "max_tokens") {
+        return Effect.fail(
+          new TextGeneratorRequestError({ detail: `${label} reached its output limit.` }),
+        );
+      }
+      const text = message.content
+        .flatMap((block) => (block.type === "text" && block.text ? [block.text] : []))
+        .join("")
+        .trim();
+      if (!text) {
+        return Effect.fail(new TextGeneratorRequestError({ detail: `${label} returned no text.` }));
+      }
+      const inputTokens = message.usage?.input_tokens;
+      const outputTokens = message.usage?.output_tokens;
+      return Effect.succeed({
+        text,
+        ...(inputTokens !== undefined ? { inputTokens } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(inputTokens !== undefined || outputTokens !== undefined
+          ? { totalTokens: (inputTokens ?? 0) + (outputTokens ?? 0) }
+          : {}),
+      });
+    }),
+    withTimeout(label, GENERATE_TIMEOUT),
+  );
+};
+
 const anthropic: TextGeneratorDriver = {
   kind: "anthropic",
-  generate: (connection, model, prompt) => {
-    const { label } = connection;
-    const request = anthropicRequest(
-      HttpClientRequest.post(endpoint(connection, "/messages")).pipe(
-        HttpClientRequest.bodyJsonUnsafe({
-          model,
-          max_tokens: 8192,
-          messages: [{ role: "user", content: prompt }],
-        }),
-      ),
-      connection.apiKey,
-    );
-    return sendJson(label, request, AnthropicMessage).pipe(
-      Effect.flatMap((message) => {
-        if (message.stop_reason === "max_tokens") {
-          return Effect.fail(
-            new TextGeneratorRequestError({ detail: `${label} reached its output limit.` }),
-          );
-        }
-        const text = message.content
-          .flatMap((block) => (block.type === "text" && block.text ? [block.text] : []))
-          .join("")
-          .trim();
-        return text
-          ? Effect.succeed(text)
-          : Effect.fail(new TextGeneratorRequestError({ detail: `${label} returned no text.` }));
-      }),
-      withTimeout(label, GENERATE_TIMEOUT),
-    );
-  },
+  generate: (connection, model, prompt) =>
+    anthropicGenerateWithUsage(connection, model, prompt).pipe(Effect.map((result) => result.text)),
+  generateWithUsage: anthropicGenerateWithUsage,
   listModels: Effect.fn("TextGenerator.anthropic.listModels")(
     function* (connection) {
       const { label } = connection;

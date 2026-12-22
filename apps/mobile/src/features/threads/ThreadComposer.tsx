@@ -89,6 +89,10 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ComposerAttachmentButton } from "./ComposerAttachmentButton";
 import {
+  ComposerPromptTemplatesButton,
+  ComposerPromptTemplatesCard,
+} from "./ComposerPromptTemplatesCard";
+import {
   ComposerAttachmentStrip,
   ComposerAttachmentThumbnail,
 } from "../../components/ComposerAttachmentStrip";
@@ -347,6 +351,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const showStopAction = !hasContent && props.canStopThread && queuedEdit === null;
   const onResumeQueue = props.onResumeQueue;
   const [resumingQueue, setResumingQueue] = useState(false);
+  const [isPromptTemplatesOpen, setIsPromptTemplatesOpen] = useState(false);
+  const mobileSettings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const showResumeAction =
     !hasContent && !showStopAction && queuedEdit === null && onResumeQueue !== null;
   const handleResumeQueue = async () => {
@@ -483,6 +489,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     onOpenModelPicker: settingsSheetPresentation.open,
     modelOptions: mentionModelOptions,
     modelProviders: props.serverConfig?.providers,
+    promptTemplates: mobileSettings?.promptTemplates,
     ...(props.onFreshSession === undefined ? {} : { onFreshSession: props.onFreshSession }),
     offersSideChat: props.offersSideChat === true,
   });
@@ -923,9 +930,26 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         style={{ maxWidth: props.contentMaxWidth }}
       >
         {props.draftControls}
-        {showsCommandMenu || showDictationLevel ? (
-          <ComposerPopoverAnchor passthrough={!showsCommandMenu}>
+        {showsCommandMenu || isPromptTemplatesOpen || showDictationLevel ? (
+          <ComposerPopoverAnchor passthrough={!showsCommandMenu && !isPromptTemplatesOpen}>
             <View className="gap-2">
+              {isPromptTemplatesOpen && !showsCommandMenu ? (
+                <ComposerPromptTemplatesCard
+                  environmentId={props.environmentId}
+                  onInsert={(content) => {
+                    const prefix = draftMessage.length > 0 && !/\s$/.test(draftMessage) ? "\n" : "";
+                    const nextText = `${draftMessage}${prefix}${content}`;
+                    props.onChangeDraftMessage(nextText);
+                    composerMenu.onSelectionChange({
+                      start: nextText.length,
+                      end: nextText.length,
+                    });
+                    setIsPromptTemplatesOpen(false);
+                    inputRef.current?.focus();
+                  }}
+                  onClose={() => setIsPromptTemplatesOpen(false)}
+                />
+              ) : null}
               {showsCommandMenu && composerMenu.trigger ? (
                 <ComposerCommandPopover
                   items={composerMenu.items}
@@ -1039,6 +1063,12 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                 }
                 onPickMedia={props.onPickDraftMedia}
                 onPickFiles={props.onPickDraftFiles}
+              />
+              <ComposerPromptTemplatesButton
+                open={isPromptTemplatesOpen}
+                size={usesLargeControls ? "large" : "regular"}
+                disabled={isEditorLocked}
+                onToggle={() => setIsPromptTemplatesOpen((prev) => !prev)}
               />
               <Animated.View
                 ref={rowRef}

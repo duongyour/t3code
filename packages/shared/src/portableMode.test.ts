@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 
 import {
   applyPortableModeToProcessEnv,
+  isPathWithinAnyRoot,
   isPortableModeEnv,
   PORTABLE_COMPILE_CACHE_DIRNAME,
   PORTABLE_DATA_DIR_NAME,
@@ -19,6 +20,8 @@ import {
   resolvePortableMode,
   resolvePortableModeFromDisk,
   resolvePortableProviderHome,
+  resolvePortableRootDir,
+  stripHostUsageDirectoryEnv,
 } from "./portableMode.ts";
 
 describe("portableMode", () => {
@@ -135,6 +138,14 @@ describe("portableMode", () => {
     expect(isPortableModeEnv({ [PORTABLE_ENV]: "true" })).toBe(true);
     expect(isPortableModeEnv({ [PORTABLE_ENV]: "false" })).toBe(false);
     expect(isPortableModeEnv({ t3code_portable_dir: "D:\\Port\\data" })).toBe(true);
+    expect(isPortableModeEnv({ t3code_portable_provider_home: "D:\\Port\\provider-home" })).toBe(
+      true,
+    );
+
+    expect(resolvePortableRootDir({ t3code_portable_dir: "D:\\Port\\data" }, "win32")).toBe(
+      "D:\\Port\\data",
+    );
+    expect(resolvePortableRootDir({}, "win32")).toBeUndefined();
 
     expect(resolvePortableProviderHome({}, "win32")).toBeUndefined();
     expect(resolvePortableProviderHome({ [PORTABLE_DIR_ENV]: "D:\\Port\\data" }, "win32")).toBe(
@@ -149,6 +160,34 @@ describe("portableMode", () => {
         "win32",
       ),
     ).toBe("D:\\OverrideHome");
+
+    expect(
+      stripHostUsageDirectoryEnv({
+        HOME: "C:\\Users\\Host",
+        userprofile: "C:\\Users\\Host",
+        CODEX_HOME: "C:\\Users\\Host\\.codex",
+        ANTIGRAVITY_DATA_DIR: "C:\\Users\\Host\\.gemini\\antigravity",
+        T3CODE_PORTABLE_DIR: "D:\\Port\\data",
+        PATH: "C:\\Windows\\System32",
+      }),
+    ).toEqual({
+      T3CODE_PORTABLE_DIR: "D:\\Port\\data",
+      PATH: "C:\\Windows\\System32",
+    });
+
+    expect(
+      isPathWithinAnyRoot(
+        "d:\\port\\data\\provider-home\\.codex\\sessions",
+        ["D:\\Port\\data\\provider-home"],
+        "win32",
+      ),
+    ).toBe(true);
+    expect(isPathWithinAnyRoot("D:\\Port\\data-other\\file", ["D:\\Port\\data"], "win32")).toBe(
+      false,
+    );
+    expect(isPathWithinAnyRoot("C:\\Users\\Host\\.claude", ["D:\\Port\\data"], "win32")).toBe(
+      false,
+    );
 
     const env: NodeJS.ProcessEnv = {
       USERPROFILE: "C:\\Users\\RealUser",

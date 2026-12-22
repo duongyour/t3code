@@ -37,6 +37,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { ATOMIC_WRITE_TEMP_PREFIX, writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { formatMalformedUsageWarning } from "@t3tools/shared/usageFormat";
 import * as ServerConfig from "../config.ts";
+import { makePortableBoundary } from "../portableBoundary.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider/builtInDrivers.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
@@ -352,7 +353,102 @@ export const make = Effect.gen(function* () {
       return id;
     });
   const hostname = yield* HostProcess.Hostname;
+  const hostHomeDirectory = yield* HostProcess.HomeDirectory;
   const readerContext = yield* Effect.context<BuiltInUsageReadersEnv>();
+  const portable = yield* makePortableBoundary({
+    baseDir: config.baseDir,
+    stateDir: config.stateDir,
+    environment: hostEnvironment,
+    platform: hostPlatform,
+    fallbackHome: hostHomeDirectory,
+  });
+
+  const readPortableTranscriptEntries = Effect.fnUntraced(function* (
+    provider: UsageProviderKind,
+    instance: ProviderUsageInstance<unknown>,
+    readDirectories: () => Effect.Effect<
+      ReadonlyArray<{
+        readonly dir: string;
+        readonly transcriptDirs?: readonly string[];
+        readonly fileName?: string;
+        readonly refreshing?: true;
+      }>,
+      never,
+      BuiltInUsageReadersEnv
+    >,
+    allowedRoots: ReadonlyArray<string>,
+  ) {
+    if (!portable.enabled) {
+      return yield* readDirectories();
+    }
+    // Muse discovers its home by spawning the external `muse` binary against host OS defaults.
+    if (provider === "muse") {
+      const configuredMuseHome = instance.environment["MUSE_HOME"]?.trim();
+      if (!configuredMuseHome) return [];
+      const resolvedMuseHome = path.resolve(
+        expandHomePath(configuredMuseHome, portable.readerHome),
+      );
+      if (!(yield* portable.isAllowedPath(resolvedMuseHome, allowedRoots))) return [];
+    }
+    const entries = yield* portable.withReaderProcess(readDirectories());
+    const kept: Array<{
+      readonly dir: string;
+      readonly transcriptDirs?: readonly string[];
+      readonly fileName?: string;
+      readonly refreshing?: true;
+    }> = [];
+    for (const entry of entries) {
+      if (entry.refreshing) continue;
+      const candidates =
+        entry.transcriptDirs !== undefined && entry.transcriptDirs.length > 0
+          ? entry.transcriptDirs
+          : [entry.dir];
+      const allowed: Array<string> = [];
+      for (const root of candidates) {
+        if (yield* portable.isAllowedPath(root, allowedRoots)) {
+          allowed.push(root);
+        }
+      }
+      if (allowed.length === 0) continue;
+      const existsFlags = yield* Effect.forEach(allowed, (root) =>
+        fileSystem.exists(root).pipe(Effect.orElseSucceed(() => false)),
+      );
+      if (!existsFlags.some(Boolean)) continue;
+      kept.push({
+        ...entry,
+        dir: allowed.includes(entry.dir) ? entry.dir : allowed[0]!,
+        ...(entry.transcriptDirs === undefined ? {} : { transcriptDirs: allowed }),
+      });
+    }
+    return kept;
+  });
+
+  const hasPortableOpenCodeDir = Effect.fnUntraced(function* (
+    environment: NodeJS.ProcessEnv,
+    allowedRoots: ReadonlyArray<string>,
+  ) {
+    const roots = environment["OPENCODE_DATA_DIR"]
+      ?.split(",")
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const dataHome = environment["XDG_DATA_HOME"]?.trim();
+    const defaults = [
+      path.join(
+        dataHome && path.isAbsolute(dataHome)
+          ? dataHome
+          : path.join(portable.readerHome, ".local", "share"),
+        "opencode",
+      ),
+    ];
+    for (const root of roots?.length ? roots : defaults) {
+      const resolved = path.resolve(expandHomePath(root, portable.readerHome));
+      if (!(yield* portable.isAllowedPath(resolved, allowedRoots))) continue;
+      if (yield* fileSystem.exists(resolved).pipe(Effect.orElseSucceed(() => false))) {
+        return true;
+      }
+    }
+    return false;
+  });
 
   const fileCache: ScanCache = new Map();
   let fileCacheVersion = 0;
@@ -733,9 +829,11 @@ export const make = Effect.gen(function* () {
         const instanceConfig: ProviderUsageInstance<Config> = {
           instanceId: ProviderInstanceId.make(id),
           config: Option.getOrUndefined(decodeConfig(instance.config ?? {})),
-          environment: yield* mergeProviderInstanceEnvironment(
-            instance.environment,
-            hostEnvironment,
+          environment: yield* portable.withReaderProcess(
+            mergeProviderInstanceEnvironment(instance.environment, portable.environment),
+          ),
+          instanceEnvironment: yield* portable.withReaderProcess(
+            mergeProviderInstanceEnvironment(instance.environment, {}),
           ),
           configured: Object.hasOwn(settings.providerInstances, id),
         };
@@ -748,22 +846,42 @@ export const make = Effect.gen(function* () {
   const accessRequests = Effect.fn("UsageService.accessRequests")(function* (
     settings: ServerSettingsValue,
   ) {
+    const allowedRoots = yield* portable.resolveAllowedRoots;
     const requests: Array<UsageAccessRequest> = [];
     for (const driver of BUILT_IN_USAGE_DRIVERS) {
       const reader = driver.usage;
       if (reader === undefined) continue;
       for (const instance of yield* usageInstances(driver, settings, "unasked")) {
-        const paths =
-          reader.kind === "transcripts"
-            ? (yield* reader.directories(instance, { awaitRefresh: false })).flatMap((entry) =>
-                entry.refreshing ? [] : (entry.transcriptDirs ?? [entry.dir]),
-              )
-            : [];
+        if (reader.kind === "transcripts") {
+          const entries = yield* readPortableTranscriptEntries(
+            reader.provider,
+            instance,
+            () => reader.directories(instance, { awaitRefresh: false }),
+            allowedRoots,
+          );
+          if (portable.enabled && entries.length === 0) continue;
+          requests.push({
+            instanceId: instance.instanceId,
+            driver: driver.driverKind,
+            provider: reader.provider,
+            paths: entries.flatMap((entry) =>
+              entry.refreshing ? [] : (entry.transcriptDirs ?? [entry.dir]),
+            ),
+          });
+          continue;
+        }
+        if (
+          portable.enabled &&
+          reader.provider === "opencode" &&
+          !(yield* hasPortableOpenCodeDir(instance.environment, allowedRoots))
+        ) {
+          continue;
+        }
         requests.push({
           instanceId: instance.instanceId,
           driver: driver.driverKind,
           provider: reader.provider,
-          paths,
+          paths: [],
         });
       }
     }
@@ -775,6 +893,7 @@ export const make = Effect.gen(function* () {
     retentionCutoffMs: number,
     awaitRefresh: boolean,
   ) {
+    const allowedRoots = yield* portable.resolveAllowedRoots;
     const dirs: Array<TranscriptSource> = [];
     const pending: Array<ScannedDir> = [];
     const seen = new Set<string>();
@@ -796,7 +915,13 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const directories = yield* Effect.forEach(
           yield* usageInstances(driver, settings),
-          (instance) => reader.directories(instance, { awaitRefresh }),
+          (instance) =>
+            readPortableTranscriptEntries(
+              reader.provider,
+              instance,
+              () => reader.directories(instance, { awaitRefresh }),
+              allowedRoots,
+            ),
         );
         return {
           provider: reader.provider,
@@ -815,21 +940,33 @@ export const make = Effect.gen(function* () {
       ),
       (instance) =>
         Effect.gen(function* () {
-          const environment = yield* mergeProviderInstanceEnvironment(
-            instance.environment?.filter(({ name }) => name.toUpperCase() === "GROK_HOME"),
-            hostEnvironment,
+          const environment = yield* portable.withReaderProcess(
+            mergeProviderInstanceEnvironment(
+              instance.environment?.filter(({ name }) => name.toUpperCase() === "GROK_HOME"),
+              portable.environment,
+            ),
           );
-          const home = yield* HostProcess.HomeDirectory;
-          return {
+          const home = portable.enabled ? portable.readerHome : yield* HostProcess.HomeDirectory;
+          const entry = {
             dir: path.resolve(
               expandHomePath(environment.GROK_HOME?.trim() || path.join(home, ".grok"), home),
               "sessions",
             ),
             fileName: "updates.jsonl",
           };
+          if (!portable.enabled) return [entry];
+          if (!(yield* portable.isAllowedPath(entry.dir, allowedRoots))) return [];
+          const exists = yield* fileSystem
+            .exists(entry.dir)
+            .pipe(Effect.orElseSucceed(() => false));
+          return exists ? [entry] : [];
         }),
     );
-    sources.push({ provider: "grok", format: grokUsageFormat, directories: grokDirectories });
+    sources.push({
+      provider: "grok",
+      format: grokUsageFormat,
+      directories: grokDirectories.flat(),
+    });
     for (const { provider, format, directories } of sources) {
       for (const { dir: directory, transcriptDirs, fileName, refreshing } of directories) {
         if (refreshing) {
@@ -1026,6 +1163,40 @@ export const make = Effect.gen(function* () {
             coveredSince.set(key, since);
         }
       }
+      if (portable.enabled) {
+        const allowedRoots = yield* portable.resolveAllowedRoots;
+        let pruned = false;
+        for (const filePath of fileCache.keys()) {
+          if (!(yield* portable.isAllowedPath(filePath, allowedRoots))) {
+            deleteFileCache(filePath);
+            pruned = true;
+          }
+        }
+        for (const [sourceKey, source] of sourceCache.entries()) {
+          const pathsToCheck = [source.dir, ...Object.values(source.transcriptDirs ?? {})];
+          const allowedFlags = yield* Effect.forEach(pathsToCheck, (target) =>
+            portable.isAllowedPath(target, allowedRoots),
+          );
+          if (allowedFlags.some((allowed) => !allowed)) {
+            sourceCache.delete(sourceKey);
+            pruned = true;
+          }
+        }
+        for (const covKey of coveredSince.keys()) {
+          const parts = covKey.split("\0").slice(1);
+          const allowedFlags = yield* Effect.forEach(parts, (target) =>
+            portable.isAllowedPath(target, allowedRoots),
+          );
+          if (parts.length === 0 || allowedFlags.some((allowed) => !allowed)) {
+            coveredSince.delete(covKey);
+            pruned = true;
+          }
+        }
+        if (pruned) {
+          base = undefined;
+          cacheDirty = true;
+        }
+      }
     }),
   );
 
@@ -1164,7 +1335,17 @@ export const make = Effect.gen(function* () {
       if (saved.contractVersion !== USAGE_CONTRACT_VERSION) return;
       if (saved.fingerprint !== (yield* summaryFingerprint)) return;
       persistedFingerprint = saved.fingerprint;
+      const allowedRoots = yield* portable.resolveAllowedRoots;
       for (const entry of saved.entries) {
+        if (portable.enabled) {
+          const localPaths = entry.summary.sources
+            .filter((source) => source.fingerprint.hostId !== "cursor.com")
+            .map((source) => source.fingerprint.resolvedHomePath);
+          const allowedFlags = yield* Effect.forEach(localPaths, (target) =>
+            portable.isAllowedPath(target, allowedRoots),
+          );
+          if (allowedFlags.some((allowed) => !allowed)) continue;
+        }
         if (!persistedSummaries.has(entry.key)) {
           persistedSummaries.set(entry.key, {
             summary: entry.summary,
@@ -1630,20 +1811,52 @@ export const make = Effect.gen(function* () {
       oldestReusedScanAtMs = lastScanReaderFreshAtMs;
     }
 
+    const allowedRoots = yield* portable.resolveAllowedRoots;
     const scans = Effect.forEach(
       scanReaders,
       ({ driver, reader }) =>
         usageInstances(driver, settings).pipe(
           Effect.flatMap((instances) =>
-            reader.scan({
-              instances,
-              settings,
-              windowStartMs,
-              retentionCutoffMs,
-              awaitRefresh,
-              fromMemory: scansFromMemory,
-              ...(scanReadersCouldReuse && maxStaleMs !== undefined ? { maxStaleMs } : {}),
-              stateDir: config.stateDir,
+            Effect.gen(function* () {
+              if (!portable.enabled || reader.provider !== "opencode") {
+                return instances;
+              }
+              const kept: Array<ProviderUsageInstance<unknown>> = [];
+              for (const instance of instances) {
+                if (yield* hasPortableOpenCodeDir(instance.environment, allowedRoots)) {
+                  kept.push(instance);
+                }
+              }
+              return kept;
+            }),
+          ),
+          Effect.flatMap((instances) =>
+            portable.withReaderProcess(
+              reader.scan({
+                instances,
+                settings,
+                windowStartMs,
+                retentionCutoffMs,
+                awaitRefresh,
+                fromMemory: scansFromMemory,
+                ...(scanReadersCouldReuse && maxStaleMs !== undefined ? { maxStaleMs } : {}),
+                stateDir: config.stateDir,
+              }),
+            ),
+          ),
+          Effect.flatMap((sources) =>
+            Effect.gen(function* () {
+              if (!portable.enabled || reader.provider === "cursor") return sources;
+              const allowedSources: Array<(typeof sources)[number]> = [];
+              for (const source of sources) {
+                if (
+                  source.hostId !== undefined ||
+                  (yield* portable.isAllowedPath(source.dir, allowedRoots))
+                ) {
+                  allowedSources.push(source);
+                }
+              }
+              return allowedSources;
             }),
           ),
           Effect.flatMap((sources) =>

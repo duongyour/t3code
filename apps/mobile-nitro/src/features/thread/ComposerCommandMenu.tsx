@@ -31,6 +31,7 @@ import {
   type EnvironmentMachineKind,
   type ProjectId,
   type ProjectSearchEntriesResult,
+  type PromptTemplate,
   type PullRequestContextMetadata,
   type PullRequestListResult,
   resolveEnvironmentMachineKind,
@@ -84,7 +85,7 @@ import { peerLinkEnvironment } from "../../state/peerLinks.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { providerWorkspaceSnapshotRefresh } from "../../state/providerWorkspace.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { useEnvironmentScope } from "../../state/server.ts";
+import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
 import {
   environmentProjects,
   environmentThreadDetails,
@@ -165,6 +166,13 @@ type CommandItem =
       readonly id: string;
       readonly type: "pull-request";
       readonly pullRequest: PullRequestContextMetadata;
+      readonly label: string;
+      readonly description: string;
+    }
+  | {
+      readonly id: string;
+      readonly type: "prompt-template";
+      readonly content: string;
       readonly label: string;
       readonly description: string;
     };
@@ -266,6 +274,7 @@ function slashItems(input: {
   readonly hasThread: boolean;
   readonly local: LocalCommands;
   readonly resolve: MessageResolver;
+  readonly promptTemplates: ReadonlyArray<PromptTemplate>;
 }): CommandItem[] {
   const { resolve } = input;
   const query = input.trigger.query.toLowerCase();
@@ -334,7 +343,63 @@ function slashItems(input: {
     })
     .sort((left, right) => left.score - right.score)
     .map(({ skill }) => skillItem(skill, `skill:${skill.name}`));
-  return dedupeSlashMenuItems([...items, ...ranked]);
+  const templateQuery = normalizeSearchQuery(query, { trimLeadingPattern: /^\/+/ });
+  const templateItems: CommandItem[] = input.promptTemplates
+    .filter((template) => template.content.trim().length > 0)
+    .flatMap((template) => {
+      const lines = template.content
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      const label = lines[0] ?? template.content.trim();
+      const description = lines.slice(1).join(" ");
+      if (!templateQuery) {
+        return [
+          {
+            id: `prompt-template:${template.id}`,
+            type: "prompt-template" as const,
+            content: template.content,
+            label,
+            description,
+            score: 0,
+          },
+        ];
+      }
+      const scores = [
+        scoreQueryMatch({
+          value: label.toLowerCase(),
+          query: templateQuery,
+          exactBase: 40,
+          prefixBase: 42,
+          boundaryBase: 44,
+          includesBase: 46,
+          fuzzyBase: 140,
+        }),
+        scoreQueryMatch({
+          value: template.content.toLowerCase(),
+          query: templateQuery,
+          exactBase: 50,
+          prefixBase: 52,
+          boundaryBase: 54,
+          includesBase: 56,
+        }),
+      ].filter((score): score is number => score !== null);
+      return scores.length === 0
+        ? []
+        : [
+            {
+              id: `prompt-template:${template.id}`,
+              type: "prompt-template" as const,
+              content: template.content,
+              label,
+              description,
+              score: Math.min(...scores),
+            },
+          ];
+    })
+    .sort((left, right) => left.score - right.score)
+    .map(({ score: _score, ...item }) => item);
+  return [...dedupeSlashMenuItems([...items, ...ranked]), ...templateItems];
 }
 
 /** `$`: apps/mobile's skill ranking, 20 at most. */
@@ -463,6 +528,8 @@ function replacementFor(item: CommandItem): string {
       return `${formatComposerModelMention(item.option.selection.instanceId, item.option.selection.model)} `;
     case "model-picker":
       return "";
+    case "prompt-template":
+      return item.content;
   }
 }
 
@@ -593,6 +660,8 @@ function ItemIcon(props: { readonly item: CommandItem; readonly theme: Theme }) 
     return <Icon name={status.icon} size={14} color={toneColor(theme, status.tone)} />;
   }
   if (item.type === "thread") return <Icon name="text.bubble" size={14} color={theme.iconSubtle} />;
+  if (item.type === "prompt-template")
+    return <Icon name="doc.text" size={14} color={theme.iconSubtle} />;
   if (item.type === "environment") {
     return <Icon name={MACHINE_SYMBOLS[item.machine]} size={14} color={theme.iconSubtle} />;
   }
@@ -632,6 +701,7 @@ function Row(props: {
   readonly onPress: () => void;
 }) {
   const theme = useTheme();
+  const m = useMessages();
   const { item } = props;
   return (
     <Pressable
@@ -692,6 +762,16 @@ function Row(props: {
           {item.description}
         </Text>
       )}
+      {item.type === "prompt-template" ? (
+        <View
+          layout={{ paddingLeft: 6, paddingRight: 6, paddingTop: 2, paddingBottom: 2 }}
+          style={{ cornerRadius: 6, background: theme.groupedCard }}
+        >
+          <Text fontSize={11} color={theme.muted} numberOfLines={1}>
+            {m(msg({ context: "prompt template badge" })`Template`)}
+          </Text>
+        </View>
+      ) : null}
     </Pressable>
   );
 }
@@ -718,6 +798,7 @@ function MenuPopover(props: {
   const m = useMessages();
   const { trigger } = props;
   const environmentId = props.threadRef.environmentId;
+  const envSettings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
   const pathEntries = usePathSearch(
     environmentId,
     trigger.kind === "path" ? props.cwd : null,
@@ -780,6 +861,7 @@ function MenuPopover(props: {
           hasThread: props.hasThread,
           local: props.local,
           resolve: m,
+          promptTemplates: envSettings?.promptTemplates ?? [],
         })
       : trigger.kind === "skill"
         ? skillItems(trigger, props.provider, props.cwd, props.expandsSkillText)

@@ -50,6 +50,12 @@ import {
   matchesPullRequestQuery,
   rankPullRequestMatches,
 } from "../pullRequest/pullRequestList.logic";
+import { useEnvironmentSettings } from "../../hooks/useSettings";
+import {
+  describeThreadIdentityRole,
+  normalizeIdentityToken,
+  resolveThreadIdentityTag,
+} from "./threadIdentity";
 import type { ComposerCommandItem } from "./ComposerCommandMenu";
 import { matchComposerModelItems } from "./composerModelMentions";
 import type { ModelEsque } from "./providerIconUtils";
@@ -91,6 +97,7 @@ export function useComposerMenuItems({
   workspaceSkillsScanning,
   questionAttachmentTarget,
   modelMentions,
+  includePromptTemplates = true,
 }: {
   readonly composerTrigger: ComposerTrigger | null;
   readonly environmentId: EnvironmentId;
@@ -115,9 +122,18 @@ export function useComposerMenuItems({
     readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
     readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   };
+  readonly includePromptTemplates?: boolean;
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const threadIdentityByThread = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.threadIdentityByThread,
+  );
+  const promptTemplates = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.promptTemplates,
+  );
   // Thread mentions rank by recency as of when the composer mounted.
   const [now] = useState(() => Date.now());
   const composerTriggerKind = composerTrigger?.kind ?? null;
@@ -222,7 +238,100 @@ export function useComposerMenuItems({
   const items = ((): ComposerCommandItem[] => {
     if (!composerTrigger) return [];
     if (composerTrigger.kind === "path") {
+      const normalizedQuery = composerTrigger.query.trim().toLowerCase();
+      const activeShell = activeThreadId
+        ? environmentThreadShells.find((entry) => entry.id === activeThreadId)
+        : undefined;
+      const currentProjectId = activeShell?.projectId ?? pullRequestProjectId;
+      const currentProjectName = currentProjectId
+        ? projects.find((p) => p.id === currentProjectId)?.title
+        : undefined;
+      const identityEntries = currentProjectId
+        ? environmentThreadShells.flatMap((shell) => {
+            if (shell.projectId !== currentProjectId) return [];
+            const identity = threadIdentityByThread[shell.id];
+            if (!identity) return [];
+            return [{ shell, identity }];
+          })
+        : [];
+      const roleGroups = new Map<string, typeof identityEntries>();
+      for (const entry of identityEntries) {
+        const key = entry.identity.role.trim().toLowerCase();
+        const existing = roleGroups.get(key) ?? [];
+        existing.push(entry);
+        roleGroups.set(key, existing);
+      }
+      const identityItems: ComposerCommandItem[] = [];
+      for (const [, entries] of roleGroups) {
+        const role = entries[0]!.identity.role;
+        const roleMention = normalizeIdentityToken(role);
+        const roleDescription = describeThreadIdentityRole(role, messages);
+        const groupLabel = `@${roleMention} ${roleDescription}`;
+        const matchesGroup =
+          normalizedQuery.length === 0 ||
+          roleMention.toLowerCase().startsWith(normalizedQuery) ||
+          roleDescription.toLowerCase().startsWith(normalizedQuery);
+        if (matchesGroup && roleMention.length > 0) {
+          identityItems.push({
+            id: `identity-group:${roleMention.toLowerCase()}`,
+            type: "thread-identity",
+            mention: roleMention,
+            label: groupLabel,
+            description:
+              entries.length > 1
+                ? `${entries.length} ${messages(msg`threads`)}${currentProjectName ? ` · ${currentProjectName}` : ""}`
+                : `${currentProjectName ? `${currentProjectName} · ` : ""}${entries[0]!.shell.title}`,
+          });
+        }
+        for (const entry of entries) {
+          const hasExplicitTag = Boolean(entry.identity.tag?.trim());
+          if (entries.length <= 1 && !hasExplicitTag) continue;
+          const tag = resolveThreadIdentityTag(entry.identity, entry.shell.title);
+          if (!tag || tag.toLowerCase() === roleMention.toLowerCase()) continue;
+          const matchesTag =
+            normalizedQuery.length === 0 ||
+            tag.toLowerCase().startsWith(normalizedQuery) ||
+            roleMention.toLowerCase().startsWith(normalizedQuery) ||
+            roleDescription.toLowerCase().startsWith(normalizedQuery) ||
+            entry.shell.title.toLowerCase().startsWith(normalizedQuery);
+          if (!matchesTag) continue;
+          identityItems.push({
+            id: `identity-thread:${entry.shell.id}`,
+            type: "thread-identity",
+            mention: tag,
+            label: `@${tag} ${roleDescription}`,
+            description: `${currentProjectName ? `${currentProjectName} · ` : ""}${entry.shell.title}`,
+          });
+        }
+      }
+      const subagentItem: ComposerCommandItem[] =
+        normalizedQuery.length === 0 || "subagent".includes(normalizedQuery)
+          ? [
+              {
+                id: "subagent",
+                type: "subagent",
+                label: messages(msg("Subagent")),
+                description: messages(msg("Use delegate_task to spawn a subagent")),
+              },
+            ]
+          : [];
+      const todoListItem: ComposerCommandItem[] =
+        normalizedQuery.length === 0 ||
+        "todo_list".includes(normalizedQuery) ||
+        "todolist".includes(normalizedQuery)
+          ? [
+              {
+                id: "todo_list",
+                type: "todo_list",
+                label: messages(msg("TODO_LIST")),
+                description: messages(msg("Ask MAIN to maintain and update todo_list")),
+              },
+            ]
+          : [];
       return [
+        ...identityItems,
+        ...subagentItem,
+        ...todoListItem,
         ...matchComposerThreadItems(
           {
             shells: environmentThreadShells,
@@ -233,7 +342,14 @@ export function useComposerMenuItems({
             now,
           },
           messages,
-        ),
+        ).map((item) => {
+          const shell = environmentThreadShells.find((entry) => entry.id === item.thread.threadId);
+          const project = shell ? projects.find((p) => p.id === shell.projectId) : undefined;
+          const projectName = project?.title;
+          return projectName
+            ? { ...item, description: `${projectName} · ${item.description}` }
+            : item;
+        }),
         // An answer to an agent's question carries thread links, not machines.
         ...(questionAttachmentTarget === null && offersMachines
           ? matchComposerEnvironmentItems(
@@ -347,8 +463,30 @@ export function useComposerMenuItems({
           (item.command.name !== "compact" || compactSlashCommandAvailable) &&
           (item.command.name !== "clear" || !freshSessionAvailable),
       );
+      const promptTemplateItems = includePromptTemplates
+        ? promptTemplates
+            .filter((template) => template.content.trim().length > 0)
+            .map((template) => {
+              const lines = template.content
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter((line) => line.length > 0);
+              return {
+                id: `prompt-template:${template.id}`,
+                type: "prompt-template" as const,
+                content: template.content,
+                label: lines[0] ?? template.content.trim(),
+                description: lines.slice(1).join(" "),
+              };
+            })
+        : [];
       const slashCommandItems = slashCommandItemsForPromptPosition(
-        [...builtInSlashCommandItems, ...visibleProviderSlashCommandItems, ...skillItems],
+        [
+          ...builtInSlashCommandItems,
+          ...visibleProviderSlashCommandItems,
+          ...skillItems,
+          ...promptTemplateItems,
+        ],
         slashCommandAtPromptStart,
       );
       return dedupeSlashMenuItems(searchSlashCommandItems(slashCommandItems, query));

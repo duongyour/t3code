@@ -3,6 +3,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import type {
   EnvironmentId,
   ProjectId,
+  PromptTemplate,
   ServerProvider,
   ThreadId,
   ThreadPullRequestLink,
@@ -269,6 +270,8 @@ export function resolveComposerCommandSelection(input: {
     replacement = `/${item.command} `;
   } else if (item.type === "provider-slash-command") {
     replacement = `/${item.command.name} `;
+  } else if (item.type === "prompt-template") {
+    replacement = item.content;
   } else if (item.type === "model") {
     replacement = `${formatComposerModelMention(item.option.selection.instanceId, item.option.selection.model)} `;
   }
@@ -300,6 +303,7 @@ export function useComposerCommandMenu({
   modelProviders,
   onFreshSession,
   offersSideChat = false,
+  promptTemplates,
 }: {
   readonly draftMessage: string;
   readonly ownerKey: string | null;
@@ -328,6 +332,7 @@ export function useComposerCommandMenu({
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   readonly onFreshSession?: () => void;
   readonly offersSideChat?: boolean;
+  readonly promptTemplates?: ReadonlyArray<PromptTemplate>;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -465,7 +470,64 @@ export function useComposerCommandMenu({
           description: skill.shortDescription ?? skill.description ?? "",
         }));
 
-      return dedupeSlashMenuItems([...commandItems, ...skillItems]);
+      const templateQuery = normalizeSearchQuery(q, { trimLeadingPattern: /^\/+/ });
+      const templateItems: ComposerCommandItem[] = (promptTemplates ?? [])
+        .filter((template) => template.content.trim().length > 0)
+        .flatMap((template) => {
+          const lines = template.content
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
+          const label = lines[0] ?? template.content.trim();
+          const description = lines.slice(1).join(" ");
+          if (!templateQuery) {
+            return [
+              {
+                id: `prompt-template:${template.id}`,
+                type: "prompt-template" as const,
+                content: template.content,
+                label,
+                description,
+                score: 0,
+              },
+            ];
+          }
+          const score = [
+            scoreQueryMatch({
+              value: label.toLowerCase(),
+              query: templateQuery,
+              exactBase: 40,
+              prefixBase: 42,
+              boundaryBase: 44,
+              includesBase: 46,
+              fuzzyBase: 140,
+            }),
+            scoreQueryMatch({
+              value: template.content.toLowerCase(),
+              query: templateQuery,
+              exactBase: 50,
+              prefixBase: 52,
+              boundaryBase: 54,
+              includesBase: 56,
+            }),
+          ].filter((s): s is number => s !== null);
+          return score.length === 0
+            ? []
+            : [
+                {
+                  id: `prompt-template:${template.id}`,
+                  type: "prompt-template" as const,
+                  content: template.content,
+                  label,
+                  description,
+                  score: Math.min(...score),
+                },
+              ];
+        })
+        .sort((left, right) => left.score - right.score)
+        .map(({ score: _score, ...item }) => item);
+
+      return [...dedupeSlashMenuItems([...commandItems, ...skillItems]), ...templateItems];
     }
 
     if (trigger.kind === "skill") {

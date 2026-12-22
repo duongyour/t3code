@@ -3371,6 +3371,86 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
       }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect(
+    "fails a continuation wake turn with usage_limit when an upstream quota error step ends the detached prompt",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-wake-quota-");
+        const turn2UsageSent = yield* Deferred.make<void>();
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+            onFollowUpPrompt: ({ send }) =>
+              Effect.gen(function* () {
+                yield* send(u.msg("Follow-up check-in answered."));
+                yield* profile.writePlannerStep(1, { status: 3 });
+                yield* send(AGY_USAGE);
+                yield* Deferred.succeed(turn2UsageSent, undefined);
+                return undefined;
+              }),
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("turn 1");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("5 seconds");
+        yield* agy.send({
+          sessionUpdate: "tool_call_update",
+          ...agy.command,
+          status: "in_progress",
+          rawOutput: { output: "step 10/100" },
+        });
+        yield* TestClock.adjust("6 seconds");
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+
+        const turn2 = yield* agy.thread.startTurn("turn 2");
+        yield* Deferred.await(turn2UsageSent);
+        yield* TestClock.adjust("10 seconds");
+        assert.equal((yield* turn2.awaitTerminal()).status, "completed");
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId &&
+            e.turnItem.status === "completed",
+        );
+        assert.lengthOf(agy.offers, 1);
+        yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+        const wake = yield* agy.thread.startTurn("wake", agy.continuation);
+        yield* wake.awaitStarted();
+
+        yield* profile.appendStep(
+          17,
+          3,
+          'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h39m7s.\n{"quotaResetTimeStamp":"2026-12-18T15:31:55Z"}',
+        );
+        yield* agy.send(
+          u.msg(
+            "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h39m7s.\n",
+          ),
+        );
+        yield* agy.releaseSteer;
+        yield* Queue.take(agy.promptCallbacks);
+        yield* Queue.take(agy.promptCallbacks);
+        yield* TestClock.adjust("3 seconds");
+
+        const terminal = yield* wake.awaitTerminal();
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.failure?.class, "usage_limit");
+        assert.equal(terminal.failure?.code, "RESOURCE_EXHAUSTED");
+        assert.equal(terminal.failure?.resetAt, "2026-12-18T15:31:55.000Z");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
   // regression: #55866 the wake turn must not keep advertising the command that woke it
   it.effect(
     "drops a finished detached command from pendingBackgroundTasks when its wake turn starts",

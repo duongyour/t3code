@@ -11,6 +11,7 @@ import { ContextChipPopover } from "../contextChipParts";
 import { Button } from "../ui/button";
 import { PopoverClose } from "../ui/popover";
 import { ModelMentionChip } from "./ModelMentionChip";
+import { matchInlineThreadMentions, ThreadMentionChip } from "./ThreadMentionChip";
 
 function SkillInlineText(props: {
   text: string;
@@ -48,6 +49,23 @@ function SkillInlineText(props: {
         />
       ),
     });
+  }
+  if (props.environmentId !== null) {
+    for (const mention of matchInlineThreadMentions(props.text)) {
+      chips.push({
+        start: mention.start,
+        end: mention.end,
+        node: (
+          <ThreadMentionChip
+            key={`${mention.start}:thread:${mention.token}`}
+            environmentId={props.environmentId}
+            threadRef={props.threadRef}
+            token={mention.token}
+            rawText={mention.rawText}
+          />
+        ),
+      });
+    }
   }
   if (chips.length === 0) {
     return <>{props.text}</>;

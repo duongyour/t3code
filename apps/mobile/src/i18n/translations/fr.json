@@ -3566,6 +3566,7 @@
   "a1959ad320a84f28": "Commandes",
   "3625049ca3119da9": "Skills",
   "f7ac5250636f5042": "Mentions",
+  "2b8780d54e52a3f1": "Template",
   "1dababaacd5f2de7": "Les pull requests ne sont pas disponibles pour ce projet.",
   "0da821c9ea7d44c7": "Aucune pull request correspondante.",
   "134dda79db45a126": "Copier l’ID",
@@ -4042,6 +4043,9 @@
   "e83195b8efce45d6": "La discussion annexe n’est plus disponible.",
   "9f2c6d51d49ab51c": "Impossible de définir le mode d’autorisation de la discussion annexe.",
   "ca4a81232e0343af": "Impossible d’envoyer le message de la discussion annexe.",
+  "ff441dd6821bc0ec": "Message templates",
+  "251368af0ab34e29": "Tap + to add a template",
+  "8c4fb3b865c03817": "Enter template message...",
   "f79e35cb72c72980": "Mettre en file d’attente",
   "106be1e8dc6f2be8": "Réorienter",
   "c09ec4b564598a2f": "Redémarrer",
@@ -8118,7 +8122,13 @@
   "82aeb2358dc16045": ["En attente de ", ["groups"]],
   "1bd9dfcadea4c554": ["Exécution de ", ["groups"]],
   "5caab9cd43475707": ["En attente de toi · ", ["kind"]],
-  "ece450a743ee54dc": ["En attente de toi · ", { "i": 1, "v": "v" }],
+  "ece450a743ee54dc": [
+    "En attente de toi · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3e1325a7c4923f84": "Attend ton action",
   "94d9357656f20c22": ["En attente de toi · ", ["tasks"]],
   "d0a56145cb89b208": "En attente d’un sous-agent",
@@ -12456,6 +12466,9 @@
   "3a850760ba5ca0fb": "Aucun résultat.",
   "eb14f029220a1981": "Ignorer l’erreur",
   "faa445c38ffaeb3f": "Ignorer l’avis de commentaires",
+  "13ac658b97b7f226": "Add template",
+  "51f1f693787b4885": "Edit template",
+  "f07a19c902fc7f41": "Delete template",
   "916d94493a523a44": "Annuler la modification du message en file d’attente",
   "b2ec7dff2dde1179": "Modification d’un message en file d’attente",
   "3cf5edff32d8b019": "Masquer les limites d’utilisation",
@@ -13682,7 +13695,14 @@
   "9f93cd2411723c4a": "Appuyez longuement sur un fil. Choisissez « Plus » → « Ajouter au groupe » ou, s’il est déjà groupé, « Plus » → « Groupe ». Les forks et les fils lancés par l’agent rejoignent automatiquement le groupe. Les sous-agents restent à part.",
   "3842b7c563d94e76": "Appuyez longuement sur un fil. Dans « Plus » puis « Organiser » si présent, choisissez « Ajouter au groupe » ou « Déplacer vers le groupe ». Les forks et les fils lancés par l’agent rejoignent automatiquement le groupe. Les sous-agents restent à part.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " fil"], "other": [["shown"], " fils"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " fil"],
+        "other": [["shown"], " fils"]
+      }
+    ]
   ],
   "5ca008b1629ffacb": ["Pull requests : ", ["count"]],
   "3e9a8eef15d24479": "Affiche les fils du groupe.",

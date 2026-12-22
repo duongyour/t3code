@@ -145,6 +145,7 @@ import { registerAdvanceToNextThread } from "../advanceToNextThread";
 import { registerSettleAndAdvance, registerSnoozeAndAdvance } from "../settleAndAdvance";
 import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
 import { useClientSettings } from "../hooks/useSettings";
+import { useAddProjectFolder } from "../hooks/useAddProjectFolder";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import {
@@ -163,7 +164,8 @@ import {
   readEnvironmentThreadGroupsEnabled,
 } from "../state/entities";
 import { environmentPresentations } from "../state/presentation";
-import { primaryServerKeybindingsAtom } from "../state/server";
+import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { environmentProjects, projectIconFallbacksByKeyAtom } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
@@ -1046,6 +1048,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const setThreadGroup = useOrchestrationCommand(threadEnvironment.setGroup, {
     reportFailure: false,
   });
+  const addProjectFolder = useAddProjectFolder();
   const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
     onError: (error) => {
       toastManager.add(
@@ -3297,10 +3300,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           threadByKeyRef.current.get(threadKey) ??
           searchableThreads.find((candidate) => threadShellKey(candidate) === threadKey);
         if (!thread) return;
-        const threadWorkspacePath =
-          thread.worktreePath ??
-          projectByKey.get(`${thread.environmentId}:${thread.projectId}`)?.workspaceRoot ??
-          null;
+        const threadProject =
+          projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null;
+        const threadWorkspacePath = thread.worktreePath ?? threadProject?.workspaceRoot ?? null;
         const configLoaded = serverConfigs.has(thread.environmentId);
         const isRegeneratingTitle = thread.titleRegeneration != null;
         const isSettled = settledThreadKeysRef.current.has(threadKey);
@@ -3337,12 +3339,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 canShareWithGuest: appAtomRegistry.get(
                   canShareWithGuestAtom(threadRef.environmentId),
                 ),
+                canAddFolder: threadProject !== null,
                 canMoveWorkspace: canMoveThreadWorkspace(thread),
                 canContinueElsewhere:
                   threadCanStartHandoff(thread.handoff) &&
                   readCanMoveThreads(threadRef.environmentId),
                 canTurnIntoProject: canTurnThreadIntoProject(threadRef),
                 canRename: !fromSearch,
+                identityRole: appAtomRegistry.get(
+                  serverEnvironment.settingsValueAtom(threadRef.environmentId),
+                )?.threadIdentityByThread?.[threadRef.threadId]?.role,
                 // With Labs off, an open window still offers its way back.
                 canPopout: threadPopoutsSupported && (threadPopoutWindowsEnabled || wasPoppedOut),
                 isPoppedOut: wasPoppedOut,
@@ -3370,6 +3376,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           !checkThreadOperations([thread], isThreadTriageAction(clicked.value), messages)
         )
           return;
+        if (clicked.value?.startsWith("identity:")) {
+          const currentEntry = appAtomRegistry.get(
+            serverEnvironment.settingsValueAtom(threadRef.environmentId),
+          )?.threadIdentityByThread?.[threadRef.threadId];
+          let nextEntry: { readonly role: string; readonly tag?: string } | null;
+          if (clicked.value === "identity:clear") {
+            nextEntry = null;
+          } else {
+            const roleMap: Record<string, string> = {
+              "identity:main": "MAIN",
+              "identity:worker": "Worker",
+              "identity:review": "Review",
+              "identity:audit": "Audit",
+              "identity:qa": "QA",
+            };
+            const role = roleMap[clicked.value];
+            if (!role) return;
+            const existingTag = currentEntry?.tag;
+            nextEntry = existingTag ? { role, tag: existingTag } : { role };
+          }
+          void runAtomCommand(appAtomRegistry, serverEnvironment.updateSettings, {
+            environmentId: threadRef.environmentId,
+            input: { patch: { threadIdentityByThread: { [threadRef.threadId]: nextEntry } } },
+          });
+          return;
+        }
         if (clicked.value?.startsWith("snooze:")) {
           const preset =
             clicked.value === "snooze:custom"
@@ -3435,6 +3467,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "share-guest":
             openGuestShareDialog(threadRef);
+            return;
+          case "add-folder":
+            await addProjectFolder(threadProject);
             return;
           case "move-workspace":
             openThreadWorkspaceDialog(threadRef, "project");

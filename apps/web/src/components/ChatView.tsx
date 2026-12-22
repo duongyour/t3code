@@ -209,6 +209,7 @@ import { DEFAULT_INTERACTION_MODE, type ChatMessage } from "../types";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { useTheme } from "../hooks/useTheme";
+import { ComposerPlanCard } from "./chat/ComposerPlanCard";
 import { copyActiveReference } from "../lib/copyThreadReference";
 import { subscribeSnapShotComposerFocus } from "../lib/desktopSnapShot";
 import { useMediaQuery } from "../hooks/useMediaQuery";
@@ -4405,8 +4406,80 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
+                            {composerMounted && routeKind === "server" ? (
+                              <ComposerPlanCard
+                                key={threadId}
+                                environmentId={environmentId}
+                                threadId={threadId}
+                                turnItems={serverProjection?.turnItems ?? EMPTY_TURN_ITEMS}
+                              />
+                            ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
+                                todoListSteps={(() => {
+                                  const items = serverProjection?.turnItems ?? EMPTY_TURN_ITEMS;
+                                  let nativeSteps: ReadonlyArray<{
+                                    readonly text: string;
+                                    readonly status: string;
+                                  }> = [];
+                                  for (let i = items.length - 1; i >= 0; i -= 1) {
+                                    const item = items[i];
+                                    if (item?.type === "todo_list" && item.steps.length > 0) {
+                                      nativeSteps = item.steps;
+                                      break;
+                                    }
+                                  }
+                                  const planState = settings.autoPlanStateByThread[threadId];
+                                  if (planState && planState.phases.length > 0) {
+                                    return planState.phases.map((step) => ({
+                                      title: step.title,
+                                      status: step.status,
+                                    }));
+                                  }
+                                  const nativeSignature = nativeSteps
+                                    .map((step) => `${step.status}:${step.text}`)
+                                    .join("\n");
+                                  if (
+                                    nativeSteps.length > 0 &&
+                                    planState?.clearedNativeSignature !== nativeSignature
+                                  ) {
+                                    return nativeSteps.map((step) => ({
+                                      title: step.text,
+                                      status: step.status,
+                                    }));
+                                  }
+                                  return [];
+                                })()}
+                                todoListAllCompleted={(() => {
+                                  const items = serverProjection?.turnItems ?? EMPTY_TURN_ITEMS;
+                                  let nativeSteps: ReadonlyArray<{
+                                    readonly text: string;
+                                    readonly status: string;
+                                  }> = [];
+                                  for (let i = items.length - 1; i >= 0; i -= 1) {
+                                    const item = items[i];
+                                    if (item?.type === "todo_list" && item.steps.length > 0) {
+                                      nativeSteps = item.steps;
+                                      break;
+                                    }
+                                  }
+                                  const planState = settings.autoPlanStateByThread[threadId];
+                                  if (planState && planState.phases.length > 0) {
+                                    return planState.phases.every(
+                                      (step) => step.status === "completed",
+                                    );
+                                  }
+                                  const nativeSignature = nativeSteps
+                                    .map((step) => `${step.status}:${step.text}`)
+                                    .join("\n");
+                                  if (
+                                    nativeSteps.length > 0 &&
+                                    planState?.clearedNativeSignature !== nativeSignature
+                                  ) {
+                                    return nativeSteps.every((step) => step.status === "completed");
+                                  }
+                                  return false;
+                                })()}
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}

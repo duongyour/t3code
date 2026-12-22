@@ -1,0 +1,768 @@
+import {
+  ApiQuotaError,
+  DEFAULT_MAIN_REPLY_ASSISTANT_PROMPT,
+  type MainReplySuggestInput,
+  type MainReplySuggestResult,
+  type ModelSelection,
+  ProviderInstanceId,
+  type ProviderInstanceConfig,
+  type TextGeneratorConfig,
+} from "@t3tools/contracts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import { HttpClient } from "effect/http";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { TEXT_GENERATOR_DRIVERS } from "../textGeneration/textGeneratorDrivers.ts";
+import * as ApiQuotaService from "./ApiQuotaService.ts";
+
+const GOOGLE_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+const DEFAULT_GEMINI_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.8-flash",
+  "gemma-4-31b",
+] as const;
+
+const MAX_RECENT_MESSAGES = 6;
+const MAX_TOTAL_CONTEXT_CHARS = 7_500;
+const RATE_LIMIT_COOLDOWN_MS = 60_000;
+const TRANSIENT_OVERLOAD_COOLDOWN_MS = 30_000;
+
+const ReplyPayload = Schema.Struct({
+  action: Schema.Literals(["reply", "pause_for_user", "done"]),
+  reply: Schema.optional(Schema.String),
+  reason: Schema.optional(Schema.String),
+});
+const decodeReplyPayload = Schema.decodeUnknownOption(ReplyPayload);
+
+interface TurnItemRow {
+  readonly type: string;
+  readonly payload_json: string;
+}
+
+const isGoogleBaseUrl = (baseUrl: string): boolean => {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase().includes("googleapis.com");
+  } catch {
+    return false;
+  }
+};
+
+const isDirectGeminiModel = (model: string): boolean => /(?:^|\/)(?:gemini|gemma)/i.test(model);
+
+const stripGooglePrefix = (model: string): string => model.replace(/^google\//i, "").trim();
+
+const extractMessageText = (type: string, payloadJson: string): string => {
+  try {
+    const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
+    if (typeof parsed.text === "string") return parsed.text.trim();
+    if (typeof parsed.message === "string") return parsed.message.trim();
+    if (type === "user_message" && typeof parsed.content === "string") {
+      return parsed.content.trim();
+    }
+    return "";
+  } catch {
+    return "";
+  }
+};
+
+const parseAssistantReply = (
+  rawText: string,
+  outputMode: "json" | "text_marker",
+): {
+  action: MainReplySuggestResult["action"];
+  reply: string;
+  reason: string;
+} => {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+  const jsonStart = cleaned.indexOf("{");
+  const jsonEnd = cleaned.lastIndexOf("}");
+  const candidate =
+    jsonStart !== -1 && jsonEnd > jsonStart ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    const decoded = decodeReplyPayload(parsed);
+    if (decoded._tag === "Some") {
+      const action = decoded.value.action;
+      const reply = (decoded.value.reply ?? "").trim();
+      const reason = (decoded.value.reason ?? "").trim();
+      if (action === "reply" && reply.length === 0) {
+        return {
+          action: "pause_for_user",
+          reply: "",
+          reason: reason || "Assistant returned an empty reply.",
+        };
+      }
+      return { action, reply, reason };
+    }
+    if (outputMode === "json") {
+      return {
+        action: "pause_for_user",
+        reply: "",
+        reason: "Assistant returned an unexpected JSON shape.",
+      };
+    }
+  } catch {
+    if (outputMode === "json") {
+      return {
+        action: "pause_for_user",
+        reply: "",
+        reason: "Assistant returned invalid JSON.",
+      };
+    }
+  }
+  const doneMatch = /^DONE\s*:\s*(.*)$/is.exec(cleaned);
+  if (doneMatch) {
+    return { action: "done", reply: "", reason: (doneMatch[1] ?? "").trim() };
+  }
+  const pauseMatch = /^PAUSE\s*:\s*(.*)$/is.exec(cleaned);
+  if (pauseMatch) {
+    return { action: "pause_for_user", reply: "", reason: (pauseMatch[1] ?? "").trim() };
+  }
+  return {
+    action: cleaned.length > 0 ? "reply" : "pause_for_user",
+    reply: cleaned.slice(0, 1200),
+    reason: "",
+  };
+};
+
+const buildPrompt = (input: {
+  readonly instructions: string;
+  readonly messages: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>;
+  readonly todoSummary?: string | undefined;
+  readonly workersRunning?: boolean | undefined;
+  readonly outputMode: "json" | "text_marker";
+}): string => {
+  const lines: string[] = [
+    "You are a concise reply assistant helping the user respond to the MAIN coding-agent coordinator thread.",
+    "",
+    "INSTRUCTIONS:",
+    input.instructions.trim() || DEFAULT_MAIN_REPLY_ASSISTANT_PROMPT,
+    "",
+    input.outputMode === "json"
+      ? 'Return ONLY valid JSON without markdown fences: {"action":"reply"|"pause_for_user"|"done","reply":"...","reason":"..."}'
+      : 'Output format: start with "DONE: <reason>" if the goal is complete, "PAUSE: <reason>" if a human decision is required, or output ONLY the short reply text directly (no quotes or markdown fences).',
+  ];
+  if (input.workersRunning) {
+    lines.push("", "STATUS: One or more sibling Worker threads are currently RUNNING.");
+  }
+  if (input.todoSummary && input.todoSummary.trim().length > 0) {
+    lines.push("", "CURRENT GOAL / TODO_LIST:", input.todoSummary.trim().slice(0, 1500));
+  }
+  lines.push("", "RECENT CONVERSATION (oldest to newest):");
+  for (const message of input.messages) {
+    const label = message.role === "user" ? "USER" : "MAIN";
+    lines.push(`[${label}]: ${message.text}`);
+  }
+  return lines.join("\n");
+};
+
+const cooldownDurationForError = (detail: string): number | null => {
+  if (/429|rate.?limit|quota|usage.?limit|resource.?exhausted/i.test(detail)) {
+    return RATE_LIMIT_COOLDOWN_MS;
+  }
+  if (/503|high demand|overloaded|try again later|temporarily unavailable/i.test(detail)) {
+    return TRANSIENT_OVERLOAD_COOLDOWN_MS;
+  }
+  return null;
+};
+
+const findGeminiEnvEntry = (config: ProviderInstanceConfig | undefined) => {
+  if (!config || !Array.isArray(config.environment)) return undefined;
+  return config.environment.find(
+    (entry) =>
+      (entry.name === "GEMINI_API_KEY" || entry.name === "GOOGLE_API_KEY") &&
+      (typeof entry.value === "string" ? entry.value.trim().length > 0 : true),
+  );
+};
+
+interface DirectApiCandidate {
+  readonly kind: "direct_api";
+  readonly instanceId: string;
+  readonly label: string;
+  readonly driverKind: TextGeneratorConfig["kind"];
+  readonly baseUrl: string;
+  readonly apiKeyValue: TextGeneratorConfig["apiKey"];
+  readonly model: string;
+  readonly score: number;
+}
+
+interface ProviderCandidate {
+  readonly kind: "provider";
+  readonly instanceId: string;
+  readonly selection: ModelSelection;
+  readonly score: number;
+}
+
+export class MainReplyAssistantService extends Context.Service<
+  MainReplyAssistantService,
+  {
+    readonly suggest: (
+      input: MainReplySuggestInput,
+    ) => Effect.Effect<MainReplySuggestResult, ApiQuotaError>;
+  }
+>()("t3/apiQuota/MainReplyAssistantService") {}
+
+const make = Effect.gen(function* () {
+  const settingsService = yield* ServerSettings.ServerSettingsService;
+  const secrets = yield* SecretResolver.SecretResolver;
+  const sql = yield* SqlClient.SqlClient;
+  const http = yield* HttpClient.HttpClient;
+  const apiQuota = yield* ApiQuotaService.ApiQuotaService;
+  const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+  const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
+
+  const loadRecentMessages = Effect.fn("MainReplyAssistantService.loadRecentMessages")(function* (
+    threadId: string,
+  ) {
+    const rows = yield* sql<TurnItemRow>`
+      SELECT type, payload_json
+      FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ${threadId}
+        AND type IN ('user_message', 'assistant_message')
+        AND status = 'completed'
+      ORDER BY rowid DESC
+      LIMIT ${MAX_RECENT_MESSAGES}
+    `.pipe(
+      Effect.mapError(
+        (cause) => new ApiQuotaError({ message: "Failed to read recent thread messages.", cause }),
+      ),
+    );
+    const ordered = rows
+      .toReversed()
+      .map((row) => ({
+        role: (row.type === "user_message" ? "user" : "assistant") as "user" | "assistant",
+        text: extractMessageText(row.type, row.payload_json),
+      }))
+      .filter((entry) => entry.text.length > 0);
+
+    let budget = MAX_TOTAL_CONTEXT_CHARS;
+    const trimmed: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (let index = ordered.length - 1; index >= 0 && budget > 0; index -= 1) {
+      const entry = ordered[index]!;
+      const cap = Math.min(budget, index === ordered.length - 1 ? 3_500 : 1_500);
+      const text = entry.text.length > cap ? `${entry.text.slice(0, cap)}…` : entry.text;
+      trimmed.unshift({ role: entry.role, text });
+      budget -= text.length;
+    }
+    return trimmed;
+  });
+
+  const runDirectApiCandidate = Effect.fn("MainReplyAssistantService.runDirectApiCandidate")(
+    function* (candidate: DirectApiCandidate, prompt: string) {
+      const resolvedKey = yield* requireSettingsSecret(secrets, candidate.apiKeyValue).pipe(
+        Effect.result,
+      );
+      if (resolvedKey._tag === "Failure") {
+        const err = resolvedKey.failure;
+        const message =
+          typeof err === "object" &&
+          err !== null &&
+          "message" in err &&
+          typeof err.message === "string"
+            ? err.message
+            : `Unable to resolve secret for ${candidate.label}.`;
+        return {
+          _tag: "Failure" as const,
+          detail: message,
+          secretError: true as const,
+        };
+      }
+      const apiKey = resolvedKey.success;
+      if (!apiKey.trim()) {
+        return { _tag: "Failure" as const, detail: `${candidate.label} has no API key.` };
+      }
+      const driver = TEXT_GENERATOR_DRIVERS[candidate.driverKind];
+      const generated = yield* driver
+        .generateWithUsage(
+          { baseUrl: candidate.baseUrl, apiKey, label: candidate.label },
+          candidate.model,
+          prompt,
+        )
+        .pipe(Effect.provideService(HttpClient.HttpClient, http), Effect.result);
+
+      if (generated._tag === "Success") {
+        const replyResult = generated.success;
+        yield* apiQuota.recordTurnUsage({
+          instanceId: candidate.instanceId,
+          model: candidate.model,
+          requestCount: 1,
+          ...(replyResult.inputTokens !== undefined
+            ? { inputTokens: replyResult.inputTokens }
+            : {}),
+          ...(replyResult.outputTokens !== undefined
+            ? { outputTokens: replyResult.outputTokens }
+            : {}),
+          ...(replyResult.totalTokens !== undefined
+            ? { totalTokens: replyResult.totalTokens }
+            : {}),
+          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+        });
+        const parsed = parseAssistantReply(replyResult.text, "json");
+        return {
+          _tag: "Success" as const,
+          result: {
+            ...parsed,
+            generatorId: candidate.instanceId,
+            model: candidate.model,
+            ...(replyResult.inputTokens !== undefined
+              ? { inputTokens: replyResult.inputTokens }
+              : {}),
+            ...(replyResult.outputTokens !== undefined
+              ? { outputTokens: replyResult.outputTokens }
+              : {}),
+          } satisfies MainReplySuggestResult,
+        };
+      }
+      const detail = generated.failure.detail;
+      const cooldownMs = cooldownDurationForError(detail);
+      if (cooldownMs !== null) {
+        const cooldownNow = DateTime.toEpochMillis(yield* DateTime.now);
+        yield* apiQuota.recordRateLimitCooldown({
+          instanceId: candidate.instanceId,
+          model: candidate.model,
+          resetAtMs: cooldownNow + cooldownMs,
+          nowMs: cooldownNow,
+        });
+      }
+      return { _tag: "Failure" as const, detail };
+    },
+  );
+
+  const runProviderCandidate = Effect.fn("MainReplyAssistantService.runProviderCandidate")(
+    function* (candidate: ProviderCandidate, cwd: string, prompt: string) {
+      const instanceId = ProviderInstanceId.make(candidate.instanceId);
+      const outcome = yield* installationGate
+        .execute(
+          instanceId,
+          registry.getInstance(instanceId).pipe(
+            Effect.flatMap((instance) =>
+              instance
+                ? instance.textGeneration
+                    .generateTranscriptionPostProcessing({
+                      cwd,
+                      prompt,
+                      modelSelection: candidate.selection,
+                    })
+                    .pipe(
+                      Effect.mapError(
+                        (error) =>
+                          new ApiQuotaError({
+                            message: error.detail || "Provider reply generation failed.",
+                            cause: error,
+                          }),
+                      ),
+                    )
+                : Effect.fail(
+                    new ApiQuotaError({ message: `Provider '${instanceId}' not found.` }),
+                  ),
+            ),
+          ),
+        )
+        .pipe(Effect.result);
+      if (outcome._tag === "Success") {
+        yield* apiQuota.recordTurnUsage({
+          instanceId: candidate.instanceId,
+          model: candidate.selection.model,
+          requestCount: 1,
+          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+        });
+        const parsed = parseAssistantReply(outcome.success.transcription, "text_marker");
+        return {
+          _tag: "Success" as const,
+          result: {
+            ...parsed,
+            generatorId: candidate.instanceId,
+            model: candidate.selection.model,
+          } satisfies MainReplySuggestResult,
+        };
+      }
+      const detail = outcome.failure.message || "Provider reply generation failed.";
+      const cooldownMs = cooldownDurationForError(detail);
+      if (cooldownMs !== null) {
+        const cooldownNow = DateTime.toEpochMillis(yield* DateTime.now);
+        yield* apiQuota.recordRateLimitCooldown({
+          instanceId: candidate.instanceId,
+          model: candidate.selection.model,
+          resetAtMs: cooldownNow + cooldownMs,
+          nowMs: cooldownNow,
+        });
+      }
+      return { _tag: "Failure" as const, detail };
+    },
+  );
+
+  const suggest = Effect.fn("MainReplyAssistantService.suggest")(function* (
+    input: MainReplySuggestInput,
+  ) {
+    if (input.workersRunning === true) {
+      return {
+        action: "pause_for_user" as const,
+        reply: "",
+        reason: "Sibling worker threads are still running.",
+      };
+    }
+    const settings = yield* settingsService.getSettings.pipe(
+      Effect.mapError(
+        (cause) => new ApiQuotaError({ message: "Failed to read server settings.", cause }),
+      ),
+    );
+    const messages = yield* loadRecentMessages(input.threadId);
+    if (messages.length === 0) {
+      return {
+        action: "pause_for_user" as const,
+        reply: "",
+        reason: "No completed messages in this thread yet.",
+      };
+    }
+
+    const instructions =
+      input.systemPrompt?.trim() ||
+      settings.assistantPromptByThread[input.threadId]?.trim() ||
+      DEFAULT_MAIN_REPLY_ASSISTANT_PROMPT;
+    const savedSelection =
+      input.modelSelection ?? settings.assistantModelSelectionByThread[input.threadId];
+    const savedRotation = settings.assistantRotationByThread[input.threadId];
+    const rotationEnabled = input.rotationEnabled ?? savedRotation?.enabled ?? false;
+    const rotationGroupId =
+      input.rotationGroupId !== undefined
+        ? input.rotationGroupId
+        : (savedRotation?.groupId ?? null);
+    const hasExplicitGroup = rotationGroupId !== null && rotationGroupId.length > 0;
+    const rotationGroup = hasExplicitGroup
+      ? settings.accountRotationGroups.find((group) => group.id === rotationGroupId)
+      : undefined;
+    // Fail closed when the selected rotation group no longer exists.
+    const allowlist = hasExplicitGroup ? new Set<string>(rotationGroup?.instanceIds ?? []) : null;
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+
+    const directCandidates: DirectApiCandidate[] = [];
+    const seenDirectKeys = new Set<string>();
+    const providerCandidates: ProviderCandidate[] = [];
+
+    const addDirectGeminiCandidates = (
+      instanceId: string,
+      label: string,
+      apiKeyValue: TextGeneratorConfig["apiKey"],
+      models: ReadonlyArray<string>,
+      baseBonus = 0,
+    ) =>
+      Effect.forEach(models, (rawModel, idx) =>
+        Effect.gen(function* () {
+          const model = stripGooglePrefix(rawModel);
+          const dedupeKey = `${instanceId}\0${model}`;
+          if (seenDirectKeys.has(dedupeKey)) return;
+          const status = yield* apiQuota.getRotationStatus({ instanceId, model, nowMs });
+          if (status.managed && status.exhausted) return;
+          seenDirectKeys.add(dedupeKey);
+          directCandidates.push({
+            kind: "direct_api",
+            instanceId,
+            label,
+            driverKind: "openaiCompatible",
+            baseUrl: GOOGLE_OPENAI_BASE_URL,
+            apiKeyValue,
+            model,
+            score: (status.remainingPercent ?? 50) + baseBonus - idx * 0.01,
+          });
+        }),
+      );
+
+    const addGeminiRotationPeers = Effect.fn("MainReplyAssistantService.addGeminiRotationPeers")(
+      function* (excludeId: string, preferredModel: string) {
+        const normalizedPreferred = stripGooglePrefix(preferredModel);
+        const rotationModels = [
+          normalizedPreferred,
+          ...DEFAULT_GEMINI_MODELS.filter((m) => m !== normalizedPreferred),
+        ];
+        for (const [instanceId, cfg] of Object.entries(settings.providerInstances)) {
+          if (instanceId === excludeId || cfg.enabled === false) continue;
+          if (allowlist && !allowlist.has(instanceId)) continue;
+          const envEntry = findGeminiEnvEntry(cfg);
+          if (!envEntry) continue;
+          yield* addDirectGeminiCandidates(
+            instanceId,
+            cfg.displayName || instanceId,
+            envEntry.value,
+            rotationModels,
+          );
+        }
+        for (const [generatorId, cfg] of Object.entries(settings.textGenerators)) {
+          if (generatorId === excludeId || !cfg.enabled || !isGoogleBaseUrl(cfg.baseUrl)) continue;
+          if (allowlist && !allowlist.has(generatorId)) continue;
+          yield* addDirectGeminiCandidates(
+            generatorId,
+            cfg.label || generatorId,
+            cfg.apiKey,
+            rotationModels,
+          );
+        }
+      },
+    );
+
+    if (savedSelection) {
+      const selectedId = savedSelection.instanceId;
+      const selectedConfig = settings.providerInstances[selectedId];
+      const selectedGeminiEnv = findGeminiEnvEntry(selectedConfig);
+      const selectedTextGen = settings.textGenerators[selectedId];
+      const selectedAllowed = !allowlist || allowlist.has(selectedId);
+      const selectedEnabled =
+        selectedTextGen !== undefined ? selectedTextGen.enabled : selectedConfig?.enabled !== false;
+      const isSelectedDirectGemini =
+        selectedGeminiEnv !== undefined && isDirectGeminiModel(savedSelection.model);
+
+      if (isSelectedDirectGemini && selectedGeminiEnv) {
+        if (selectedAllowed && selectedEnabled) {
+          const normalizedSelected = stripGooglePrefix(savedSelection.model);
+          const selectedModels = rotationEnabled
+            ? [normalizedSelected, ...DEFAULT_GEMINI_MODELS.filter((m) => m !== normalizedSelected)]
+            : [normalizedSelected];
+          yield* addDirectGeminiCandidates(
+            selectedId,
+            selectedConfig?.displayName || selectedId,
+            selectedGeminiEnv.value,
+            selectedModels,
+            rotationEnabled ? 2 : 100,
+          );
+        }
+        if (rotationEnabled) {
+          yield* addGeminiRotationPeers(selectedId, savedSelection.model);
+        }
+      } else if (selectedTextGen !== undefined) {
+        const isGoogle =
+          selectedTextGen.kind === "openaiCompatible" && isGoogleBaseUrl(selectedTextGen.baseUrl);
+        if (isGoogle) {
+          if (selectedAllowed && selectedTextGen.enabled) {
+            const normalizedSelected = stripGooglePrefix(savedSelection.model);
+            const selectedModels = rotationEnabled
+              ? [
+                  normalizedSelected,
+                  ...DEFAULT_GEMINI_MODELS.filter((m) => m !== normalizedSelected),
+                ]
+              : [normalizedSelected];
+            yield* addDirectGeminiCandidates(
+              selectedId,
+              selectedTextGen.label || selectedId,
+              selectedTextGen.apiKey,
+              selectedModels,
+              rotationEnabled ? 2 : 100,
+            );
+          }
+          if (rotationEnabled) {
+            yield* addGeminiRotationPeers(selectedId, savedSelection.model);
+          }
+        } else {
+          if (selectedAllowed && selectedTextGen.enabled) {
+            const status = yield* apiQuota.getRotationStatus({
+              instanceId: selectedId,
+              model: savedSelection.model,
+              nowMs,
+            });
+            if (!(status.managed && status.exhausted)) {
+              directCandidates.push({
+                kind: "direct_api",
+                instanceId: selectedId,
+                label: selectedTextGen.label || selectedId,
+                driverKind: selectedTextGen.kind,
+                baseUrl: selectedTextGen.baseUrl,
+                apiKeyValue: selectedTextGen.apiKey,
+                model: savedSelection.model,
+                score: (status.remainingPercent ?? 50) + (rotationEnabled ? 2 : 100),
+              });
+            }
+          }
+          if (rotationEnabled) {
+            yield* addGeminiRotationPeers(selectedId, DEFAULT_GEMINI_MODELS[0]);
+          }
+        }
+      } else {
+        if (selectedAllowed && selectedEnabled) {
+          const primaryStatus = yield* apiQuota.getRotationStatus({
+            instanceId: selectedId,
+            model: savedSelection.model,
+            nowMs,
+          });
+          if (!(primaryStatus.managed && primaryStatus.exhausted)) {
+            providerCandidates.push({
+              kind: "provider",
+              instanceId: selectedId,
+              selection: savedSelection,
+              score: (primaryStatus.remainingPercent ?? 50) + (rotationEnabled ? 2 : 100),
+            });
+          }
+        }
+        if (rotationEnabled) {
+          const selectedDriver = selectedConfig?.driver;
+          for (const [instanceId, cfg] of Object.entries(settings.providerInstances)) {
+            if (instanceId === selectedId || cfg.enabled === false) continue;
+            if (allowlist && !allowlist.has(instanceId)) continue;
+            if (selectedDriver !== undefined && cfg.driver !== selectedDriver) continue;
+            const status = yield* apiQuota.getRotationStatus({
+              instanceId,
+              model: savedSelection.model,
+              nowMs,
+            });
+            if (status.managed && status.exhausted) continue;
+            providerCandidates.push({
+              kind: "provider",
+              instanceId,
+              selection: {
+                ...savedSelection,
+                instanceId: ProviderInstanceId.make(instanceId),
+              },
+              score: status.remainingPercent ?? 50,
+            });
+          }
+        }
+      }
+    } else {
+      const preferred = input.preferredModel ? [stripGooglePrefix(input.preferredModel)] : [];
+      const geminiModels = [
+        ...preferred,
+        ...DEFAULT_GEMINI_MODELS.filter((model) => !preferred.includes(model)),
+      ];
+      for (const [instanceId, cfg] of Object.entries(settings.providerInstances)) {
+        if (cfg.enabled === false) continue;
+        if (allowlist && !allowlist.has(instanceId)) continue;
+        const envEntry = findGeminiEnvEntry(cfg);
+        if (!envEntry) continue;
+        yield* addDirectGeminiCandidates(
+          instanceId,
+          cfg.displayName || instanceId,
+          envEntry.value,
+          geminiModels,
+        );
+      }
+      for (const [generatorId, cfg] of Object.entries(settings.textGenerators)) {
+        if (!cfg.enabled) continue;
+        if (allowlist && !allowlist.has(generatorId)) continue;
+        const isGoogle = cfg.kind === "openaiCompatible" && isGoogleBaseUrl(cfg.baseUrl);
+        if (isGoogle) {
+          yield* addDirectGeminiCandidates(
+            generatorId,
+            cfg.label || generatorId,
+            cfg.apiKey,
+            geminiModels,
+          );
+          continue;
+        }
+        const apiKey = yield* requireSettingsSecret(secrets, cfg.apiKey).pipe(
+          Effect.orElseSucceed(() => ""),
+        );
+        if (!apiKey.trim()) continue;
+        const driver = TEXT_GENERATOR_DRIVERS[cfg.kind];
+        const listed = yield* driver
+          .listModels({ baseUrl: cfg.baseUrl, apiKey, label: cfg.label || generatorId })
+          .pipe(
+            Effect.provideService(HttpClient.HttpClient, http),
+            Effect.orElseSucceed(() => []),
+          );
+        const picked =
+          listed.find((entry) => /flash|mini|haiku|nano/i.test(entry.id))?.id ?? listed[0]?.id;
+        if (!picked) continue;
+        const status = yield* apiQuota.getRotationStatus({
+          instanceId: generatorId,
+          model: picked,
+          nowMs,
+        });
+        if (status.managed && status.exhausted) continue;
+        directCandidates.push({
+          kind: "direct_api",
+          instanceId: generatorId,
+          label: cfg.label || generatorId,
+          driverKind: cfg.kind,
+          baseUrl: cfg.baseUrl,
+          apiKeyValue: cfg.apiKey,
+          model: picked,
+          score: status.remainingPercent ?? 50,
+        });
+      }
+      if (
+        (directCandidates.length === 0 || rotationEnabled) &&
+        settings.defaultModelSelection &&
+        (!allowlist || allowlist.has(settings.defaultModelSelection.instanceId)) &&
+        settings.providerInstances[settings.defaultModelSelection.instanceId]?.enabled !== false
+      ) {
+        const defaultStatus = yield* apiQuota.getRotationStatus({
+          instanceId: settings.defaultModelSelection.instanceId,
+          model: settings.defaultModelSelection.model,
+          nowMs,
+        });
+        if (!(defaultStatus.managed && defaultStatus.exhausted)) {
+          providerCandidates.push({
+            kind: "provider",
+            instanceId: settings.defaultModelSelection.instanceId,
+            selection: settings.defaultModelSelection,
+            score: 10,
+          });
+        }
+      }
+      if (!rotationEnabled && directCandidates.length > 1) {
+        directCandidates.sort((left, right) => right.score - left.score);
+        directCandidates.splice(1);
+      }
+    }
+
+    if (directCandidates.length === 0 && providerCandidates.length === 0) {
+      return yield* new ApiQuotaError({
+        message: "No assistant account or API key available. Pick a model in the Assistant card.",
+      });
+    }
+
+    directCandidates.sort((left, right) => right.score - left.score);
+    providerCandidates.sort((left, right) => right.score - left.score);
+
+    let lastError = "Failed to generate reply suggestion.";
+    if (directCandidates.length > 0) {
+      const jsonPrompt = buildPrompt({
+        instructions,
+        messages,
+        todoSummary: input.todoSummary,
+        workersRunning: input.workersRunning,
+        outputMode: "json",
+      });
+      for (const candidate of directCandidates.slice(0, 8)) {
+        const outcome = yield* runDirectApiCandidate(candidate, jsonPrompt);
+        if (outcome._tag === "Success") return outcome.result;
+        lastError = outcome.detail;
+        if ("secretError" in outcome && outcome.secretError && !rotationEnabled) {
+          return yield* new ApiQuotaError({ message: lastError });
+        }
+      }
+    }
+    if (providerCandidates.length > 0) {
+      const markerPrompt = buildPrompt({
+        instructions,
+        messages,
+        todoSummary: input.todoSummary,
+        workersRunning: input.workersRunning,
+        outputMode: "text_marker",
+      });
+      const cwd = input.cwd?.trim() || process.cwd();
+      for (const candidate of providerCandidates.slice(0, 4)) {
+        const outcome = yield* runProviderCandidate(candidate, cwd, markerPrompt);
+        if (outcome._tag === "Success") return outcome.result;
+        lastError = outcome.detail;
+      }
+    }
+
+    return yield* new ApiQuotaError({ message: lastError });
+  });
+
+  return MainReplyAssistantService.of({ suggest });
+});
+
+export const layer = Layer.effect(MainReplyAssistantService, make);

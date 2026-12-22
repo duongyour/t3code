@@ -69,6 +69,7 @@ import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isPortableModeEnv } from "@t3tools/shared/portableMode";
 import {
   COMPUTER_USE_TOOL_SOURCE,
   dynamicToolSurface,
@@ -156,7 +157,9 @@ import {
 } from "../../provider/CodexMcpElicitation.ts";
 import {
   codexHomeLaunchArgs,
+  isAutoManagedCodexHome,
   materializeCodexShadowHome,
+  resolveCodexEnvironmentHome,
   resolveCodexHomeLayout,
 } from "../../provider/Drivers/CodexHomeLayout.ts";
 import {
@@ -2292,7 +2295,21 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const serverConfig = yield* ServerConfig;
-  const homeLayout = yield* resolveCodexHomeLayout(config);
+  const instanceEnvironment = yield* mergeProviderInstanceEnvironment(environment, {});
+  const mergedEnvironment = yield* mergeProviderInstanceEnvironment(environment, hostEnvironment);
+  const isPortable = isPortableModeEnv(mergedEnvironment) || isPortableModeEnv(hostEnvironment);
+  const environmentHome = resolveCodexEnvironmentHome({
+    instanceId,
+    isPortable,
+    instanceCodexHome: instanceEnvironment.CODEX_HOME,
+    inheritedCodexHome: mergedEnvironment.CODEX_HOME,
+  });
+  const layoutOptions = {
+    instanceId,
+    stateDir: serverConfig.stateDir,
+    environmentHome,
+  };
+  const homeLayout = yield* resolveCodexHomeLayout(config, layoutOptions);
 
   yield* materializeCodexShadowHome(homeLayout).pipe(
     Effect.mapError(
@@ -2305,6 +2322,23 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
         }),
     ),
   );
+  if (
+    isAutoManagedCodexHome(config, homeLayout, layoutOptions) &&
+    homeLayout.effectiveHomePath !== undefined
+  ) {
+    const effectiveHomePath = homeLayout.effectiveHomePath;
+    yield* fileSystem.makeDirectory(effectiveHomePath, { recursive: true }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderAdapterDriverCreateError({
+            driver: CODEX_DRIVER_KIND,
+            instanceId,
+            detail: `Failed to prepare the Codex home at ${effectiveHomePath}.`,
+            cause,
+          }),
+      ),
+    );
+  }
 
   const settings = {
     ...config,
@@ -2314,7 +2348,6 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     launchArgs: codexHomeLaunchArgs(yield* Path.Path, homeLayout, config.launchArgs),
   } satisfies CodexSettings;
 
-  const mergedEnvironment = yield* mergeProviderInstanceEnvironment(environment, hostEnvironment);
   return yield* makeCodexAdapter({
     instanceId,
     settings,

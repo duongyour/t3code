@@ -436,6 +436,21 @@ export function applyServerSettingsPatch(
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
+    accountRotationByThread: accountRotationByThreadPatch,
+    notifySenderOnDoneByThread: notifySenderOnDoneByThreadPatch,
+    disableSubagentsByThread: disableSubagentsByThreadPatch,
+    autoPlanByThread: autoPlanByThreadPatch,
+    autoPlanStateByThread: autoPlanStateByThreadPatch,
+    promptTemplates: promptTemplatesPatch,
+    autoTabByThread: autoTabByThreadPatch,
+    autoTabDelaySecondsByThread: autoTabDelaySecondsByThreadPatch,
+    reviewOnDoneByThread: reviewOnDoneByThreadPatch,
+    assistantEnabledByThread: assistantEnabledByThreadPatch,
+    assistantAutoSendByThread: assistantAutoSendByThreadPatch,
+    assistantModelSelectionByThread: assistantModelSelectionByThreadPatch,
+    assistantRotationByThread: assistantRotationByThreadPatch,
+    assistantPromptByThread: assistantPromptByThreadPatch,
+    threadIdentityByThread: threadIdentityByThreadPatch,
     removeProjectMcpServer,
     rememberCodexMcpToolApproval,
     revokeCodexMcpToolApprovals,
@@ -717,6 +732,115 @@ export function applyServerSettingsPatch(
     // transport, or keep a variable the client removed.
     ...(mcpServersPatch !== undefined
       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      : {}),
+    // Per-thread maps replace/delete by key so concurrent thread updates never clobber
+    // each other and null removes an entry (deepMerge would resurrect deleted keys/tags).
+    ...(accountRotationByThreadPatch !== undefined
+      ? {
+          accountRotationByThread: mergeSettingsEntries(
+            current.accountRotationByThread,
+            accountRotationByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(notifySenderOnDoneByThreadPatch !== undefined
+      ? {
+          notifySenderOnDoneByThread: mergeSettingsEntries(
+            current.notifySenderOnDoneByThread,
+            notifySenderOnDoneByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(disableSubagentsByThreadPatch !== undefined
+      ? {
+          disableSubagentsByThread: mergeSettingsEntries(
+            current.disableSubagentsByThread,
+            disableSubagentsByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(autoPlanByThreadPatch !== undefined
+      ? {
+          autoPlanByThread: mergeSettingsEntries(current.autoPlanByThread, autoPlanByThreadPatch),
+        }
+      : {}),
+    ...(autoPlanStateByThreadPatch !== undefined
+      ? {
+          autoPlanStateByThread: mergeSettingsEntries(
+            current.autoPlanStateByThread,
+            autoPlanStateByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(promptTemplatesPatch !== undefined ? { promptTemplates: promptTemplatesPatch } : {}),
+    ...(autoTabByThreadPatch !== undefined
+      ? {
+          autoTabByThread: mergeSettingsEntries(current.autoTabByThread, autoTabByThreadPatch),
+        }
+      : {}),
+    ...(autoTabDelaySecondsByThreadPatch !== undefined
+      ? {
+          autoTabDelaySecondsByThread: mergeSettingsEntries(
+            current.autoTabDelaySecondsByThread,
+            autoTabDelaySecondsByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(reviewOnDoneByThreadPatch !== undefined
+      ? {
+          reviewOnDoneByThread: mergeSettingsEntries(
+            current.reviewOnDoneByThread,
+            reviewOnDoneByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(assistantEnabledByThreadPatch !== undefined
+      ? {
+          assistantEnabledByThread: mergeSettingsEntries(
+            current.assistantEnabledByThread,
+            assistantEnabledByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(assistantAutoSendByThreadPatch !== undefined
+      ? {
+          assistantAutoSendByThread: mergeSettingsEntries(
+            current.assistantAutoSendByThread,
+            assistantAutoSendByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(assistantModelSelectionByThreadPatch !== undefined
+      ? {
+          assistantModelSelectionByThread: mergeSettingsEntries(
+            current.assistantModelSelectionByThread,
+            assistantModelSelectionByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(assistantRotationByThreadPatch !== undefined
+      ? {
+          assistantRotationByThread: mergeSettingsEntries(
+            current.assistantRotationByThread,
+            assistantRotationByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(assistantPromptByThreadPatch !== undefined
+      ? {
+          assistantPromptByThread: mergeSettingsEntries(
+            current.assistantPromptByThread,
+            assistantPromptByThreadPatch,
+          ),
+        }
+      : {}),
+    ...(threadIdentityByThreadPatch !== undefined
+      ? {
+          threadIdentityByThread: mergeSettingsEntries(
+            current.threadIdentityByThread,
+            threadIdentityByThreadPatch,
+          ),
+        }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined

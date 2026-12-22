@@ -4,7 +4,9 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as ServerSettings from "../serverSettings.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 
 export const MCP_APP_MODEL_CONTEXT_MAX_BYTES = 16 * 1024;
@@ -68,7 +70,90 @@ export const layer = Layer.effect(
   McpAppModelContext,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const maybeServerSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const fail = (cause: unknown) => new McpAppModelContextError({ cause });
+
+    const roleDescription = (role: string): string => {
+      const normalized = role.trim().toLowerCase();
+      if (normalized === "main") return "Orchestrator";
+      if (normalized === "worker") return "Executor";
+      if (normalized === "review") return "Reviewer";
+      if (normalized === "audit") return "Auditor";
+      if (normalized === "qa" || normalized === "test") return "Tester";
+      return role;
+    };
+
+    const escapeXmlText = (value: string): string =>
+      value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+    const projectIdentityRoster = Effect.fn("McpAppModelContext.projectIdentityRoster")(function* (
+      threadId: ThreadId,
+    ) {
+      if (Option.isNone(maybeServerSettings)) return null;
+      const settings = yield* maybeServerSettings.value.getSettings.pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      const identityMap = settings?.threadIdentityByThread;
+      if (!identityMap || Object.keys(identityMap).length === 0) return null;
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly title: string;
+        readonly updated_at: string;
+      }>`
+          SELECT thread_id, title, updated_at
+          FROM orchestration_v2_projection_threads
+          WHERE project_id = (
+            SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+          )
+            AND archived_at IS NULL
+            AND deleted_at IS NULL
+          ORDER BY title ASC
+        `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(
+          () =>
+            [] as ReadonlyArray<{
+              readonly thread_id: string;
+              readonly title: string;
+              readonly updated_at: string;
+            }>,
+        ),
+      );
+      const groups = new Map<string, { role: string; members: Array<string> }>();
+      const disableSubagents = settings.disableSubagentsByThread;
+      let latestUpdatedAt = "";
+      for (const row of rows) {
+        const entry = identityMap[row.thread_id];
+        if (!entry) continue;
+        const role = entry.role.trim();
+        if (role.length === 0) continue;
+        if (row.updated_at > latestUpdatedAt) latestUpdatedAt = row.updated_at;
+        const key = role.toLowerCase();
+        const label = escapeXmlText(entry.tag?.trim() || row.title);
+        const member =
+          disableSubagents[row.thread_id] === true ? `${label} [subagents: off]` : label;
+        const existing = groups.get(key);
+        if (existing) existing.members.push(member);
+        else groups.set(key, { role, members: [member] });
+      }
+      if (groups.size === 0) return null;
+      const lines = [...groups.values()].map(
+        (group) =>
+          `- @${escapeXmlText(group.role)} (${escapeXmlText(roleDescription(group.role))}): ${group.members.join(", ")}`,
+      );
+      const rawText = `Project identities:\n${lines.join("\n")}`;
+      const text =
+        Buffer.byteLength(rawText, "utf8") <= MCP_APP_MODEL_CONTEXT_MAX_BYTES
+          ? rawText
+          : `${rawText.slice(0, Math.floor(MCP_APP_MODEL_CONTEXT_MAX_BYTES / 2))}\n… (truncated)`;
+      return {
+        itemId: "t3_thread_identities" as TurnItemId,
+        server: "t3",
+        tool: "identities",
+        text,
+        updatedAt: latestUpdatedAt || "1970-01-01T00:00:00.000Z",
+      } satisfies McpAppModelContextEntry;
+    });
 
     const set = Effect.fn("McpAppModelContext.set")(function* (input: {
       readonly threadId: ThreadId;
@@ -165,7 +250,15 @@ export const layer = Layer.effect(
       `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail));
     });
 
-    return McpAppModelContext.of({ set, forThread });
+    const forThreadWithIdentities = Effect.fn("McpAppModelContext.forThread")(function* (
+      threadId: ThreadId,
+    ) {
+      const notes = yield* forThread(threadId);
+      const roster = yield* projectIdentityRoster(threadId);
+      return roster ? [roster, ...notes] : notes;
+    });
+
+    return McpAppModelContext.of({ set, forThread: forThreadWithIdentities });
   }),
 );
 

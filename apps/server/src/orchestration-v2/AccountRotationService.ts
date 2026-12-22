@@ -18,7 +18,12 @@ import {
   latestExecutedRun,
   latestRootProviderFailure,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
+import {
+  exhaustedUsageWindow,
+  planUsageWindows,
+  remainingPercent,
+  windowLimitsModel,
+} from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -28,12 +33,16 @@ import * as Ref from "effect/Ref";
 
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
+import * as ApiQuotaService from "../apiQuota/ApiQuotaService.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 
 /**
  * Fallback cooldown when a `usage_limit` failure lacks a future `resetAt`, preventing
  * immediate retry loops while still failing open if another account resets sooner.
  */
 export const DEFAULT_USAGE_LIMIT_COOLDOWN_MS = 5 * 60_000;
+/** Proactively rotate before starting a new turn once an account reaches 95% used (<= 5% left). */
+export const PRE_TURN_ROTATION_REMAINING_THRESHOLD = 5;
 
 interface CooldownRecord {
   readonly untilMs: number;
@@ -74,9 +83,17 @@ function cooldownKey(instanceId: ProviderInstanceId, poolKey: string): string {
   return `${instanceId}\0${poolKey}`;
 }
 
-export function resolvePoolKey(driver: ProviderDriverKind, model: string): string {
+export function resolvePoolKey(
+  driver: ProviderDriverKind,
+  model: string,
+  models?: ServerProvider["models"],
+): string {
+  if (driver === "opencode") {
+    return model.trim().toLowerCase().startsWith("opencode-go/") ? "opencode-go" : "default";
+  }
   if (driver !== "antigravity") return "default";
-  const normalized = model.trim().toLowerCase();
+  const resolved = models?.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
+  const normalized = resolved.trim().toLowerCase();
   if (
     normalized.startsWith("3p") ||
     normalized.includes("claude") ||
@@ -92,6 +109,64 @@ export function resolvePoolKey(driver: ProviderDriverKind, model: string): strin
     return "gemini";
   }
   return "default";
+}
+
+function candidateRemainingQuotaPercent(
+  provider: ServerProvider,
+  model: string,
+  nowMs: number,
+): number | null {
+  const limits = provider.usageLimits;
+  if (!limits || limits.windows.length === 0) return null;
+  const scoped = planUsageWindows(provider.driver, limits.windows);
+  const hasClaudePlanWindows =
+    provider.driver === "claudeAgent" &&
+    scoped.some((window) => window.id === "five_hour" || window.id === "seven_day");
+  const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
+  const antigravityFamily =
+    provider.driver === "antigravity"
+      ? slug.toLowerCase().match(/^(gemini|claude|gpt)-/)?.[1]
+      : undefined;
+  const relevant = scoped.filter((window) => {
+    if (window.resetsAt) {
+      const resetMs = Date.parse(window.resetsAt);
+      if (Number.isFinite(resetMs) && resetMs <= nowMs) return false;
+    }
+    if (hasClaudePlanWindows && window.id === "monthly_spend") return false;
+    if (window.modelIds !== undefined && !window.modelIds.includes(model)) return false;
+    if (
+      window.providerIds !== undefined &&
+      !window.providerIds.includes(model.split("/")[0] ?? "")
+    ) {
+      return false;
+    }
+    if (provider.driver === "claudeAgent") return windowLimitsModel(window, model);
+    if (provider.driver === "cursor") {
+      if (window.id !== "apiPercentUsed" && window.id !== "autoPercentUsed") return true;
+      return /^(auto|default|grok|composer)/.test(model)
+        ? window.id === "autoPercentUsed" || window.id === "apiPercentUsed"
+        : window.id === "apiPercentUsed";
+    }
+    if (provider.driver === "opencode") {
+      return !window.id.startsWith("go_") || model.startsWith("opencode-go/");
+    }
+    if (provider.driver !== "antigravity" || antigravityFamily === undefined) return true;
+    const pool = window.id.toLowerCase().match(/^(gemini|3p)-/)?.[1];
+    return pool === undefined || (pool === "gemini") === (antigravityFamily === "gemini");
+  });
+  if (relevant.length === 0) return null;
+  if (provider.driver === "cursor" && /^(auto|default|grok|composer)/.test(model)) {
+    const autoWin = relevant.find((window) => window.id === "autoPercentUsed");
+    const apiWin = relevant.find((window) => window.id === "apiPercentUsed");
+    if (autoWin !== undefined && apiWin !== undefined) {
+      const otherPcts = relevant
+        .filter((window) => window.id !== "autoPercentUsed" && window.id !== "apiPercentUsed")
+        .map((window) => remainingPercent(window));
+      const combinedCursorPct = Math.max(remainingPercent(autoWin), remainingPercent(apiWin));
+      return Math.min(combinedCursorPct, ...otherPcts);
+    }
+  }
+  return Math.min(...relevant.map((window) => remainingPercent(window)));
 }
 
 export function resolveCompatibleModel(
@@ -183,11 +258,45 @@ function isEligiblePoolProvider(
   );
 }
 
+export function resolveThreadRotationPolicy(
+  settings: ServerSettings,
+  threadId: ThreadId,
+): {
+  readonly enabled: boolean;
+  /** `null` means unrestricted default pool; an array (even empty) is an explicit allowlist. */
+  readonly allowlist: ReadonlyArray<ProviderInstanceId> | null;
+} {
+  const override = settings.accountRotationByThread?.[threadId];
+  const enabled = override !== undefined ? override.enabled : settings.accountRotationEnabled;
+  if (!enabled) {
+    return { enabled: false, allowlist: [] };
+  }
+  const groupId = override?.groupId ?? null;
+  if (groupId !== null && groupId.length > 0) {
+    const group = settings.accountRotationGroups?.find((candidate) => candidate.id === groupId);
+    if (group === undefined || group.instanceIds.length === 0) {
+      return { enabled: false, allowlist: [] };
+    }
+    return { enabled: true, allowlist: group.instanceIds };
+  }
+  return {
+    enabled: true,
+    allowlist:
+      settings.accountRotationInstanceIds.length > 0 ? settings.accountRotationInstanceIds : null,
+  };
+}
+
+export function hasAnyRotationEnabled(settings: ServerSettings): boolean {
+  if (settings.accountRotationEnabled) return true;
+  return Object.values(settings.accountRotationByThread ?? {}).some((entry) => entry.enabled);
+}
+
 function resolveEligiblePool(input: {
   readonly sourceDriver: ProviderDriverKind;
   readonly sourceInstanceId: ProviderInstanceId;
   readonly model: string;
   readonly settings: ServerSettings;
+  readonly allowlist: ReadonlyArray<ProviderInstanceId> | null;
   readonly projectId?: ProjectId | null;
   readonly cwd?: string | null;
   readonly providers: ReadonlyArray<ServerProvider>;
@@ -203,11 +312,11 @@ function resolveEligiblePool(input: {
       input.cwd,
     ),
   );
-  const allowlist = input.settings.accountRotationInstanceIds;
-  if (allowlist.length === 0) {
+  const allowlist = input.allowlist;
+  if (allowlist === null) {
     return eligible;
   }
-  if (!allowlist.includes(input.sourceInstanceId)) {
+  if (allowlist.length === 0 || !allowlist.includes(input.sourceInstanceId)) {
     return [];
   }
   const byId = new Map(eligible.map((provider) => [provider.instanceId, provider]));
@@ -262,15 +371,24 @@ export class AccountRotationService extends Context.Service<
       readonly instanceId: ProviderInstanceId;
       readonly driver: ProviderDriverKind;
       readonly model: string;
+      readonly models?: ServerProvider["models"];
       readonly resetAt: string | null | undefined;
       readonly nowMs: number;
     }) => Effect.Effect<void>;
+    readonly clearCooldown: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
     readonly setCycleAnchor: (
       threadId: ThreadId,
       boundaryParentRunId: RunId,
     ) => Effect.Effect<void>;
     readonly clearCycleAnchor: (threadId: ThreadId) => Effect.Effect<void>;
     readonly planRotation: (input: PlanRotationInput) => Effect.Effect<RotationPlan>;
+    readonly selectPreTurnSelection: (input: {
+      readonly threadId: ThreadId;
+      readonly projectId?: ProjectId | null;
+      readonly threadWorktreePath?: string | null;
+      readonly modelSelection: ModelSelection;
+      readonly fallbackDriver?: ProviderDriverKind;
+    }) => Effect.Effect<ModelSelection | null>;
     readonly shouldDeferLimitRecovery: (
       projection: Pick<
         OrchestrationV2ThreadProjection,
@@ -284,6 +402,8 @@ export class AccountRotationService extends Context.Service<
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
       const providerRegistryOption = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+      const apiQuotaOption = yield* Effect.serviceOption(ApiQuotaService.ApiQuotaService);
+      const sqlOption = yield* Effect.serviceOption(SqlClient.SqlClient);
       const stateRef = yield* Ref.make<RotationState>({
         cooldowns: new Map(),
         cycleAnchorsByThread: new Map(),
@@ -299,10 +419,11 @@ export class AccountRotationService extends Context.Service<
           readonly instanceId: ProviderInstanceId;
           readonly driver: ProviderDriverKind;
           readonly model: string;
+          readonly models?: ServerProvider["models"];
           readonly resetAt: string | null | undefined;
           readonly nowMs: number;
         }) {
-          const poolKey = resolvePoolKey(input.driver, input.model);
+          const poolKey = resolvePoolKey(input.driver, input.model, input.models);
           const key = cooldownKey(input.instanceId, poolKey);
           const knownReset = parseFutureMs(input.resetAt, input.nowMs);
           const untilMs = knownReset ?? input.nowMs + DEFAULT_USAGE_LIMIT_COOLDOWN_MS;
@@ -325,8 +446,43 @@ export class AccountRotationService extends Context.Service<
             });
             return { ...state, cooldowns: nextCooldowns };
           });
+          // Only persist cooldowns to ApiQuotaService when this instance is managed there
+          // so non-API-quota accounts don't leak synthetic 5m resets or survive clearCooldown.
+          if (Option.isSome(apiQuotaOption) && knownReset !== null) {
+            const status = yield* apiQuotaOption.value.getRotationStatus({
+              instanceId: input.instanceId,
+              model: input.model,
+              nowMs: input.nowMs,
+            });
+            if (status.managed) {
+              yield* apiQuotaOption.value.recordRateLimitCooldown({
+                instanceId: input.instanceId,
+                model: input.model,
+                resetAtMs: knownReset,
+                nowMs: input.nowMs,
+              });
+            }
+          }
         },
       );
+
+      const clearCooldown = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
+        const prefix = `${instanceId}\0`;
+        yield* Ref.update(stateRef, (state) => {
+          let changed = false;
+          const nextCooldowns = new Map(state.cooldowns);
+          for (const key of nextCooldowns.keys()) {
+            if (key.startsWith(prefix)) {
+              nextCooldowns.delete(key);
+              changed = true;
+            }
+          }
+          return changed ? { ...state, cooldowns: nextCooldowns } : state;
+        });
+        if (Option.isSome(apiQuotaOption)) {
+          yield* apiQuotaOption.value.clearInstanceCooldown(instanceId);
+        }
+      });
 
       const setCycleAnchor = Effect.fnUntraced(function* (
         threadId: ThreadId,
@@ -348,8 +504,13 @@ export class AccountRotationService extends Context.Service<
         });
       });
 
-      const computePlan = (state: RotationState, input: PlanRotationInput): RotationPlan => {
-        if (!input.settings.accountRotationEnabled || input.failure.class !== "usage_limit") {
+      const computePlan = (
+        state: RotationState,
+        input: PlanRotationInput,
+        apiQuotaStatuses?: ReadonlyMap<string, ApiQuotaService.ApiQuotaRotationStatus>,
+      ): RotationPlan => {
+        const policy = resolveThreadRotationPolicy(input.settings, input.threadId);
+        if (!policy.enabled || input.failure.class !== "usage_limit") {
           return {
             managed: false,
             poolInstanceIds: [],
@@ -382,6 +543,7 @@ export class AccountRotationService extends Context.Service<
           sourceInstanceId: input.failedRun.providerInstanceId,
           model: input.failedRun.modelSelection.model,
           settings: input.settings,
+          allowlist: policy.allowlist,
           ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
           ...(input.threadWorktreePath !== undefined ? { cwd: input.threadWorktreePath } : {}),
           providers: input.providers,
@@ -399,7 +561,11 @@ export class AccountRotationService extends Context.Service<
           };
         }
 
-        const poolKey = resolvePoolKey(sourceDriver, input.failedRun.modelSelection.model);
+        const poolKey = resolvePoolKey(
+          sourceDriver,
+          input.failedRun.modelSelection.model,
+          sourceProvider?.models,
+        );
         const boundaryParentRunId = state.cycleAnchorsByThread.get(input.threadId);
         const { chainRuns, attemptedInstanceIds } = isWake
           ? { chainRuns: [], attemptedInstanceIds: [] }
@@ -433,6 +599,10 @@ export class AccountRotationService extends Context.Service<
           if (exhaustedUsageWindow(candidate, input.nowMs, compatibleModel) !== undefined) {
             return null;
           }
+          const apiStatus = apiQuotaStatuses?.get(candidate.instanceId);
+          if (apiStatus?.managed && apiStatus.exhausted) {
+            return null;
+          }
           return compatibleModel;
         };
 
@@ -440,19 +610,30 @@ export class AccountRotationService extends Context.Service<
         let nextModelSelection: ModelSelection | null = null;
 
         if (!chainLimitReached) {
+          let bestScore = -1;
           for (const candidate of searchOrder) {
             if (!isWake && attemptedSet.has(candidate.instanceId)) continue;
             const compatibleModel = isHealthyCandidate(candidate);
             if (compatibleModel === null) continue;
-            nextInstanceId = candidate.instanceId;
-            nextModelSelection = {
-              instanceId: candidate.instanceId,
-              model: compatibleModel,
-              ...(input.failedRun.modelSelection.options === undefined
-                ? {}
-                : { options: input.failedRun.modelSelection.options }),
-            };
-            break;
+            const remaining =
+              candidateRemainingQuotaPercent(candidate, compatibleModel, input.nowMs) ??
+              (apiQuotaStatuses?.get(candidate.instanceId)?.managed
+                ? apiQuotaStatuses.get(candidate.instanceId)!.remainingPercent
+                : null);
+            // Prefer candidates with higher known remaining quota; unknown stays neutral (50) and round-robin breaks ties.
+            const score = remaining ?? 50;
+            if (nextInstanceId === null || score > bestScore) {
+              bestScore = score;
+              nextInstanceId = candidate.instanceId;
+              nextModelSelection = {
+                instanceId: candidate.instanceId,
+                model: compatibleModel,
+                ...(input.failedRun.modelSelection.options === undefined
+                  ? {}
+                  : { options: input.failedRun.modelSelection.options }),
+              };
+            }
+            if (isWake) break;
           }
         }
 
@@ -486,7 +667,12 @@ export class AccountRotationService extends Context.Service<
                 ? parseFutureMs(input.failure.resetAt, input.nowMs)
                 : null;
 
-            const candidateResetMs = [memResetMs, windowResetMs, failureResetMs]
+            const candidateResetMs = [
+              memResetMs,
+              windowResetMs,
+              failureResetMs,
+              apiQuotaStatuses?.get(member.instanceId)?.resetAtMs ?? null,
+            ]
               .filter((value): value is number => value !== null)
               .reduce<number | null>(
                 (max, value) => (max === null || value > max ? value : max),
@@ -514,11 +700,42 @@ export class AccountRotationService extends Context.Service<
         };
       };
 
+      const loadApiQuotaStatuses = (
+        providers: ReadonlyArray<ServerProvider>,
+        model: string,
+        threadWorktreePath: string | null | undefined,
+        nowMs: number,
+      ) =>
+        Option.isNone(apiQuotaOption)
+          ? Effect.undefined
+          : Effect.gen(function* () {
+              const statuses = new Map<string, ApiQuotaService.ApiQuotaRotationStatus>();
+              for (const provider of providers) {
+                const candidateModel =
+                  resolveCompatibleModel(provider, model, threadWorktreePath) ?? model;
+                const status = yield* apiQuotaOption.value.getRotationStatus({
+                  instanceId: provider.instanceId,
+                  model: candidateModel,
+                  nowMs,
+                });
+                if (status.managed) {
+                  statuses.set(provider.instanceId, status);
+                }
+              }
+              return statuses;
+            });
+
       const planRotation = Effect.fn("AccountRotationService.planRotation")(function* (
         input: PlanRotationInput,
       ) {
         const state = yield* Ref.get(stateRef);
-        return computePlan(state, input);
+        const apiQuotaStatuses = yield* loadApiQuotaStatuses(
+          input.providers,
+          input.failedRun.modelSelection.model,
+          input.threadWorktreePath,
+          input.nowMs,
+        );
+        return computePlan(state, input, apiQuotaStatuses);
       });
 
       const shouldDeferLimitRecovery = Effect.fnUntraced(function* (
@@ -528,7 +745,11 @@ export class AccountRotationService extends Context.Service<
         >,
       ) {
         const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
-        if (settings === null || !settings.accountRotationEnabled) return false;
+        if (
+          settings === null ||
+          !resolveThreadRotationPolicy(settings, projection.thread.id).enabled
+        )
+          return false;
         const failedRun = latestExecutedRun(projection.runs);
         if (failedRun === null || failedRun.status !== "failed") return false;
         const failure = latestRootProviderFailure(failedRun, projection.turnItems);
@@ -539,29 +760,178 @@ export class AccountRotationService extends Context.Service<
         const fallbackDriver = projection.providerThreads.find(
           (thread) => thread.id === failedRun.providerThreadId,
         )?.driver;
-        const plan = computePlan(state, {
-          threadId: projection.thread.id,
-          projectId: projection.thread.projectId,
-          threadWorktreePath: projection.thread.worktreePath,
-          failedRun,
-          failure,
-          runs: projection.runs,
+        const apiQuotaStatuses = yield* loadApiQuotaStatuses(
           providers,
-          settings,
-          ...(fallbackDriver !== undefined ? { fallbackDriver } : {}),
+          failedRun.modelSelection.model,
+          projection.thread.worktreePath,
           nowMs,
-        });
+        );
+        const plan = computePlan(
+          state,
+          {
+            threadId: projection.thread.id,
+            projectId: projection.thread.projectId,
+            threadWorktreePath: projection.thread.worktreePath,
+            failedRun,
+            failure,
+            runs: projection.runs,
+            providers,
+            settings,
+            ...(fallbackDriver !== undefined ? { fallbackDriver } : {}),
+            nowMs,
+          },
+          apiQuotaStatuses,
+        );
         if (!plan.managed) return false;
         // Decouple rotation from auto-resume when a healthy account exists; when exhausted,
         // yield to AccountRotationWorker only while auto-resume will handle the reset wake.
         return plan.nextInstanceId !== null || settings.autoResumeLimitedThreads;
       });
 
+      const selectPreTurnSelection = Effect.fn("AccountRotationService.selectPreTurnSelection")(
+        function* (input: {
+          readonly threadId: ThreadId;
+          readonly projectId?: ProjectId | null;
+          readonly threadWorktreePath?: string | null;
+          readonly modelSelection: ModelSelection;
+          readonly fallbackDriver?: ProviderDriverKind;
+        }) {
+          const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+          if (settings === null) return null;
+          const policy = resolveThreadRotationPolicy(settings, input.threadId);
+          if (!policy.enabled) return null;
+          const providers = yield* getProviders;
+          const sourceProvider = providers.find(
+            (provider) => provider.instanceId === input.modelSelection.instanceId,
+          );
+          const sourceDriver = sourceProvider?.driver ?? input.fallbackDriver;
+          if (sourceDriver === undefined) return null;
+
+          const pool = resolveEligiblePool({
+            sourceDriver,
+            sourceInstanceId: input.modelSelection.instanceId,
+            model: input.modelSelection.model,
+            settings,
+            allowlist: policy.allowlist,
+            ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+            ...(input.threadWorktreePath !== undefined ? { cwd: input.threadWorktreePath } : {}),
+            providers,
+          });
+          if (pool.length < 2) return null;
+
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const state = yield* Ref.get(stateRef);
+          const poolKey = resolvePoolKey(
+            sourceDriver,
+            input.modelSelection.model,
+            sourceProvider?.models,
+          );
+          const apiQuotaStatuses = yield* loadApiQuotaStatuses(
+            pool,
+            input.modelSelection.model,
+            input.threadWorktreePath,
+            nowMs,
+          );
+
+          const activeCounts = new Map<string, number>();
+          if (Option.isSome(sqlOption)) {
+            const rows = yield* sqlOption.value<{
+              readonly provider_instance_id: string | null;
+              readonly cnt: number;
+            }>`
+              SELECT provider_instance_id, COUNT(*) AS cnt
+              FROM orchestration_v2_projection_runs
+              WHERE status IN ('preparing', 'starting', 'running')
+              GROUP BY provider_instance_id
+            `.pipe(Effect.orElseSucceed(() => []));
+            for (const row of rows) {
+              if (row.provider_instance_id) {
+                activeCounts.set(row.provider_instance_id, Number(row.cnt));
+              }
+            }
+          }
+
+          const remainingOf = (candidate: ServerProvider, model: string): number | null => {
+            const providerPct = candidateRemainingQuotaPercent(candidate, model, nowMs);
+            const apiStatus = apiQuotaStatuses?.get(candidate.instanceId);
+            const apiPct = apiStatus?.managed ? apiStatus.remainingPercent : null;
+            if (providerPct !== null && apiPct !== null) return Math.min(providerPct, apiPct);
+            return providerPct ?? apiPct;
+          };
+
+          const isBlocked = (candidate: ServerProvider, model: string): boolean => {
+            const memCooldown = state.cooldowns.get(cooldownKey(candidate.instanceId, poolKey));
+            if (memCooldown !== undefined && memCooldown.untilMs > nowMs) return true;
+            if (exhaustedUsageWindow(candidate, nowMs, model) !== undefined) return true;
+            const apiStatus = apiQuotaStatuses?.get(candidate.instanceId);
+            return apiStatus?.managed === true && apiStatus.exhausted;
+          };
+
+          const currentProvider = pool.find(
+            (candidate) => candidate.instanceId === input.modelSelection.instanceId,
+          );
+          const currentRemaining = currentProvider
+            ? remainingOf(currentProvider, input.modelSelection.model)
+            : null;
+          const currentBlocked = currentProvider
+            ? isBlocked(currentProvider, input.modelSelection.model)
+            : false;
+          const currentActive = activeCounts.get(input.modelSelection.instanceId) ?? 0;
+          const currentIneligible =
+            currentProvider === undefined && pool.length >= 2 && policy.allowlist === null;
+          const needsQuotaSwitch =
+            currentIneligible ||
+            currentBlocked ||
+            (currentRemaining !== null &&
+              currentRemaining <= PRE_TURN_ROTATION_REMAINING_THRESHOLD);
+          // Stay put when the current account is healthy and not already busy on another turn.
+          if (!needsQuotaSwitch && currentActive === 0) return null;
+
+          const searchOrder = orderRoundRobin(pool, input.modelSelection.instanceId, false);
+          let bestSelection: ModelSelection | null = null;
+          let bestScore = -Infinity;
+          for (const candidate of searchOrder) {
+            if (candidate.instanceId === input.modelSelection.instanceId) continue;
+            const compatibleModel = resolveCompatibleModel(
+              candidate,
+              input.modelSelection.model,
+              input.threadWorktreePath,
+            );
+            if (compatibleModel === null) continue;
+            if (isBlocked(candidate, compatibleModel)) continue;
+            const remaining = remainingOf(candidate, compatibleModel);
+            if (remaining !== null && remaining <= PRE_TURN_ROTATION_REMAINING_THRESHOLD) continue;
+            const active = activeCounts.get(candidate.instanceId) ?? 0;
+            // For parallel load-balancing (when current isn't low on quota), only move to a less-busy healthy peer.
+            if (
+              !needsQuotaSwitch &&
+              (active >= currentActive || (remaining !== null && remaining < 20))
+            ) {
+              continue;
+            }
+            const score = (remaining ?? 50) - active * 20;
+            if (score > bestScore) {
+              bestScore = score;
+              bestSelection = {
+                instanceId: candidate.instanceId,
+                model: compatibleModel,
+                ...(input.modelSelection.options === undefined
+                  ? {}
+                  : { options: input.modelSelection.options }),
+              };
+            }
+          }
+          return bestSelection;
+        },
+      );
+
       return {
         recordUsageLimitFailure,
+        clearCooldown,
         setCycleAnchor,
         clearCycleAnchor,
         planRotation,
+        selectPreTurnSelection,
         shouldDeferLimitRecovery,
       };
     }),

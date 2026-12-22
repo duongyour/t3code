@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import {
   BlocksIcon,
+  FileTextIcon,
   FolderIcon,
   MessagesSquareIcon,
   PackageIcon,
@@ -103,6 +104,32 @@ export type ComposerCommandItem =
       providerDisplayName: string;
       acpRegistryAgentId: string | undefined;
       acpRegistryIconUrl: string | undefined;
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "subagent";
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "todo_list";
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "thread-identity";
+      mention: string;
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "prompt-template";
+      content: string;
       label: string;
       description: string;
     };
@@ -351,6 +378,18 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
       {props.item.type === "thread" ? (
         <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
       ) : null}
+      {props.item.type === "subagent" ? (
+        <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-info-foreground" />
+      ) : null}
+      {props.item.type === "todo_list" ? (
+        <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-primary" />
+      ) : null}
+      {props.item.type === "thread-identity" ? (
+        <UserRoundIcon aria-hidden="true" className="size-4 shrink-0 text-primary" />
+      ) : null}
+      {props.item.type === "prompt-template" ? (
+        <FileTextIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+      ) : null}
       {props.item.type === "environment" ? (
         <EnvironmentMachineIcon
           kind={props.item.machine}
@@ -405,6 +444,11 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
             kind={skillSourceKind}
             showSkillSuffix={props.triggerKind === "skill"}
           />
+        ) : props.item.type === "prompt-template" ? (
+          <Badge className="ms-auto" variant="secondary">
+            <FileTextIcon aria-hidden="true" className="text-current" />
+            {m(TEMPLATE_BADGE_LABEL)}
+          </Badge>
         ) : null}
       </span>
     </CommandItem>
@@ -422,6 +466,8 @@ const LISTBOX_LABEL_BY_TRIGGER: Record<ComposerTriggerKind, string> = {
   "slash-command": msg("Commands"),
   skill: msg("Skills"),
 };
+
+const TEMPLATE_BADGE_LABEL = msg({ context: "prompt template badge" })`Template`;
 
 const SKILL_SOURCE_ICON_BY_KIND: Record<ProviderSkillSourceKind, LucideIcon> = {
   app: BlocksIcon,

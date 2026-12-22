@@ -20,6 +20,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import { directoryCandidateNames } from "@t3tools/shared/directoryEntries";
 import * as Effect from "effect/Effect";
@@ -38,11 +39,15 @@ import { isAbsolutePath, normalizeProjectPathForComparison } from "@t3tools/shar
 import { repositoryPathFromRemoteUrl } from "@t3tools/source-control-core/server/SourceControlProvider";
 
 import * as ServerConfig from "../config.ts";
+import { makePortableBoundary } from "../portableBoundary.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { CLAUDE_COMPACTION_TITLE } from "../orchestration-v2/Adapters/claudePreparedCompaction.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
-import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
+import {
+  resolveCodexEnvironmentHome,
+  resolveCodexHomeLayout,
+} from "../provider/Drivers/CodexHomeLayout.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
@@ -1069,6 +1074,13 @@ export const make = Effect.gen(function* () {
   const foldWorktreeCase = isWindows;
   const hostEnvironment = yield* HostProcess.Environment;
   const homeDir = yield* HostProcess.HomeDirectory;
+  const portable = yield* makePortableBoundary({
+    baseDir: serverConfig.baseDir,
+    stateDir: serverConfig.stateDir,
+    environment: hostEnvironment,
+    platform,
+    fallbackHome: homeDir,
+  });
   // `/private/tmp` is what macOS reports for sessions started in `/tmp`.
   const excludedProjectRoots = new Set(
     [homeDir, NodeOS.tmpdir(), "/tmp", "/private/tmp"].map((directory) =>
@@ -1208,7 +1220,7 @@ export const make = Effect.gen(function* () {
             Effect.orElseSucceed(() => ""),
           );
       },
-      { concurrency: isWindows ? 1 : GIT_FILE_READ_CONCURRENCY },
+      { concurrency: GIT_FILE_READ_CONCURRENCY },
     );
     return new Map(unique.map((filePath, index) => [filePath, contents[index]!]));
   });
@@ -1659,16 +1671,20 @@ export const make = Effect.gen(function* () {
     ).pipe(Effect.orElseSucceed((): ReadonlyMap<string, string> => new Map()));
   });
 
-  const resolveClaudeConfigDir = (homePath: string, environmentHome?: string): string => {
+  const resolveClaudeConfigDir = (
+    homePath: string,
+    environmentHome?: string,
+    baseHome = homeDir,
+  ): string => {
     const configured = homePath.trim();
     if (configured.length > 0) {
-      return path.resolve(expandHomePath(configured, homeDir));
+      return path.resolve(expandHomePath(configured, baseHome));
     }
     const fromEnvironment = environmentHome?.trim() ?? "";
     if (fromEnvironment.length > 0) {
-      return path.resolve(expandHomePath(fromEnvironment, homeDir));
+      return path.resolve(expandHomePath(fromEnvironment, baseHome));
     }
-    return path.join(homeDir, ".claude");
+    return path.join(baseHome, ".claude");
   };
 
   const discoverClaudeTranscripts = Effect.fn("AgentSessionScanner.discoverClaudeTranscripts")(
@@ -1997,6 +2013,7 @@ export const make = Effect.gen(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-settings", cause })),
     );
+    const portableAllowedRoots = yield* portable.resolveAllowedRoots;
 
     const bySource = new Map<
       AgentSessionSource,
@@ -2036,18 +2053,17 @@ export const make = Effect.gen(function* () {
           const configured = instance.environment?.findLast(
             (variable) => variable.name === name,
           )?.value;
-          return typeof configured === "string" ? configured : hostEnvironment[name];
+          return typeof configured === "string" ? configured : portable.environment[name];
         };
 
         let homePath: string;
         if (source === "pi") {
-          const environment = yield* mergeProviderInstanceEnvironment(
-            instance.environment,
-            hostEnvironment,
-          ).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+          const environment = yield* portable.withReaderProcess(
+            mergeProviderInstanceEnvironment(instance.environment, portable.environment),
+          );
           homePath = yield* resolvePiSessionsDir(
             environment,
-            piHome(environment, homeDir, platform),
+            piHome(environment, portable.readerHome, platform),
           ).pipe(
             Effect.provideService(Path.Path, path),
             Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -2058,21 +2074,33 @@ export const make = Effect.gen(function* () {
           homePath = resolveClaudeConfigDir(
             config.value.homePath,
             environmentHome("CLAUDE_CONFIG_DIR"),
+            portable.readerHome,
           );
         } else {
           const config = decodeCodexSettings(instance.config ?? {});
           if (Option.isNone(config)) continue;
-          const codexHome = environmentHome("CODEX_HOME");
-          const codexSettings =
-            config.value.homePath.trim().length === 0 &&
-            config.value.shadowHomePath.trim().length === 0 &&
-            codexHome?.trim()
-              ? { ...config.value, homePath: codexHome }
-              : config.value;
-          const layout = yield* resolveCodexHomeLayout(codexSettings).pipe(
-            Effect.provideService(Path.Path, path),
+          const instanceCodexHome = instance.environment?.findLast(
+            (variable) => variable.name === "CODEX_HOME",
+          )?.value;
+          const codexHome = resolveCodexEnvironmentHome({
+            instanceId,
+            isPortable: portable.enabled,
+            instanceCodexHome:
+              typeof instanceCodexHome === "string" ? instanceCodexHome : undefined,
+            inheritedCodexHome: portable.environment.CODEX_HOME,
+          });
+          const layout = yield* portable.withReaderProcess(
+            resolveCodexHomeLayout(config.value, {
+              instanceId,
+              stateDir: serverConfig.stateDir,
+              environmentHome: codexHome,
+            }).pipe(Effect.provideService(Path.Path, path)),
           );
           homePath = layout.sharedHomePath;
+        }
+
+        if (portable.enabled && !(yield* portable.isAllowedPath(homePath, portableAllowedRoots))) {
+          continue;
         }
 
         const homeKey = `${source}\0${yield* directoryIdentity(homePath)}`;
@@ -2183,10 +2211,42 @@ export const make = Effect.gen(function* () {
   });
 
   let cachedCandidates: Effect.Success<ReturnType<typeof collectCandidates>> | null = null;
+  let inFlightCandidates: Deferred.Deferred<
+    Effect.Success<ReturnType<typeof collectCandidates>>,
+    AgentSessionScanError
+  > | null = null;
+
+  const getOrCollectCandidates = Effect.fnUntraced(function* () {
+    const existing = inFlightCandidates;
+    if (existing !== null) {
+      return yield* Deferred.await(existing);
+    }
+    const deferred = yield* Deferred.make<
+      Effect.Success<ReturnType<typeof collectCandidates>>,
+      AgentSessionScanError
+    >();
+    inFlightCandidates = deferred;
+    const result = yield* collectCandidates().pipe(
+      Effect.tap((value) =>
+        Effect.sync(() => {
+          cachedCandidates = value;
+        }),
+      ),
+      Effect.onExit((exit) =>
+        Deferred.done(deferred, exit).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (inFlightCandidates === deferred) inFlightCandidates = null;
+            }),
+          ),
+        ),
+      ),
+    );
+    return result;
+  });
 
   const scan: AgentSessionScanner["Service"]["scan"] = Effect.gen(function* () {
-    cachedCandidates = yield* collectCandidates();
-    const { candidates: raw, truncated } = cachedCandidates;
+    const { candidates: raw, truncated } = yield* getOrCollectCandidates();
 
     const merged = new Map<
       string,

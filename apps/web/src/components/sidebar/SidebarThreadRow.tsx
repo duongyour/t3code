@@ -42,6 +42,7 @@ import {
 } from "@t3tools/contracts";
 
 import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { useEnvironmentSettings } from "../../hooks/useSettings";
 import {
   AlarmClockIcon,
   AlarmClockOffIcon,
@@ -323,6 +324,25 @@ export function SidebarProviderStack(props: {
   );
 }
 
+function formatProjectFolderNames(
+  projectDisplayName: string | null,
+  trackedFolders: ReadonlyArray<{ readonly name: string; readonly path: string }> | undefined,
+): string | null {
+  if (!projectDisplayName) return null;
+  if (!trackedFolders || trackedFolders.length === 0) return projectDisplayName;
+  const seen = new Set([projectDisplayName.trim().toLowerCase()]);
+  const names = [projectDisplayName];
+  for (const folder of trackedFolders) {
+    const trimmed = folder.name.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(trimmed);
+  }
+  return names.join(", ");
+}
+
 function SidebarThreadTooltip({
   thread,
   project,
@@ -340,7 +360,7 @@ function SidebarThreadTooltip({
   terminalProcessCount,
 }: {
   thread: SidebarThreadSummary;
-  project: ProjectFaviconProject | null;
+  project: EnvironmentProject | null;
   projectIconFallbacks: ReadonlyArray<ProjectFaviconProject>;
   projectDisplayName: string | null;
   environmentLabel: string | null;
@@ -363,6 +383,7 @@ function SidebarThreadTooltip({
     .filter((instanceId) => instanceId !== modelInstanceId)
     .map((instanceId) => providerEntryByInstanceId.get(instanceId)?.displayName ?? instanceId);
   const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
+  const projectFoldersLabel = formatProjectFolderNames(projectDisplayName, project?.trackedFolders);
   const gt = useGT();
   const m = useMessages();
   return (
@@ -381,7 +402,7 @@ function SidebarThreadTooltip({
           ) : null
         }
       >
-        {projectDisplayName ? (
+        {projectFoldersLabel ? (
           <div className="flex min-w-0 items-center gap-2">
             {project ? (
               <ProjectFavicon
@@ -392,9 +413,9 @@ function SidebarThreadTooltip({
             ) : null}
             <div
               className="min-w-0 truncate text-foreground/75"
-              dir={textDirection(projectDisplayName)}
+              dir={textDirection(projectDisplayName ?? projectFoldersLabel)}
             >
-              {projectDisplayName}
+              {projectFoldersLabel}
             </div>
           </div>
         ) : null}
@@ -861,13 +882,15 @@ export function ThreadTopStatusLabel(props: {
       : status === "waiting"
         ? (thread.latestRun?.completedAt ?? null)
         : null;
+  const showDurationOnly =
+    (status === "working" || status === "preparing") && durationStart !== null;
   return (
     <span className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
       <TopStatusIcon icon={topStatus.icon} />
       {/* Not a live region: a collapsed sidebar is inert, so
           BackgroundThreadAnnouncer and the open thread's
           timeline speak status changes instead. */}
-      {topStatus.label}
+      {showDurationOnly ? <span className="sr-only">{topStatus.label}</span> : topStatus.label}
       {durationStart !== null ? (
         <span aria-hidden>
           <WorkingDuration environmentId={thread.environmentId} startedAt={durationStart} />
@@ -1072,6 +1095,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     };
   };
   const isRegeneratingTitle = thread.titleRegeneration != null;
+  const threadIdentity = useEnvironmentSettings(
+    thread.environmentId,
+    (settings) => settings.threadIdentityByThread[thread.id] ?? null,
+  );
   const localLastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[threadKey]);
   const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
   const isSelected = useThreadSelectionStore((state) => state.selectedThreadKeys.has(threadKey));
@@ -1430,6 +1457,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       dir={textDirection(thread.title)}
     >
       {thread.title}
+      {threadIdentity ? (
+        <span className="ml-1.5 inline-flex shrink-0 items-center rounded bg-muted/80 px-1 py-px align-middle text-3xs font-medium text-muted-foreground">
+          {threadIdentity.role}
+        </span>
+      ) : null}
       {isRegeneratingTitle ? (
         <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
       ) : null}
@@ -1943,8 +1975,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 multiline
                   ? "flex flex-col justify-center px-2.5 py-1.5"
                   : "flex h-9 items-center gap-2.5 px-2.5",
-                // Lines titles up with the folder name, past its chevron and icon.
-                outline ? "ps-3" : inFolder && "ps-9",
+                // Align thread rows with the project logo left edge to preserve sidebar width.
+                outline ? "ps-3" : inFolder && "ps-(--sidebar-row-content-inset)",
               )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
@@ -2032,15 +2064,24 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   ) : (inFolder || isWokeStatus) && topStatus ? (
                     // Folder rows have no status line, so the status takes the time slot.
                     // Outline rows keep the room for the title and show the icon alone.
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1 text-xs font-medium",
-                        topStatus.className,
-                      )}
-                    >
-                      <TopStatusIcon icon={topStatus.icon} />
-                      {outline ? null : topStatus.label}
-                    </span>
+                    outline ? (
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1 text-xs font-medium",
+                          topStatus.className,
+                        )}
+                      >
+                        <TopStatusIcon icon={topStatus.icon} />
+                      </span>
+                    ) : (
+                      <span className="text-xs">
+                        <ThreadTopStatusLabel
+                          topStatus={topStatus}
+                          status={status}
+                          thread={thread}
+                        />
+                      </span>
+                    )
                   ) : outline ? null : (
                     <span className="text-xs">
                       <RelativeTimeLabel

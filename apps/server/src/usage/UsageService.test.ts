@@ -11,6 +11,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV, PORTABLE_PROVIDER_HOME_ENV } from "@t3tools/shared/portableMode";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
 import {
   EnvironmentId,
@@ -51,6 +52,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "../background/HostPowerMonitor.ts";
 import * as AntigravityUsage from "../provider/Drivers/AntigravityUsage.ts";
+import { ANTIGRAVITY_CACHE_FILE_NAME } from "../provider/Drivers/antigravityUsageReader.ts";
 import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
@@ -3624,6 +3626,357 @@ describe("UsageService", () => {
         }).pipe(
           Effect.scoped,
           Effect.provide(layerService({ prefix: "usage-service-revision-test", home, settings })),
+        );
+      }),
+  );
+
+  it.effect.each([{ mode: "portableDir" as const }, { mode: "portableProviderHome" as const }])(
+    "isolates usage scans from host home directories and host caches in portable mode ($mode)",
+    ({ mode }) =>
+      Effect.gen(function* () {
+        const root = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "usage-portable-test-")),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => NodeFSP.rm(root, { recursive: true, force: true })),
+        );
+
+        const hostHome = NodePath.join(root, "host-home");
+        const portableDir = NodePath.join(root, "portable", "data");
+        const portableBaseDir = NodePath.join(portableDir, "t3-home");
+        const portableStateDir = NodePath.join(portableBaseDir, "userdata");
+        const portableProviderHome =
+          mode === "portableProviderHome"
+            ? NodePath.join(root, "custom-portable-provider-home")
+            : NodePath.join(portableDir, "provider-home");
+
+        const hostClaudeFile = NodePath.join(hostHome, ".claude", "projects", "proj", "host.jsonl");
+        const hostCodexFile = NodePath.join(
+          hostHome,
+          ".codex",
+          "sessions",
+          "2026",
+          "rollout.jsonl",
+        );
+        const hostAntigravityDir = NodePath.join(
+          hostHome,
+          ".gemini",
+          "antigravity",
+          "conversations",
+        );
+        const hostPiFile = NodePath.join(hostHome, ".pi", "agent", "sessions", "host.jsonl");
+        const hostGrokFile = NodePath.join(hostHome, ".grok", "sessions", "s1", "updates.jsonl");
+        const hostCodexEnvFile = NodePath.join(
+          hostHome,
+          "env-codex",
+          "sessions",
+          "2026",
+          "rollout.jsonl",
+        );
+        const portableAntigravityDir = NodePath.join(
+          portableStateDir,
+          "providers",
+          "antigravity",
+          "ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32",
+          "antigravity-acp",
+          "conversations",
+        );
+        const portableCodexFile = NodePath.join(
+          portableProviderHome,
+          ".codex",
+          "sessions",
+          "2026",
+          "rollout-portable.jsonl",
+        );
+
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.dirname(hostClaudeFile), { recursive: true });
+          await NodeFSP.writeFile(hostClaudeFile, claudeLine(101, 19, "claude-host"));
+
+          await NodeFSP.mkdir(NodePath.dirname(hostCodexFile), { recursive: true });
+          await NodeFSP.writeFile(
+            hostCodexFile,
+            [
+              JSON.stringify({ type: "session_meta", payload: { id: "host-codex-sess" } }),
+              JSON.stringify({ type: "turn_context", payload: { model: "gpt-6-astra" } }),
+              JSON.stringify({
+                type: "event_msg",
+                timestamp: "2026-08-01T10:00:00Z",
+                payload: {
+                  type: "token_count",
+                  info: { last_token_usage: { input_tokens: 10, output_tokens: 23 } },
+                },
+              }),
+            ].join("\n") + "\n",
+          );
+
+          await NodeFSP.mkdir(NodePath.dirname(hostCodexEnvFile), { recursive: true });
+          await NodeFSP.writeFile(
+            hostCodexEnvFile,
+            [
+              JSON.stringify({ type: "session_meta", payload: { id: "host-codex-env-sess" } }),
+              JSON.stringify({ type: "turn_context", payload: { model: "gpt-6-astra" } }),
+              JSON.stringify({
+                type: "event_msg",
+                timestamp: "2026-08-01T10:00:00Z",
+                payload: {
+                  type: "token_count",
+                  info: { last_token_usage: { input_tokens: 10, output_tokens: 29 } },
+                },
+              }),
+            ].join("\n") + "\n",
+          );
+
+          await writeAntigravityStep(hostAntigravityDir);
+
+          await NodeFSP.mkdir(NodePath.dirname(hostPiFile), { recursive: true });
+          await NodeFSP.writeFile(
+            hostPiFile,
+            `${JSON.stringify({
+              type: "session",
+              id: "pi-host",
+            })}\n${JSON.stringify({
+              type: "usage",
+              id: "pi-u1",
+              timestamp: "2026-08-01T10:00:00Z",
+              provider: "openai",
+              model: "gpt-host",
+              usage: { input: 5, output: 31 },
+            })}\n`,
+          );
+
+          await NodeFSP.mkdir(NodePath.dirname(hostGrokFile), { recursive: true });
+          await NodeFSP.writeFile(
+            hostGrokFile,
+            `${JSON.stringify({
+              timestamp: Date.parse("2026-08-01T10:00:00Z") / 1000,
+              method: "_x.ai/session/update",
+              params: {
+                sessionId: "grok-host",
+                update: {
+                  sessionUpdate: "turn_completed",
+                  prompt_id: "p1",
+                  usage: { inputTokens: 4, outputTokens: 37 },
+                },
+              },
+            })}\n`,
+          );
+
+          // Pre-seed stale host entries in disk caches to ensure Portable prunes them on load.
+          await NodeFSP.mkdir(portableStateDir, { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(portableStateDir, SCAN_CACHE_FILE_NAME),
+            JSON.stringify({
+              version: 21,
+              models: ["claude-host"],
+              sessions: ["host-sess"],
+              files: {
+                [hostClaudeFile]: {
+                  s: 123,
+                  m: Date.parse("2026-08-01T10:00:00Z"),
+                  p: "claude",
+                  r: [[Date.parse("2026-08-01T10:00:00Z"), 0, 0, 10, 0, 0, 19, 0, null, null, 0]],
+                  t: [],
+                  mr: 0,
+                  o: 0,
+                  gl: 0,
+                  gh: 0,
+                  cs: null,
+                },
+              },
+              sources: {
+                [`claude\0${NodePath.dirname(hostClaudeFile)}`]: {
+                  dir: NodePath.dirname(hostClaudeFile),
+                  volumeId: "",
+                },
+              },
+              coveredSince: {
+                [`claude\0${NodePath.dirname(hostClaudeFile)}`]: 0,
+              },
+            }),
+          );
+          await NodeFSP.writeFile(
+            NodePath.join(portableStateDir, ANTIGRAVITY_CACHE_FILE_NAME),
+            JSON.stringify({
+              version: 2,
+              strings: [],
+              databases: {
+                [NodePath.join(hostAntigravityDir, "profile.db")]: {
+                  f: "100:100:100",
+                  n: true,
+                },
+              },
+            }),
+          );
+        });
+
+        const settings = {
+          providerInstances: {
+            [ProviderInstanceId.make("antigravity")]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              enabled: true,
+              usageAccess: "allowed" as const,
+            },
+            [ProviderInstanceId.make("claudeAgent")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              usageAccess: "allowed" as const,
+            },
+            [ProviderInstanceId.make("codex")]: {
+              driver: ProviderDriverKind.make("codex"),
+              enabled: true,
+              usageAccess: "allowed" as const,
+            },
+            [ProviderInstanceId.make("pi")]: {
+              driver: ProviderDriverKind.make("pi"),
+              enabled: true,
+              usageAccess: "allowed" as const,
+            },
+            [ProviderInstanceId.make("grok")]: {
+              driver: ProviderDriverKind.make("grok"),
+              enabled: true,
+              usageAccess: "allowed" as const,
+            },
+            [ProviderInstanceId.make("claude-unasked")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+            },
+          },
+        };
+
+        const portableEnv: NodeJS.ProcessEnv =
+          mode === "portableDir"
+            ? { [PORTABLE_DIR_ENV]: portableDir }
+            : { [PORTABLE_PROVIDER_HOME_ENV]: portableProviderHome };
+
+        const hostPlatform = yield* HostProcess.Platform;
+        const makePortableTestLayer = (
+          envOverride?: NodeJS.ProcessEnv,
+          baseDir = portableBaseDir,
+        ) =>
+          layerCursorUsageAccounts(CursorAccountReader.layer).pipe(
+            Layer.provideMerge(AntigravityUsage.layer),
+            Layer.provideMerge(
+              Layer.succeed(
+                MuseUsageHome.MuseUsageHome,
+                MuseUsageHome.MuseUsageHome.of({
+                  resolve: () => Effect.die("Muse CLI must not run in portable usage scans"),
+                }),
+              ),
+            ),
+            Layer.provideMerge(ProviderHostLive.layer),
+            Layer.provideMerge(
+              CodexUsageHistory.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+            ),
+            Layer.provideMerge(
+              BackgroundPolicy.layer.pipe(
+                Layer.provide(
+                  Layer.effect(HostPowerMonitor.HostPowerMonitor, HostPowerMonitor.make()),
+                ),
+              ),
+            ),
+            Layer.provideMerge(ServerSecretStore.layer),
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            Layer.provideMerge(Layer.succeed(HostProcess.Platform, hostPlatform)),
+            Layer.provideMerge(Layer.succeed(HostProcess.Hostname, "portable-test-host")),
+            Layer.provideMerge(Layer.succeed(HostProcess.HomeDirectory, hostHome)),
+            Layer.provideMerge(ServerSettings.layerTest(settings)),
+            Layer.provideMerge(
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make((request) =>
+                  Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({}))),
+                ),
+              ),
+            ),
+            Layer.provideMerge(
+              Layer.succeed(HostProcess.Environment, {
+                HOME: hostHome,
+                USERPROFILE: hostHome,
+                CODEX_HOME: NodePath.join(hostHome, "env-codex"),
+                ANTIGRAVITY_DATA_DIR: NodePath.join(hostHome, ".gemini", "antigravity"),
+                PI_CODING_AGENT_DIR: NodePath.join(hostHome, ".pi", "agent"),
+                GROK_HOME: NodePath.join(hostHome, ".grok"),
+                ...envOverride,
+              }),
+            ),
+          );
+
+        const portableEmpty = yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const summary = yield* service.readSummary(WINDOW);
+          yield* service.awaitPersisted;
+          yield* (yield* AntigravityUsage.AntigravityUsage).awaitPersisted;
+          return summary;
+        }).pipe(Effect.scoped, Effect.provide(makePortableTestLayer(portableEnv)));
+
+        assert.strictEqual(totalOutputTokens(portableEmpty), 0);
+        assert.deepStrictEqual(portableEmpty.buckets, []);
+        for (const source of portableEmpty.sources) {
+          assert.isFalse(source.fingerprint.resolvedHomePath.includes(hostHome));
+        }
+        for (const request of portableEmpty.accessRequests ?? []) {
+          for (const p of request.paths) {
+            assert.isFalse(p.includes(hostHome));
+          }
+        }
+
+        const scanCacheRaw = yield* Effect.promise(() =>
+          NodeFSP.readFile(NodePath.join(portableStateDir, SCAN_CACHE_FILE_NAME), "utf8"),
+        );
+        const agyCacheRaw = yield* Effect.promise(() =>
+          NodeFSP.readFile(NodePath.join(portableStateDir, ANTIGRAVITY_CACHE_FILE_NAME), "utf8"),
+        );
+        assert.isFalse(scanCacheRaw.includes(hostHome));
+        assert.isFalse(agyCacheRaw.includes(hostHome));
+
+        // Now place real Portable usage data inside Portable paths; only Portable data should count.
+        yield* Effect.promise(async () => {
+          await writeAntigravityStep(portableAntigravityDir);
+          await NodeFSP.mkdir(NodePath.dirname(portableCodexFile), { recursive: true });
+          await NodeFSP.writeFile(
+            portableCodexFile,
+            [
+              JSON.stringify({ type: "session_meta", payload: { id: "portable-codex-sess" } }),
+              JSON.stringify({ type: "turn_context", payload: { model: "gpt-6-astra" } }),
+              JSON.stringify({
+                type: "event_msg",
+                timestamp: "2026-08-01T10:00:00Z",
+                payload: {
+                  type: "token_count",
+                  info: { last_token_usage: { input_tokens: 10, output_tokens: 13 } },
+                },
+              }),
+            ].join("\n") + "\n",
+          );
+        });
+
+        const portableWithData = yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          return yield* service.readSummary(WINDOW);
+        }).pipe(Effect.scoped, Effect.provide(makePortableTestLayer(portableEnv)));
+
+        // 7 from Portable Antigravity + 13 from Portable Codex; host files remain ignored.
+        assert.strictEqual(totalOutputTokens(portableWithData), 20);
+        for (const source of portableWithData.sources) {
+          assert.isFalse(source.fingerprint.resolvedHomePath.includes(hostHome));
+        }
+
+        // Control check: non-portable mode against the same hostHome reads host data normally.
+        const normalMode = yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          return yield* service.readSummary(WINDOW);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(makePortableTestLayer({}, NodePath.join(root, "normal-t3-home"))),
+        );
+        // Host Claude (19) + Codex env (29) + Antigravity (7) + Pi (31) = 86 output tokens.
+        assert.isAtLeast(totalOutputTokens(normalMode), 86);
+        assert.isTrue(
+          normalMode.sources.some((source) =>
+            source.fingerprint.resolvedHomePath.includes(hostHome),
+          ),
         );
       }),
   );

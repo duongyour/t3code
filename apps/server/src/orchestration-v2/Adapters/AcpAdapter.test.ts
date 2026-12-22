@@ -4465,6 +4465,101 @@ describe("AcpAdapter", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("fails a continuation wake whose deferred outcome check reports usage_limit", () =>
+    Effect.gen(function* () {
+      let shouldFailContinuation = false;
+      const quota = {
+        class: "usage_limit",
+        message: "Individual quota reached.",
+        code: "RESOURCE_EXHAUSTED",
+        retryable: true,
+        resetAt: "2030-01-01T00:00:00.000Z",
+      } as const;
+      const usageSent = yield* Deferred.make<void>();
+      const releaseTurnPrompt = yield* Deferred.make<void>();
+      const promptCallbacks = yield* Queue.unbounded<void>();
+      const acpWake = yield* openAcpHarness({
+        continuation: true,
+        flavor: {
+          steersWithPrompt: () => true,
+          deferFinalizeForBackgroundWork: true,
+          enablePostSettleContinuation: true,
+          replyEndsWithUsageUpdate: true,
+          toolOutlivesPrompt: (tool) => tool.toolCallId === "tool-call-cont-quota",
+          postSettleCommandHold: {
+            timeout: "30 minutes",
+            isCommand: (tool) => tool.toolCallId === "tool-call-cont-quota",
+          },
+          unsettledReplyVerifyGrace: "10 seconds",
+          watchPromptOutcome: () =>
+            Effect.succeed((_result, opts) =>
+              Effect.succeed(
+                shouldFailContinuation
+                  ? { failure: quota, threadDisposition: "reusable" as const }
+                  : opts?.retired === true
+                    ? ("completed" as const)
+                    : undefined,
+              ),
+            ),
+        },
+        testHooks: {
+          afterPromptCallback: () => Queue.offer(promptCallbacks, undefined).pipe(Effect.asVoid),
+        },
+        runtime: (index) => ({
+          onPrompt:
+            index > 0
+              ? () => Effect.succeed(END_TURN)
+              : (_p, _promptOpts, ctrl) =>
+                  ctrl.emitSessionUpdate(u.msg("Working...")).pipe(
+                    Effect.andThen(
+                      ctrl.emitSessionUpdate(
+                        u.tc("tool-call-cont-quota", "bg command", "execute", "in_progress"),
+                      ),
+                    ),
+                    Effect.andThen(
+                      ctrl.emitSessionUpdate({
+                        sessionUpdate: "usage_update",
+                        used: 100,
+                        size: 1000,
+                      }),
+                    ),
+                    Effect.andThen(Deferred.succeed(usageSent, undefined)),
+                    Effect.andThen(Deferred.await(releaseTurnPrompt)),
+                    Effect.as(END_TURN),
+                  ),
+        }),
+      });
+      const base = yield* acpWake.thread.startTurn("start");
+      yield* Deferred.await(usageSent);
+      yield* TestClock.adjust("5 seconds");
+      yield* acpWake
+        .controller()
+        .emitSessionUpdate(u.tcu("tool-call-cont-quota", { status: "in_progress" }));
+      yield* TestClock.adjust("6 seconds");
+      assert.equal((yield* base.awaitTerminal()).status, "completed");
+
+      yield* acpWake
+        .controller()
+        .emitSessionUpdate(u.tc("tool-call-cont-quota", "bg command", "execute", "completed"));
+      assert.lengthOf(acpWake.offers, 1);
+      shouldFailContinuation = true;
+      yield* acpWake.offers[0]!.dispatchIfCurrent!(Effect.void);
+      const wake = yield* acpWake.thread.startTurn(
+        "Background task completed.",
+        acpWake.continuation,
+      );
+      yield* wake.awaitStarted();
+      yield* acpWake.controller().emitSessionUpdate(u.msg("⚠ Individual quota reached."));
+      // Settling the prior turn's open prompt clears replyOpen and triggers outcome verification in 3s.
+      yield* Deferred.succeed(releaseTurnPrompt, undefined);
+      yield* Queue.take(promptCallbacks);
+      yield* TestClock.adjust("3 seconds");
+      const terminal = yield* wake.awaitTerminal();
+      assert.equal(terminal.status, "failed");
+      assert.deepEqual(terminal.failure, quota);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   const monitorMutation = (ids: ReadonlyArray<string>) => (text: string) =>
     ids.flatMap((id) =>
       text.includes(`Monitor "${id}" ended`)

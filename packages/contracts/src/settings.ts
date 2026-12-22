@@ -567,7 +567,7 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   proactivePanelsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   showSkillsInSlashMenu: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  boringSidebarEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  boringSidebarEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   boringSidebarMultilineRows: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
@@ -603,7 +603,9 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   // When `sidebarRowLayout` last changed here or by an agent; only newer agent sets apply.
   sidebarRowLayoutSetAt: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  sidebarWorkingShelfEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  sidebarWorkingShelfEnabled: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   sidebarThreadGroupTint: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE)),
@@ -1474,6 +1476,50 @@ export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string 
   return JSON.stringify([approval.projectId, approval.instanceId, approval.server, approval.tool]);
 }
 
+export const AutoPlanPhase = Schema.Struct({
+  title: Schema.String,
+  status: Schema.Literals(["pending", "in_progress", "completed"]),
+});
+export type AutoPlanPhase = typeof AutoPlanPhase.Type;
+
+export const AutoPlanState = Schema.Struct({
+  goal: Schema.optionalKey(Schema.String),
+  phases: Schema.Array(AutoPlanPhase),
+  clearedNativeSignature: Schema.optionalKey(Schema.String),
+});
+export type AutoPlanState = typeof AutoPlanState.Type;
+
+export const PromptTemplate = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  content: Schema.String,
+});
+export type PromptTemplate = typeof PromptTemplate.Type;
+
+export const MIN_AUTO_TAB_DELAY_SECONDS = 0;
+export const MAX_AUTO_TAB_DELAY_SECONDS = 300;
+export const AutoTabDelaySeconds = Schema.Int.check(
+  Schema.isBetween({ minimum: MIN_AUTO_TAB_DELAY_SECONDS, maximum: MAX_AUTO_TAB_DELAY_SECONDS }),
+);
+
+export const ThreadIdentity = Schema.Struct({
+  role: TrimmedNonEmptyString,
+  tag: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ThreadIdentity = typeof ThreadIdentity.Type;
+
+export const AccountRotationGroup = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  name: TrimmedNonEmptyString,
+  instanceIds: Schema.Array(ProviderInstanceId),
+});
+export type AccountRotationGroup = typeof AccountRotationGroup.Type;
+
+export const AccountRotationThreadPreference = Schema.Struct({
+  enabled: Schema.Boolean,
+  groupId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+});
+export type AccountRotationThreadPreference = typeof AccountRotationThreadPreference.Type;
+
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1589,6 +1635,70 @@ export const ServerSettings = Schema.Struct({
   /** Optional allowlist of provider instances for account rotation. Empty means all enabled authenticated instances of the same driver. */
   accountRotationInstanceIds: Schema.Array(ProviderInstanceId).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Named pools of provider instances for account rotation. */
+  accountRotationGroups: Schema.Array(AccountRotationGroup).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Per-thread account rotation override keyed by thread id. */
+  accountRotationByThread: Schema.Record(Schema.String, AccountRotationThreadPreference).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread flag to notify the last calling thread when a turn finishes. */
+  notifySenderOnDoneByThread: Schema.Record(Schema.String, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread flag to disable spawning subagents via delegate_task. */
+  disableSubagentsByThread: Schema.Record(Schema.String, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread flag to enable Auto-plan orchestration mode. */
+  autoPlanByThread: Schema.Record(Schema.String, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread Auto-plan goal and phase checklist updated by MAIN. */
+  autoPlanStateByThread: Schema.Record(Schema.String, AutoPlanState).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Reusable multi-line prompt templates shown in the composer slash menu and templates card. */
+  promptTemplates: Schema.Array(PromptTemplate).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Per-thread flag to auto-submit Tab prompt suggestions when idle and workers are done. */
+  autoTabByThread: Schema.Record(Schema.String, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread delay in seconds before Auto Tab submits a prompt suggestion. */
+  autoTabDelaySecondsByThread: Schema.Record(Schema.String, AutoTabDelaySeconds).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread flag to run one read-only self-review when the plan completes before Auto Tab. */
+  reviewOnDoneByThread: Schema.Record(Schema.String, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread flag to enable the reply assistant ("Trợ lý"). */
+  assistantEnabledByThread: Schema.Record(Schema.String, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread flag for whether the assistant auto-sends replies instead of filling the draft. */
+  assistantAutoSendByThread: Schema.Record(Schema.String, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread provider/model selection used by the reply assistant. */
+  assistantModelSelectionByThread: Schema.Record(Schema.String, ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread rotation preference used by the reply assistant. */
+  assistantRotationByThread: Schema.Record(Schema.String, AccountRotationThreadPreference).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread custom instruction prompt for the reply assistant. */
+  assistantPromptByThread: Schema.Record(Schema.String, Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Per-thread identity role and optional tag (e.g. MAIN, Worker, Worker-1, Review). */
+  threadIdentityByThread: Schema.Record(Schema.String, ThreadIdentity).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
   snoozePresets: SnoozePresetSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SNOOZE_PRESETS)),
@@ -2388,6 +2498,46 @@ export const ServerSettingsPatch = Schema.Struct({
   snoozeLimitedThreads: Schema.optionalKey(Schema.Boolean),
   accountRotationEnabled: Schema.optionalKey(Schema.Boolean),
   accountRotationInstanceIds: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
+  accountRotationGroups: Schema.optionalKey(Schema.Array(AccountRotationGroup)),
+  accountRotationByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(AccountRotationThreadPreference)),
+  ),
+  notifySenderOnDoneByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean)),
+  ),
+  disableSubagentsByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean)),
+  ),
+  autoPlanByThread: Schema.optionalKey(Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean))),
+  autoPlanStateByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(AutoPlanState)),
+  ),
+  promptTemplates: Schema.optionalKey(Schema.Array(PromptTemplate)),
+  autoTabByThread: Schema.optionalKey(Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean))),
+  autoTabDelaySecondsByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(AutoTabDelaySeconds)),
+  ),
+  reviewOnDoneByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean)),
+  ),
+  assistantEnabledByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean)),
+  ),
+  assistantAutoSendByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean)),
+  ),
+  assistantModelSelectionByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(ModelSelection)),
+  ),
+  assistantRotationByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(AccountRotationThreadPreference)),
+  ),
+  assistantPromptByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(Schema.String)),
+  ),
+  threadIdentityByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(ThreadIdentity)),
+  ),
   snoozePresets: Schema.optionalKey(SnoozePresetSettings),
   hiddenThreadTags: Schema.optionalKey(Schema.Array(Schema.String)),
   hideTaggedThreads: Schema.optionalKey(Schema.Boolean),

@@ -1,4 +1,5 @@
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import { triggerCompletionNotify } from "./ThreadCompletionNotifier.ts";
 
 import type {
   OrchestrationV2ThreadLinkMetadata,
@@ -8407,6 +8408,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         run === undefined
           ? -1
           : projection.messages.findIndex((message) => message.id === run.userMessageId);
+      const sourceUserMessage =
+        sourceUserMessageIndex === -1 ? undefined : projection.messages[sourceUserMessageIndex];
+      const sourceUserMessageAtMs =
+        sourceUserMessage === undefined
+          ? null
+          : DateTime.toEpochMillis(sourceUserMessage.createdAt);
       const hasBlockingRun = projection.runs.some(
         (candidate) =>
           candidate.id !== targetRunId &&
@@ -8417,41 +8424,72 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const cancelledBeforeStartRunIds = new Set(
         projection.runs.filter(cancelledBeforeStart).map((candidate) => candidate.id),
       );
-      const hasNewerUserMessage =
-        run !== undefined &&
-        projection.messages.some((message, index) => {
-          if (message.role !== "user" || message.id === run.userMessageId) return false;
-          if (message.runId === run.id) {
-            return (
-              run.completedAt !== null &&
-              DateTime.toEpochMillis(message.createdAt) >= DateTime.toEpochMillis(run.completedAt)
-            );
-          }
-          if (message.runId !== null && cancelledBeforeStartRunIds.has(message.runId)) {
-            return DateTime.toEpochMillis(message.createdAt) > runBoundaryMs;
-          }
-          if (sourceUserMessageIndex !== -1) {
-            return index > sourceUserMessageIndex;
-          }
-          return DateTime.toEpochMillis(message.createdAt) >= runBoundaryMs;
+      const newerUserMessage =
+        run === undefined
+          ? undefined
+          : projection.messages.find((message, index) => {
+              if (message.role !== "user" || message.id === run.userMessageId) return false;
+              const messageAtMs = DateTime.toEpochMillis(message.createdAt);
+              if (message.runId === run.id) {
+                return (
+                  run.completedAt !== null && messageAtMs >= DateTime.toEpochMillis(run.completedAt)
+                );
+              }
+              if (message.runId !== null && cancelledBeforeStartRunIds.has(message.runId)) {
+                return messageAtMs > runBoundaryMs;
+              }
+              if (sourceUserMessageAtMs !== null) {
+                if (messageAtMs > sourceUserMessageAtMs) return true;
+                return (
+                  messageAtMs === sourceUserMessageAtMs &&
+                  sourceUserMessageIndex !== -1 &&
+                  index > sourceUserMessageIndex
+                );
+              }
+              return messageAtMs >= runBoundaryMs;
+            });
+      const hasNewerUserMessage = newerUserMessage !== undefined;
+      const shellLastErrorClass = threadShellFromProjection(projection).lastErrorClass;
+      const hasPendingRuntimeRequest = projection.runtimeRequests.some(
+        (request) => request.status === "pending",
+      );
+      const isSnoozed =
+        projection.thread.snoozedUntil != null &&
+        DateTime.toEpochMillis(projection.thread.snoozedUntil) > nowMs;
+      const guardReasons = {
+        notStartImmediately: command.dispatchMode.type !== "start_immediately",
+        missingRun: run === undefined,
+        notLatestExecuted: latestExecuted?.id !== targetRunId,
+        runNotFailed: run?.status !== "failed",
+        failureNotUsageLimit: failure?.class !== "usage_limit",
+        shellNotUsageLimit: shellLastErrorClass !== "usage_limit",
+        hasBlockingRun,
+        hasNewerUserMessage,
+        archived: projection.thread.archivedAt !== null,
+        deleted: projection.thread.deletedAt !== null,
+        settled: projection.thread.settledOverride === "settled",
+        hasPendingRuntimeRequest,
+        isSnoozed,
+      };
+      const blockedBeforeStopCheck = Object.values(guardReasons).some(Boolean);
+      const stopReached = blockedBeforeStopCheck
+        ? false
+        : yield* stopReachedRun(command, command.threadId, targetRunId);
+      if (blockedBeforeStopCheck || stopReached) {
+        yield* Effect.logWarning("account rotation dispatch rejected by guard", {
+          threadId: command.threadId,
+          commandId: command.commandId,
+          targetRunId,
+          latestExecutedRunId: latestExecuted?.id ?? null,
+          runStatus: run?.status ?? null,
+          failureClass: failure?.class ?? null,
+          shellLastErrorClass,
+          stopReached,
+          newerUserMessageId: newerUserMessage?.id ?? null,
+          newerUserMessageAt: newerUserMessage?.createdAt ?? null,
+          sourceUserMessageAtMs,
+          ...guardReasons,
         });
-      if (
-        command.dispatchMode.type !== "start_immediately" ||
-        run === undefined ||
-        latestExecuted?.id !== targetRunId ||
-        run.status !== "failed" ||
-        failure?.class !== "usage_limit" ||
-        threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
-        hasBlockingRun ||
-        hasNewerUserMessage ||
-        projection.thread.archivedAt !== null ||
-        projection.thread.deletedAt !== null ||
-        projection.thread.settledOverride === "settled" ||
-        projection.runtimeRequests.some((request) => request.status === "pending") ||
-        (projection.thread.snoozedUntil != null &&
-          DateTime.toEpochMillis(projection.thread.snoozedUntil) > nowMs) ||
-        (yield* stopReachedRun(command, command.threadId, targetRunId))
-      ) {
         // Preserve the current row so stale or superseded automatic rotations receive an
         // accepted receipt without starting duplicate work or overwriting user actions.
         yield* emit(
@@ -19186,6 +19224,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         receiptThreadId: committed.receipt.threadId,
         commandThreadId: commandThreadId(command),
+      });
+    }
+    // Settle completion-notify batches for any run that reached a terminal state (including
+    // queued-run.cancel, thread.stop, and pre-turn workspace failures without provider turns).
+    const committedNowMs = DateTime.toEpochMillis(acceptedAt);
+    for (const { event } of committed.storedEvents) {
+      if (event.type !== "run.updated") continue;
+      const runStatus = event.payload.status;
+      if (
+        runStatus !== "completed" &&
+        runStatus !== "failed" &&
+        runStatus !== "interrupted" &&
+        runStatus !== "cancelled"
+      ) {
+        continue;
+      }
+      triggerCompletionNotify({
+        targetThreadId: event.threadId,
+        runId: event.payload.id,
+        status: runStatus,
+        finalMessage: null,
+        nowMs: committedNowMs,
       });
     }
     // No run update follows a Stop that reaches a failed restart continuation before its retry.

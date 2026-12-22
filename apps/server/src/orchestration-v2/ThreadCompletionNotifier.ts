@@ -1,0 +1,670 @@
+import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+
+export type CompletionTerminalStatus = "completed" | "failed" | "interrupted" | "cancelled";
+
+export interface CompletionNotifyEntry {
+  readonly targetThreadId: ThreadId;
+  targetTitle: string;
+  readonly expectedRunId: RunId | null;
+  forcedByCaller: boolean;
+  done: boolean;
+  status: CompletionTerminalStatus;
+  finalMessage: string | null;
+  bufferedMessages: string[];
+}
+
+export interface CompletionNotifyBatch {
+  readonly batchId: string;
+  readonly batchKey: string;
+  readonly senderThreadId: ThreadId;
+  readonly senderProjectId: ProjectId;
+  readonly createdAtMs: number;
+  readonly entries: Map<string, CompletionNotifyEntry>;
+}
+
+export interface ReadyCompletionNotification {
+  readonly batchKey: string;
+  readonly batchId: string;
+  readonly senderThreadId: ThreadId;
+  readonly senderProjectId: ProjectId;
+  readonly reports: ReadonlyArray<{
+    readonly targetThreadId: ThreadId;
+    readonly targetTitle: string;
+    readonly expectedRunId: RunId | null;
+    readonly status: CompletionTerminalStatus;
+    readonly forcedByCaller: boolean;
+    readonly finalMessage: string | null;
+  }>;
+}
+
+export interface PersistedCompletionNotifyBatch {
+  readonly batchId: string;
+  readonly batchKey: string;
+  readonly senderThreadId: ThreadId;
+  readonly senderProjectId: ProjectId;
+  readonly createdAtMs: number;
+  readonly entries: ReadonlyArray<CompletionNotifyEntry>;
+}
+
+export interface CompletionNotifyPersistence {
+  readonly upsert: (batch: PersistedCompletionNotifyBatch, updatedAtMs: number) => void;
+  readonly remove: (batchId: string) => void;
+}
+
+const entryKeyFor = (targetThreadId: ThreadId, expectedRunId: RunId | null | undefined): string =>
+  `${targetThreadId}\0${expectedRunId ?? "*"}`;
+
+const findEntryForRun = (
+  batch: CompletionNotifyBatch,
+  targetThreadId: ThreadId,
+  runId: RunId | null | undefined,
+): { readonly key: string; readonly entry: CompletionNotifyEntry } | null => {
+  if (runId !== undefined && runId !== null) {
+    const exactKey = entryKeyFor(targetThreadId, runId);
+    const exact = batch.entries.get(exactKey);
+    if (exact !== undefined) return { key: exactKey, entry: exact };
+  }
+  const wildcardKey = entryKeyFor(targetThreadId, null);
+  const wildcard = batch.entries.get(wildcardKey);
+  if (wildcard !== undefined) return { key: wildcardKey, entry: wildcard };
+  for (const [key, entry] of batch.entries) {
+    if (entry.targetThreadId !== targetThreadId) continue;
+    if (entry.expectedRunId === null || (runId !== undefined && runId === entry.expectedRunId)) {
+      return { key, entry };
+    }
+  }
+  return null;
+};
+
+const batchHasPendingTarget = (batch: CompletionNotifyBatch, targetThreadId: ThreadId): boolean => {
+  for (const entry of batch.entries.values()) {
+    if (entry.targetThreadId === targetThreadId && !entry.done) return true;
+  }
+  return false;
+};
+
+const BATCH_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_REPORT_BODY_CHARS = 4_000;
+const MAX_MERGED_QUEUED_REPORT_CHARS = 24_000;
+
+const batches = new Map<string, CompletionNotifyBatch>();
+const targetToBatchKeys = new Map<ThreadId, Set<string>>();
+let batchSequence = 0;
+let registeredPersistence: CompletionNotifyPersistence | null = null;
+
+function addTargetBatchKey(targetThreadId: ThreadId, batchKey: string): void {
+  let keys = targetToBatchKeys.get(targetThreadId);
+  if (keys === undefined) {
+    keys = new Set();
+    targetToBatchKeys.set(targetThreadId, keys);
+  }
+  keys.add(batchKey);
+}
+
+function removeTargetBatchKey(targetThreadId: ThreadId, batchKey: string): void {
+  const keys = targetToBatchKeys.get(targetThreadId);
+  if (keys === undefined) return;
+  keys.delete(batchKey);
+  if (keys.size === 0) {
+    targetToBatchKeys.delete(targetThreadId);
+  }
+}
+
+function serializeBatch(batch: CompletionNotifyBatch): PersistedCompletionNotifyBatch {
+  return {
+    batchId: batch.batchId,
+    batchKey: batch.batchKey,
+    senderThreadId: batch.senderThreadId,
+    senderProjectId: batch.senderProjectId,
+    createdAtMs: batch.createdAtMs,
+    entries: Array.from(batch.entries.values(), (entry) => ({
+      targetThreadId: entry.targetThreadId,
+      targetTitle: entry.targetTitle,
+      expectedRunId: entry.expectedRunId,
+      forcedByCaller: entry.forcedByCaller,
+      done: entry.done,
+      status: entry.status,
+      finalMessage: entry.finalMessage,
+      bufferedMessages: [...entry.bufferedMessages],
+    })),
+  };
+}
+
+function persistBatchUpsert(batch: CompletionNotifyBatch, updatedAtMs: number): void {
+  if (registeredPersistence === null) return;
+  try {
+    registeredPersistence.upsert(serializeBatch(batch), updatedAtMs);
+  } catch {
+    // Ignore persistence failures so turn completion is never blocked.
+  }
+}
+
+function persistBatchRemove(batchId: string): void {
+  if (registeredPersistence === null) return;
+  try {
+    registeredPersistence.remove(batchId);
+  } catch {
+    // Ignore persistence failures so turn completion is never blocked.
+  }
+}
+
+export function setCompletionNotificationPersistence(
+  persistence: CompletionNotifyPersistence | null,
+): void {
+  registeredPersistence = persistence;
+}
+
+export function restoreCompletionNotifyBatches(
+  persistedBatches: ReadonlyArray<PersistedCompletionNotifyBatch>,
+  nowMs: number,
+): ReadonlyArray<CompletionNotifyBatch> {
+  const restored: CompletionNotifyBatch[] = [];
+  for (const raw of persistedBatches) {
+    if (nowMs > 0 && raw.createdAtMs > 0 && nowMs - raw.createdAtMs >= BATCH_TTL_MS) {
+      persistBatchRemove(raw.batchId);
+      continue;
+    }
+    if (raw.entries.length === 0) {
+      persistBatchRemove(raw.batchId);
+      continue;
+    }
+    const seqMatch = /:(\d+):[^:]+$/.exec(raw.batchId);
+    if (seqMatch !== null) {
+      const parsedSeq = Number(seqMatch[1]);
+      if (Number.isFinite(parsedSeq) && parsedSeq > batchSequence) {
+        batchSequence = parsedSeq;
+      }
+    }
+    const entries = new Map<string, CompletionNotifyEntry>();
+    for (const entry of raw.entries) {
+      entries.set(entryKeyFor(entry.targetThreadId, entry.expectedRunId), {
+        targetThreadId: entry.targetThreadId,
+        targetTitle: entry.targetTitle,
+        expectedRunId: entry.expectedRunId,
+        forcedByCaller: entry.forcedByCaller === true,
+        done: entry.done === true,
+        status: entry.status,
+        finalMessage: entry.finalMessage,
+        bufferedMessages: [...entry.bufferedMessages],
+      });
+    }
+    const batch: CompletionNotifyBatch = {
+      batchId: raw.batchId,
+      batchKey: raw.batchKey,
+      senderThreadId: raw.senderThreadId,
+      senderProjectId: raw.senderProjectId,
+      createdAtMs: raw.createdAtMs,
+      entries,
+    };
+    batches.set(batch.batchKey, batch);
+    for (const entry of batch.entries.values()) {
+      if (!entry.done) {
+        addTargetBatchKey(entry.targetThreadId, batch.batchKey);
+      }
+    }
+    const ready = finalizeBatchIfReady(batch, batch.createdAtMs);
+    if (ready !== null) {
+      dispatchNotification(ready);
+      continue;
+    }
+    restored.push(batch);
+  }
+  return restored;
+}
+
+function evictExpiredBatches(nowMs: number): void {
+  for (const [batchKey, batch] of batches) {
+    if (nowMs - batch.createdAtMs < BATCH_TTL_MS) continue;
+    for (const entry of batch.entries.values()) {
+      removeTargetBatchKey(entry.targetThreadId, batchKey);
+    }
+    batches.delete(batchKey);
+    persistBatchRemove(batch.batchId);
+  }
+}
+
+function finalizeBatchIfReady(
+  batch: CompletionNotifyBatch,
+  updatedAtMs = batch.createdAtMs,
+): ReadyCompletionNotification | null {
+  for (const item of batch.entries.values()) {
+    if (!item.done) return null;
+  }
+  batches.delete(batch.batchKey);
+  // Keep persisted until the dispatcher confirms delivery so restarts replay undelivered batches.
+  persistBatchUpsert(batch, updatedAtMs);
+  return {
+    batchKey: batch.batchKey,
+    batchId: batch.batchId,
+    senderThreadId: batch.senderThreadId,
+    senderProjectId: batch.senderProjectId,
+    reports: Array.from(batch.entries.values(), (item) => ({
+      targetThreadId: item.targetThreadId,
+      targetTitle: item.targetTitle,
+      expectedRunId: item.expectedRunId,
+      status: item.status,
+      forcedByCaller: item.forcedByCaller,
+      finalMessage:
+        item.bufferedMessages.length > 0 ? item.bufferedMessages.join("\n\n") : item.finalMessage,
+    })),
+  };
+}
+
+export function markBatchDelivered(batchId: string): void {
+  persistBatchRemove(batchId);
+}
+
+function dispatchNotification(ready: ReadyCompletionNotification): void {
+  if (registeredDispatcher === null) return;
+  try {
+    void registeredDispatcher(ready);
+  } catch {
+    // Ignore dispatcher failures so turn completion is never blocked.
+  }
+}
+
+function sanitizeTitleForMarkdown(title: string): string {
+  return title
+    .replace(/[\r\n]+/g, " ")
+    .replace(/([\\`*_[\]<>#])/g, "\\$1")
+    .trim();
+}
+
+function truncateReportBody(body: string): string {
+  if (body.length <= MAX_REPORT_BODY_CHARS) return body;
+  return `${body.slice(0, MAX_REPORT_BODY_CHARS)}\n… (truncated)`;
+}
+
+export function registerCompletionNotify(input: {
+  readonly batchKey: string;
+  readonly senderThreadId: ThreadId;
+  readonly senderProjectId: ProjectId;
+  readonly targetThreadId: ThreadId;
+  readonly targetTitle: string;
+  readonly expectedRunId?: RunId | null;
+  readonly forcedByCaller?: boolean;
+  readonly preserveExistingBatchIfSameRun?: boolean;
+  readonly nowMs?: number;
+  readonly nonce?: string;
+}): void {
+  if (input.senderThreadId === input.targetThreadId) return;
+  const nowMs = input.nowMs ?? 0;
+  if (nowMs > 0) evictExpiredBatches(nowMs);
+  const existingBatchKeys = targetToBatchKeys.get(input.targetThreadId);
+  const flushedPrevious: ReadyCompletionNotification[] = [];
+  if (existingBatchKeys !== undefined) {
+    for (const previousBatchKey of Array.from(existingBatchKeys)) {
+      if (previousBatchKey === input.batchKey) continue;
+      const previousBatch = batches.get(previousBatchKey);
+      if (previousBatch === undefined) {
+        removeTargetBatchKey(input.targetThreadId, previousBatchKey);
+        continue;
+      }
+      // Never let a different sender (e.g. AUDIT/HELIUM) steal a worker from another sender's batch.
+      if (previousBatch.senderThreadId !== input.senderThreadId) continue;
+      const matched = findEntryForRun(previousBatch, input.targetThreadId, input.expectedRunId);
+      if (matched === null) continue;
+      const { key: matchedKey, entry: existingEntry } = matched;
+      if (
+        input.preserveExistingBatchIfSameRun === true &&
+        !existingEntry.done &&
+        existingEntry.expectedRunId !== null &&
+        input.expectedRunId === existingEntry.expectedRunId
+      ) {
+        existingEntry.targetTitle = input.targetTitle;
+        existingEntry.forcedByCaller =
+          existingEntry.forcedByCaller || input.forcedByCaller === true;
+        persistBatchUpsert(previousBatch, nowMs);
+        return;
+      }
+      // Only move an existing entry when it tracks the same run (or an untyped run).
+      if (
+        existingEntry.expectedRunId !== null &&
+        input.expectedRunId !== undefined &&
+        input.expectedRunId !== null &&
+        existingEntry.expectedRunId !== input.expectedRunId
+      ) {
+        continue;
+      }
+      previousBatch.entries.delete(matchedKey);
+      if (!batchHasPendingTarget(previousBatch, input.targetThreadId)) {
+        removeTargetBatchKey(input.targetThreadId, previousBatchKey);
+      }
+      if (previousBatch.entries.size === 0) {
+        batches.delete(previousBatchKey);
+        persistBatchRemove(previousBatch.batchId);
+      } else {
+        const flushed = finalizeBatchIfReady(previousBatch, nowMs);
+        if (flushed !== null) {
+          flushedPrevious.push(flushed);
+        } else {
+          persistBatchUpsert(previousBatch, nowMs);
+        }
+      }
+    }
+  }
+  let batch = batches.get(input.batchKey);
+  if (batch === undefined) {
+    batchSequence += 1;
+    const nonce = input.nonce ?? nowMs.toString(36);
+    batch = {
+      batchId: `${input.batchKey}:${batchSequence}:${nonce}`,
+      batchKey: input.batchKey,
+      senderThreadId: input.senderThreadId,
+      senderProjectId: input.senderProjectId,
+      createdAtMs: nowMs,
+      entries: new Map(),
+    };
+    batches.set(input.batchKey, batch);
+  }
+  const targetEntryKey = entryKeyFor(input.targetThreadId, input.expectedRunId ?? null);
+  const existing = batch.entries.get(targetEntryKey);
+  if (
+    existing !== undefined &&
+    !existing.done &&
+    existing.expectedRunId !== null &&
+    input.expectedRunId === existing.expectedRunId
+  ) {
+    existing.targetTitle = input.targetTitle;
+    existing.forcedByCaller = existing.forcedByCaller || input.forcedByCaller === true;
+    addTargetBatchKey(input.targetThreadId, input.batchKey);
+    persistBatchUpsert(batch, nowMs);
+  } else {
+    batch.entries.set(targetEntryKey, {
+      targetThreadId: input.targetThreadId,
+      targetTitle: input.targetTitle,
+      expectedRunId: input.expectedRunId ?? null,
+      forcedByCaller: input.forcedByCaller === true,
+      done: false,
+      status: "completed",
+      finalMessage: null,
+      bufferedMessages: [],
+    });
+    addTargetBatchKey(input.targetThreadId, input.batchKey);
+    persistBatchUpsert(batch, nowMs);
+  }
+  for (const flushed of flushedPrevious) {
+    dispatchNotification(flushed);
+  }
+}
+
+export function unregisterCompletionNotify(input: {
+  readonly senderThreadId: ThreadId;
+  readonly targetThreadId: ThreadId;
+  readonly expectedRunId?: RunId | null;
+  readonly nowMs?: number;
+}): boolean {
+  const nowMs = input.nowMs ?? 0;
+  if (nowMs > 0) evictExpiredBatches(nowMs);
+  const existingBatchKeys = targetToBatchKeys.get(input.targetThreadId);
+  if (existingBatchKeys === undefined) return false;
+  let removed = false;
+  const flushedList: ReadyCompletionNotification[] = [];
+  for (const batchKey of Array.from(existingBatchKeys)) {
+    const batch = batches.get(batchKey);
+    if (batch === undefined) {
+      removeTargetBatchKey(input.targetThreadId, batchKey);
+      continue;
+    }
+    if (batch.senderThreadId !== input.senderThreadId) continue;
+    const matched = findEntryForRun(batch, input.targetThreadId, input.expectedRunId);
+    if (matched === null || matched.entry.done) continue;
+    const { key: matchedKey, entry } = matched;
+    if (
+      input.expectedRunId !== undefined &&
+      input.expectedRunId !== null &&
+      entry.expectedRunId !== null &&
+      entry.expectedRunId !== input.expectedRunId
+    ) {
+      continue;
+    }
+    removed = true;
+    batch.entries.delete(matchedKey);
+    if (!batchHasPendingTarget(batch, input.targetThreadId)) {
+      removeTargetBatchKey(input.targetThreadId, batchKey);
+    }
+    if (batch.entries.size === 0) {
+      batches.delete(batchKey);
+      persistBatchRemove(batch.batchId);
+    } else {
+      const flushed = finalizeBatchIfReady(batch, nowMs);
+      if (flushed !== null) {
+        flushedList.push(flushed);
+      } else {
+        persistBatchUpsert(batch, nowMs);
+      }
+    }
+  }
+  for (const flushed of flushedList) {
+    dispatchNotification(flushed);
+  }
+  return removed;
+}
+
+export function recordBufferedBatchReport(input: {
+  readonly targetThreadId: ThreadId;
+  readonly senderThreadId: ThreadId;
+  readonly activeRunId?: RunId | null;
+  readonly message: string;
+  readonly allowWhenUnchecked?: boolean;
+  readonly nowMs?: number;
+}): boolean {
+  if (input.nowMs !== undefined) evictExpiredBatches(input.nowMs);
+  const batchKeys = targetToBatchKeys.get(input.targetThreadId);
+  if (batchKeys === undefined) return false;
+  for (const batchKey of batchKeys) {
+    const batch = batches.get(batchKey);
+    if (batch === undefined || batch.senderThreadId !== input.senderThreadId) continue;
+    const matched = findEntryForRun(batch, input.targetThreadId, input.activeRunId);
+    if (matched === null || matched.entry.done) continue;
+    const { entry } = matched;
+    if (
+      entry.expectedRunId !== null &&
+      input.activeRunId !== undefined &&
+      input.activeRunId !== entry.expectedRunId
+    ) {
+      continue;
+    }
+    if (!entry.forcedByCaller && input.allowWhenUnchecked === false) continue;
+    const trimmed = input.message.trim();
+    if (trimmed.length > 0 && entry.bufferedMessages.at(-1) !== trimmed) {
+      entry.bufferedMessages.push(trimmed);
+      persistBatchUpsert(batch, input.nowMs ?? batch.createdAtMs);
+    }
+    return true;
+  }
+  return false;
+}
+
+function markTargetCompletedAll(input: {
+  readonly targetThreadId: ThreadId;
+  readonly finalMessage: string | null;
+  readonly runId?: RunId | null;
+  readonly status?: CompletionTerminalStatus;
+  readonly nowMs?: number;
+}): ReadonlyArray<ReadyCompletionNotification> {
+  if (input.nowMs !== undefined) evictExpiredBatches(input.nowMs);
+  const batchKeys = targetToBatchKeys.get(input.targetThreadId);
+  if (batchKeys === undefined) return [];
+  const readyNotifications: ReadyCompletionNotification[] = [];
+  for (const batchKey of Array.from(batchKeys)) {
+    const batch = batches.get(batchKey);
+    if (batch === undefined) {
+      removeTargetBatchKey(input.targetThreadId, batchKey);
+      continue;
+    }
+    const matched = findEntryForRun(batch, input.targetThreadId, input.runId);
+    if (matched === null) {
+      if (!batchHasPendingTarget(batch, input.targetThreadId)) {
+        removeTargetBatchKey(input.targetThreadId, batchKey);
+      }
+      continue;
+    }
+    const { entry } = matched;
+    if (entry.done) continue;
+    if (entry.expectedRunId !== null && input.runId !== entry.expectedRunId) {
+      continue;
+    }
+    entry.done = true;
+    if (!batchHasPendingTarget(batch, input.targetThreadId)) {
+      removeTargetBatchKey(input.targetThreadId, batchKey);
+    }
+    if (input.status !== undefined) {
+      entry.status = input.status;
+    }
+    if (input.finalMessage !== null && input.finalMessage.trim().length > 0) {
+      entry.finalMessage = input.finalMessage;
+    }
+    const ready = finalizeBatchIfReady(batch, input.nowMs ?? batch.createdAtMs);
+    if (ready !== null) {
+      readyNotifications.push(ready);
+    } else {
+      persistBatchUpsert(batch, input.nowMs ?? batch.createdAtMs);
+    }
+  }
+  return readyNotifications;
+}
+
+export function markTargetCompleted(input: {
+  readonly targetThreadId: ThreadId;
+  readonly finalMessage: string | null;
+  readonly runId?: RunId | null;
+  readonly status?: CompletionTerminalStatus;
+  readonly nowMs?: number;
+}): ReadyCompletionNotification | null {
+  return markTargetCompletedAll(input)[0] ?? null;
+}
+
+export type CompletionNotificationDispatcher = (
+  notification: ReadyCompletionNotification,
+) => Promise<void> | void;
+
+let registeredDispatcher: CompletionNotificationDispatcher | null = null;
+
+export function setCompletionNotificationDispatcher(
+  dispatcher: CompletionNotificationDispatcher | null,
+): void {
+  registeredDispatcher = dispatcher;
+}
+
+export function triggerCompletionNotify(input: {
+  readonly targetThreadId: ThreadId;
+  readonly finalMessage: string | null;
+  readonly runId?: RunId | null;
+  readonly status?: CompletionTerminalStatus;
+  readonly nowMs?: number;
+}): void {
+  if (registeredDispatcher === null) return;
+  for (const ready of markTargetCompletedAll(input)) {
+    dispatchNotification(ready);
+  }
+}
+
+export function composeAssistantRunReport(
+  items: ReadonlyArray<{
+    readonly text: string;
+    readonly phase?: "commentary" | "partial_answer" | "final_answer" | undefined;
+  }>,
+): string | null {
+  const nonEmpty = items
+    .map((item) => ({ text: item.text.trim(), phase: item.phase }))
+    .filter((item) => item.text.length > 0);
+  if (nonEmpty.length === 0) return null;
+  const substantive = nonEmpty.filter((item) => item.phase !== "commentary");
+  const candidates = substantive.length > 0 ? substantive : [nonEmpty[nonEmpty.length - 1]!];
+  const deduped: string[] = [];
+  for (const item of candidates) {
+    if (deduped.at(-1) !== item.text) {
+      deduped.push(item.text);
+    }
+  }
+  if (deduped.length === 1) return deduped[0]!;
+  const separator = "\n\n---\n\n";
+  const joined = deduped.join(separator);
+  if (joined.length <= MAX_REPORT_BODY_CHARS) return joined;
+  const last = deduped[deduped.length - 1]!;
+  if (last.length >= MAX_REPORT_BODY_CHARS) {
+    return last;
+  }
+  const remaining = MAX_REPORT_BODY_CHARS - last.length - separator.length;
+  if (remaining <= 0) return last;
+  const earlierJoined = deduped.slice(0, -1).join(separator);
+  if (earlierJoined.length <= remaining) {
+    return `${earlierJoined}${separator}${last}`;
+  }
+  const clippedEarlier =
+    remaining > 20 ? `${earlierJoined.slice(0, remaining - 14).trimEnd()}\n… (truncated)` : "";
+  return clippedEarlier.length > 0 ? `${clippedEarlier}${separator}${last}` : last;
+}
+
+function formatStatusLabel(status: CompletionTerminalStatus): string {
+  switch (status) {
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "interrupted":
+      return "interrupted";
+    case "cancelled":
+      return "cancelled";
+  }
+}
+
+export function formatCompletionNotificationMessage(
+  reports: ReadyCompletionNotification["reports"],
+): string {
+  const safeTitle = (title: string) => sanitizeTitleForMarkdown(title);
+  const allCompleted = reports.every((report) => report.status === "completed");
+  const header =
+    reports.length === 1
+      ? `@${safeTitle(reports[0]!.targetTitle)} (${formatStatusLabel(reports[0]!.status)}):`
+      : allCompleted
+        ? `Threads completed (${reports.map((r) => `@${safeTitle(r.targetTitle)}`).join(", ")}):`
+        : `Threads finished (${reports.map((r) => `@${safeTitle(r.targetTitle)} [${formatStatusLabel(r.status)}]`).join(", ")}):`;
+  const sections = reports.map((report) => {
+    const body = report.finalMessage?.trim();
+    const heading = `### ${safeTitle(report.targetTitle)} (\`${report.targetThreadId}\`, ${formatStatusLabel(report.status)})`;
+    return body ? `${heading}\n${truncateReportBody(body)}` : `${heading}\n(No final message)`;
+  });
+  return `${header}\n\n${sections.join("\n\n")}`;
+}
+
+export function mergeCompletionNotificationMessages(
+  existingMessage: string,
+  newReports: ReadyCompletionNotification["reports"],
+): string | null {
+  const trimmedExisting = existingMessage.trim();
+  const separatorIndex = trimmedExisting.indexOf("\n\n");
+  if (separatorIndex === -1) return null;
+  const existingBody = trimmedExisting.slice(separatorIndex + 2).trim();
+  const headingPattern = /^### (.+) \(`[^`]+`, (completed|failed|interrupted|cancelled)\)$/gm;
+  const summaries: Array<{
+    readonly title: string;
+    readonly status: CompletionTerminalStatus;
+  }> = [];
+  for (const match of existingBody.matchAll(headingPattern)) {
+    summaries.push({
+      title: match[1]!,
+      status: match[2] as CompletionTerminalStatus,
+    });
+  }
+  if (summaries.length === 0) return null;
+  for (const report of newReports) {
+    summaries.push({
+      title: sanitizeTitleForMarkdown(report.targetTitle),
+      status: report.status,
+    });
+  }
+  const allCompleted = summaries.every((item) => item.status === "completed");
+  const header = allCompleted
+    ? `Threads completed (${summaries.map((item) => `@${item.title}`).join(", ")}):`
+    : `Threads finished (${summaries.map((item) => `@${item.title} [${formatStatusLabel(item.status)}]`).join(", ")}):`;
+  const newSections = newReports.map((report) => {
+    const body = report.finalMessage?.trim();
+    const heading = `### ${sanitizeTitleForMarkdown(report.targetTitle)} (\`${report.targetThreadId}\`, ${formatStatusLabel(report.status)})`;
+    return body ? `${heading}\n${truncateReportBody(body)}` : `${heading}\n(No final message)`;
+  });
+  const merged = `${header}\n\n${existingBody}\n\n${newSections.join("\n\n")}`;
+  if (merged.length > MAX_MERGED_QUEUED_REPORT_CHARS) return null;
+  return merged;
+}

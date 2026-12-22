@@ -9,7 +9,7 @@ import { scoreProviderSkill } from "../../providerSkillSearch";
 
 type SlashSearchItem = Extract<
   ComposerCommandItem,
-  { type: "slash-command" | "provider-slash-command" | "skill" }
+  { type: "slash-command" | "provider-slash-command" | "skill" | "prompt-template" }
 >;
 
 /** Provider commands, `/side`, `/btw` and `/clear` work only at the message start. */
@@ -23,6 +23,7 @@ export function slashCommandItemsForPromptPosition(
   return items.filter(
     (item) =>
       item.type === "skill" ||
+      item.type === "prompt-template" ||
       (item.type === "slash-command" &&
         item.command !== "side" &&
         item.command !== "btw" &&
@@ -41,6 +42,32 @@ function scoreSlashCommandItem(item: SlashSearchItem, query: string): number | n
       return skillScore;
     }
     return "skill".startsWith(query) ? Number.MAX_SAFE_INTEGER : null;
+  }
+
+  if (item.type === "prompt-template") {
+    const content = item.content.normalize("NFC").toLowerCase();
+    const firstLine = item.label.normalize("NFC").toLowerCase();
+    const templateQuery = query.normalize("NFC");
+    const scores = [
+      scoreQueryMatch({
+        value: firstLine,
+        query: templateQuery,
+        exactBase: 40,
+        prefixBase: 42,
+        boundaryBase: 44,
+        includesBase: 46,
+        fuzzyBase: 140,
+      }),
+      scoreQueryMatch({
+        value: content,
+        query: templateQuery,
+        exactBase: 50,
+        prefixBase: 52,
+        boundaryBase: 54,
+        includesBase: 56,
+      }),
+    ].filter((score): score is number => score !== null);
+    return scores.length === 0 ? null : Math.min(...scores);
   }
 
   const primaryValue =
@@ -109,7 +136,9 @@ export function searchSlashCommandItems(
             ? `0\u0000${item.command}`
             : item.type === "provider-slash-command"
               ? `1\u0000${item.command.name}\u0000${item.provider}`
-              : `2\u0000${item.skill.name}\u0000${item.provider}`,
+              : item.type === "skill"
+                ? `2\u0000${item.skill.name}\u0000${item.provider}`
+                : `3\u0000${item.id}`,
       },
       Number.POSITIVE_INFINITY,
     );

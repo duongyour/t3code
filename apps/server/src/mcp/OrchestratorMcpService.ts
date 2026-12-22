@@ -1,4 +1,20 @@
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import {
+  type CompletionNotifyEntry,
+  type CompletionTerminalStatus,
+  composeAssistantRunReport,
+  formatCompletionNotificationMessage,
+  markBatchDelivered,
+  mergeCompletionNotificationMessages,
+  type PersistedCompletionNotifyBatch,
+  recordBufferedBatchReport,
+  registerCompletionNotify,
+  restoreCompletionNotifyBatches,
+  setCompletionNotificationDispatcher,
+  setCompletionNotificationPersistence,
+  triggerCompletionNotify,
+  unregisterCompletionNotify,
+} from "../orchestration-v2/ThreadCompletionNotifier.ts";
 
 import {
   CommandId,
@@ -98,6 +114,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -123,6 +140,7 @@ import {
   delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
@@ -1116,7 +1134,15 @@ function listItemFromShell(
   scope: McpInvocationScope,
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
+  identitySettings?: {
+    readonly threadIdentityByThread: Readonly<
+      Record<string, { readonly role: string; readonly tag?: string | undefined }>
+    >;
+    readonly disableSubagentsByThread: Readonly<Record<string, boolean>>;
+  } | null,
 ): OrchestratorMcpThreadListItem {
+  const identity = identitySettings?.threadIdentityByThread[shell.id];
+  const subagentsDisabled = identitySettings?.disableSubagentsByThread[shell.id];
   return {
     threadId: shell.id,
     projectId: shell.projectId,
@@ -1136,6 +1162,8 @@ function listItemFromShell(
     ...threadSnooze(shell, nowMs),
     pinned: shell.pinnedAt != null,
     ...(scope.threadGroups === true && shell.group ? { group: shell.group } : {}),
+    ...(identity ? { identity } : {}),
+    ...(subagentsDisabled !== undefined ? { subagentsDisabled } : {}),
     ...threadBackgroundWork(shell),
     waitingForInput: shell.pendingRuntimeRequest !== null,
     parentThreadId: shell.lineage.parentThreadId,
@@ -1185,10 +1213,19 @@ function threadDetail(
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
   firstPage: boolean,
+  identitySettings?: {
+    readonly threadIdentityByThread: Readonly<
+      Record<string, { readonly role: string; readonly tag?: string }>
+    >;
+    readonly disableSubagentsByThread: Readonly<Record<string, boolean>>;
+  },
 ): OrchestratorMcpThreadDetail {
   const pendingQuestionRequestIds = liveQuestionRequestIds(projection);
   const backgroundWork = threadBackgroundWork(shell);
   const pendingBackgroundTasks = backgroundWork.pendingBackgroundTasks ?? [];
+  const identity = identitySettings?.threadIdentityByThread[projection.thread.id];
+  const subagentsDisabled =
+    identitySettings?.disableSubagentsByThread[projection.thread.id] === true;
   return {
     threadId: projection.thread.id,
     projectId: projection.thread.projectId,
@@ -1242,6 +1279,8 @@ function threadDetail(
     ...(scope.threadGroups === true && shell.group ? { group: shell.group } : {}),
     ...(backgroundWork.blockedOnThreadWait ? { blockedOnThreadWait: true } : {}),
     ...(pendingBackgroundTasks.length === 0 ? {} : { pendingBackgroundTasks }),
+    ...(identity ? { identity } : {}),
+    ...(subagentsDisabled ? { subagentsDisabled: true } : {}),
     createdAt: DateTime.formatIso(projection.thread.createdAt),
     updatedAt: DateTime.formatIso(projection.thread.updatedAt),
   };
@@ -1579,6 +1618,427 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const serviceContext = yield* Effect.context();
+  const runCompletionNotify = Effect.runForkWith(serviceContext);
+  const runCompletionDb = Effect.runPromiseWith(serviceContext);
+  const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const orchestratorOpt = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
+  const senderDispatchChains = new Map<ThreadId, Promise<void>>();
+  const PersistedCompletionEntrySchema = Schema.Struct({
+    targetThreadId: Schema.String,
+    targetTitle: Schema.String,
+    expectedRunId: Schema.NullOr(Schema.String),
+    forcedByCaller: Schema.optional(Schema.Boolean),
+    done: Schema.Boolean,
+    status: Schema.Literals(["completed", "failed", "interrupted", "cancelled"]),
+    finalMessage: Schema.NullOr(Schema.String),
+    bufferedMessages: Schema.Array(Schema.String),
+  });
+  const decodePersistedEntries = Schema.decodeUnknownEffect(
+    Schema.fromJsonString(Schema.Array(PersistedCompletionEntrySchema)),
+  );
+  const mapTerminalRunStatus = (
+    status: OrchestrationV2Run["status"],
+  ): CompletionTerminalStatus | null => {
+    switch (status) {
+      case "completed":
+        return "completed";
+      case "failed":
+        return "failed";
+      case "interrupted":
+        return "interrupted";
+      case "cancelled":
+      case "rolled_back":
+        return "cancelled";
+      case "preparing":
+      case "queued":
+      case "starting":
+      case "running":
+      case "waiting":
+        return null;
+    }
+  };
+  let completionDbWriteChain: Promise<void> = Promise.resolve();
+  const deliveredBatchIds = new Set<string>();
+  const recordDeliveredBatchId = (batchId: string) => {
+    deliveredBatchIds.add(batchId);
+    if (deliveredBatchIds.size > 1024) {
+      const oldest = deliveredBatchIds.values().next().value;
+      if (oldest !== undefined) deliveredBatchIds.delete(oldest);
+    }
+  };
+  const enqueueCompletionDbWrite = (task: () => Promise<void>) => {
+    completionDbWriteChain = completionDbWriteChain.then(task, task).catch(() => {});
+  };
+  setCompletionNotificationDispatcher((notification) => {
+    if (deliveredBatchIds.has(notification.batchId)) return;
+    const commandId = CommandId.make(`notify-done:${notification.batchId}`);
+    const messageId = MessageId.make(`notify-done:${notification.batchId}`);
+    const previousDispatch =
+      senderDispatchChains.get(notification.senderThreadId) ?? Promise.resolve();
+    const runTask = () =>
+      runCompletionDb(
+        Effect.gen(function* () {
+          if (deliveredBatchIds.has(notification.batchId)) return;
+          const latestSettings = yield* serverSettings.getSettings.pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          const allowedReports = notification.reports.filter(
+            (report) =>
+              report.forcedByCaller ||
+              latestSettings?.notifySenderOnDoneByThread[report.targetThreadId] !== false,
+          );
+          if (allowedReports.length === 0) {
+            recordDeliveredBatchId(notification.batchId);
+            markBatchDelivered(notification.batchId);
+            return;
+          }
+          const enrichedReports = yield* Effect.forEach(allowedReports, (report) => {
+            if (report.finalMessage !== null && report.finalMessage.trim().length > 0) {
+              return Effect.succeed(report);
+            }
+            const runMessagesEffect =
+              report.expectedRunId === null
+                ? Effect.succeed<string | null>(null)
+                : threadManagement
+                    .getThreadRecords(report.targetThreadId, ["turnItems"], {
+                      turnItemRunId: report.expectedRunId,
+                      turnItemTypes: ["assistant_message"],
+                    })
+                    .pipe(
+                      Effect.map((records) => {
+                        const messages = records.turnItems
+                          .filter(
+                            (
+                              item,
+                            ): item is Extract<
+                              OrchestrationV2TurnItem,
+                              { readonly type: "assistant_message" }
+                            > => item.type === "assistant_message" && !item.streaming,
+                          )
+                          .toSorted((left, right) => left.ordinal - right.ordinal)
+                          .map((item) => ({ text: item.text, phase: item.phase }));
+                        return composeAssistantRunReport(messages);
+                      }),
+                      Effect.orElseSucceed(() => null),
+                    );
+            return runMessagesEffect.pipe(
+              Effect.flatMap((composed) => {
+                if (composed !== null) {
+                  return Effect.succeed({ ...report, finalMessage: composed });
+                }
+                // Never fall back to an earlier unrelated run's message when watching a specific run.
+                if (report.expectedRunId !== null) {
+                  return Effect.succeed(report);
+                }
+                return threadManagement
+                  .getTimelinePage(report.targetThreadId, {
+                    view: "messages",
+                    beforePosition: Number.MAX_SAFE_INTEGER,
+                    limit: 10,
+                  })
+                  .pipe(
+                    Effect.map((page) => {
+                      const lastAssistant = [...page.items]
+                        .reverse()
+                        .find(
+                          (entry) =>
+                            entry.item.type === "assistant_message" &&
+                            !entry.item.streaming &&
+                            entry.item.text.trim().length > 0,
+                        );
+                      return {
+                        ...report,
+                        finalMessage:
+                          lastAssistant?.item.type === "assistant_message"
+                            ? lastAssistant.item.text
+                            : report.finalMessage,
+                      };
+                    }),
+                    Effect.orElseSucceed(() => report),
+                  );
+              }),
+            );
+          });
+          if (Option.isSome(orchestratorOpt)) {
+            const orchestrator = orchestratorOpt.value;
+            const senderRecords = yield* threadManagement
+              .getThreadRecords(notification.senderThreadId, ["runs", "messages"], {
+                runStatuses: ["queued"],
+                messageRoles: ["user"],
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+            const queuedNotifyRun = senderRecords?.runs
+              .filter((run) => run.status === "queued" && run.userMessageId !== null)
+              .toSorted((left, right) => right.ordinal - left.ordinal)
+              .find((run) => {
+                const msg = senderRecords.messages.find((m) => m.id === run.userMessageId);
+                return (
+                  msg !== undefined &&
+                  msg.id.startsWith("notify-done:") &&
+                  msg.delegatedCompletion === undefined &&
+                  msg.notification === undefined
+                );
+              });
+            const queuedNotifyMessage =
+              queuedNotifyRun === undefined
+                ? undefined
+                : senderRecords?.messages.find((m) => m.id === queuedNotifyRun.userMessageId);
+            if (queuedNotifyRun !== undefined && queuedNotifyMessage !== undefined) {
+              const mergedText = mergeCompletionNotificationMessages(
+                queuedNotifyMessage.text,
+                enrichedReports,
+              );
+              if (mergedText !== null) {
+                const merged = yield* orchestrator
+                  .dispatch({
+                    type: "queued-run.edit",
+                    commandId: CommandId.make(`notify-done-merge:${notification.batchId}`),
+                    threadId: notification.senderThreadId,
+                    runId: queuedNotifyRun.id,
+                    text: mergedText,
+                  })
+                  .pipe(
+                    Effect.as(true),
+                    Effect.orElseSucceed(() => false),
+                  );
+                if (merged) {
+                  recordDeliveredBatchId(notification.batchId);
+                  markBatchDelivered(notification.batchId);
+                  return;
+                }
+              }
+            }
+          }
+          const message = formatCompletionNotificationMessage(enrichedReports);
+          const retryDelaysMs = [5_000, 15_000, 45_000, 120_000, 300_000];
+          let delivered = false;
+          for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+            const sent = yield* threadManagement
+              .sendToThread({
+                projectId: notification.senderProjectId,
+                commandId,
+                threadId: notification.senderThreadId,
+                messageId,
+                text: message,
+                attachments: [],
+                mode: "queue",
+                createdBy: "agent",
+                creationSource: "mcp",
+              })
+              .pipe(
+                Effect.as(true),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Failed to send completion notification to sender thread", {
+                    senderThreadId: notification.senderThreadId,
+                    batchId: notification.batchId,
+                    attempt: attempt + 1,
+                    cause,
+                  }).pipe(Effect.as(false)),
+                ),
+              );
+            if (sent) {
+              delivered = true;
+              break;
+            }
+            const delayMs = retryDelaysMs[attempt];
+            if (delayMs !== undefined) {
+              yield* Effect.sleep(Duration.millis(delayMs));
+            }
+          }
+          if (delivered) {
+            recordDeliveredBatchId(notification.batchId);
+            markBatchDelivered(notification.batchId);
+          }
+        }),
+      );
+    const nextDispatch = previousDispatch.then(runTask, runTask).finally(() => {
+      if (senderDispatchChains.get(notification.senderThreadId) === nextDispatch) {
+        senderDispatchChains.delete(notification.senderThreadId);
+      }
+    });
+    senderDispatchChains.set(notification.senderThreadId, nextDispatch);
+  });
+  if (Option.isSome(sqlOpt)) {
+    const sql = sqlOpt.value;
+    setCompletionNotificationPersistence({
+      upsert: (batch, updatedAtMs) => {
+        const entriesJson = JSON.stringify(batch.entries);
+        enqueueCompletionDbWrite(() =>
+          runCompletionDb(
+            sql`
+              INSERT INTO thread_completion_batches (
+                batch_id,
+                batch_key,
+                sender_thread_id,
+                sender_project_id,
+                created_at_ms,
+                entries_json,
+                updated_at_ms
+              ) VALUES (
+                ${batch.batchId},
+                ${batch.batchKey},
+                ${batch.senderThreadId},
+                ${batch.senderProjectId},
+                ${batch.createdAtMs},
+                ${entriesJson},
+                ${updatedAtMs}
+              )
+              ON CONFLICT(batch_id) DO UPDATE SET
+                batch_key = excluded.batch_key,
+                sender_thread_id = excluded.sender_thread_id,
+                sender_project_id = excluded.sender_project_id,
+                created_at_ms = excluded.created_at_ms,
+                entries_json = excluded.entries_json,
+                updated_at_ms = excluded.updated_at_ms
+            `.pipe(
+              Effect.asVoid,
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to persist thread completion batch", {
+                  batchId: batch.batchId,
+                  batchKey: batch.batchKey,
+                  cause,
+                }),
+              ),
+            ),
+          ),
+        );
+      },
+      remove: (batchId) => {
+        enqueueCompletionDbWrite(() =>
+          runCompletionDb(
+            sql`DELETE FROM thread_completion_batches WHERE batch_id = ${batchId}`.pipe(
+              Effect.asVoid,
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to remove thread completion batch", {
+                  batchId,
+                  cause,
+                }),
+              ),
+            ),
+          ),
+        );
+      },
+    });
+    const restoreNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const persistedRows = yield* sql<{
+      readonly batch_key: string;
+      readonly batch_id: string;
+      readonly sender_thread_id: string;
+      readonly sender_project_id: string;
+      readonly created_at_ms: number;
+      readonly entries_json: string;
+    }>`
+      SELECT
+        batch_key,
+        batch_id,
+        sender_thread_id,
+        sender_project_id,
+        created_at_ms,
+        entries_json
+      FROM thread_completion_batches
+    `.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to load persisted thread completion batches", { cause }).pipe(
+          Effect.as([]),
+        ),
+      ),
+    );
+    const decodedBatches: PersistedCompletionNotifyBatch[] = [];
+    for (const row of persistedRows) {
+      const decodedEntries = yield* decodePersistedEntries(row.entries_json).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (decodedEntries === null) {
+        enqueueCompletionDbWrite(() =>
+          runCompletionDb(
+            sql`DELETE FROM thread_completion_batches WHERE batch_id = ${row.batch_id}`.pipe(
+              Effect.asVoid,
+              Effect.ignore,
+            ),
+          ),
+        );
+        continue;
+      }
+      decodedBatches.push({
+        batchKey: row.batch_key,
+        batchId: row.batch_id,
+        senderThreadId: row.sender_thread_id as ThreadId,
+        senderProjectId: row.sender_project_id as ProjectId,
+        createdAtMs: Number(row.created_at_ms),
+        entries: decodedEntries.map((entry): CompletionNotifyEntry => ({
+          targetThreadId: entry.targetThreadId as ThreadId,
+          targetTitle: entry.targetTitle,
+          expectedRunId: entry.expectedRunId as RunId | null,
+          forcedByCaller: entry.forcedByCaller === true,
+          done: entry.done,
+          status: entry.status,
+          finalMessage: entry.finalMessage,
+          bufferedMessages: [...entry.bufferedMessages],
+        })),
+      });
+    }
+    const restoredBatches = restoreCompletionNotifyBatches(decodedBatches, restoreNowMs);
+    if (restoredBatches.length > 0) {
+      // Reconcile restored entries whose runs already reached a terminal state before restart.
+      runCompletionNotify(
+        Effect.forEach(
+          restoredBatches.flatMap((batch) =>
+            Array.from(batch.entries.values()).filter((entry) => !entry.done),
+          ),
+          (entry) =>
+            threadManagement.getThreadRecords(entry.targetThreadId, ["runs"]).pipe(
+              Effect.map((records) => {
+                if (entry.expectedRunId === null) return;
+                const matchedRun = records.runs.find((run) => run.id === entry.expectedRunId);
+                if (matchedRun === undefined) {
+                  triggerCompletionNotify({
+                    targetThreadId: entry.targetThreadId,
+                    runId: entry.expectedRunId,
+                    status: "interrupted",
+                    finalMessage: null,
+                    nowMs: restoreNowMs,
+                  });
+                  return;
+                }
+                const terminalStatus = mapTerminalRunStatus(matchedRun.status);
+                if (terminalStatus !== null) {
+                  triggerCompletionNotify({
+                    targetThreadId: entry.targetThreadId,
+                    runId: entry.expectedRunId,
+                    status: terminalStatus,
+                    finalMessage: null,
+                    nowMs: restoreNowMs,
+                  });
+                }
+              }),
+              Effect.catchTags({
+                OrchestratorProjectionError: (error) => {
+                  const cause = error.cause;
+                  const missingThread =
+                    typeof cause === "object" &&
+                    cause !== null &&
+                    "_tag" in cause &&
+                    cause._tag === "ProjectionStoreThreadNotFoundError";
+                  if (!missingThread) return Effect.void;
+                  return Effect.sync(() => {
+                    triggerCompletionNotify({
+                      targetThreadId: entry.targetThreadId,
+                      runId: entry.expectedRunId,
+                      status: "interrupted",
+                      finalMessage: null,
+                      nowMs: restoreNowMs,
+                    });
+                  });
+                },
+              }),
+              Effect.ignore,
+            ),
+          { discard: true },
+        ),
+      );
+    }
+  }
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -3309,6 +3769,21 @@ const make = Effect.gen(function* () {
       if (input.target !== undefined && environmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        const remoteSettingsForSubagent = yield* serverSettings.getSettings.pipe(
+          Effect.mapError((cause) =>
+            failure(
+              "orchestration_error",
+              `Unable to verify subagent permission settings: ${errorMessage(cause)}`,
+            ),
+          ),
+        );
+        if (remoteSettingsForSubagent.disableSubagentsByThread[scope.thread.threadId] === true) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              "Subagents are disabled for this thread. Use `create_threads` or `t3_thread_send` instead.",
+          });
+        }
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
@@ -3320,6 +3795,21 @@ const make = Effect.gen(function* () {
           : readTask(scope, taskId, false, true);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+      const currentSettingsForSubagent = yield* serverSettings.getSettings.pipe(
+        Effect.mapError((cause) =>
+          failure(
+            "orchestration_error",
+            `Unable to verify subagent permission settings: ${errorMessage(cause)}`,
+          ),
+        ),
+      );
+      if (currentSettingsForSubagent.disableSubagentsByThread[parent.thread.id] === true) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "Subagents are disabled for this thread. Use `create_threads` or `t3_thread_send` instead.",
+        });
+      }
       if (
         input.target?.projectId !== undefined &&
         input.target.projectId !== parent.thread.projectId
@@ -4034,11 +4524,14 @@ const make = Effect.gen(function* () {
         total = filtered.length;
         page = filtered.slice(cursor, cursor + limit);
       }
+      const identitySettings = yield* serverSettings.getSettings.pipe(
+        Effect.orElseSucceed(() => null),
+      );
       const nextCursor = cursor + limit < total ? cursor + limit : null;
       return {
         projectId,
         currentThreadId: parent?.thread.id ?? null,
-        threads: page.map((shell) => listItemFromShell(scope, shell, nowMs)),
+        threads: page.map((shell) => listItemFromShell(scope, shell, nowMs, identitySettings)),
         nextCursor,
         total,
       } satisfies OrchestratorMcpThreadListResult;
@@ -4090,6 +4583,7 @@ const make = Effect.gen(function* () {
         input.afterPosition === undefined &&
         input.itemId === undefined &&
         (input.beforePosition === undefined || input.beforePosition >= timeline.totalItems);
+      const readSettings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
       const thread = threadDetail(
         scope,
         target,
@@ -4098,6 +4592,7 @@ const make = Effect.gen(function* () {
         shell,
         yield* Clock.currentTimeMillis,
         firstPage,
+        readSettings ?? undefined,
       );
       const effectiveRunLimit = input.runLimit ?? (firstPage ? DEFAULT_THREAD_RUN_LIMIT : 0);
       const recentRuns =
@@ -4201,6 +4696,89 @@ const make = Effect.gen(function* () {
         requestKey: key,
         operation: "thread-send",
       });
+      const currentSettings =
+        input.rotationGroupId !== undefined ||
+        input.notifyOnDone !== undefined ||
+        input.notifyGroup !== undefined ||
+        parent !== undefined
+          ? yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null))
+          : null;
+      if (
+        input.rotationGroupId !== undefined &&
+        input.rotationGroupId !== null &&
+        currentSettings !== null &&
+        !currentSettings.accountRotationGroups.some((group) => group.id === input.rotationGroupId)
+      ) {
+        return yield* failure(
+          "invalid_request",
+          `Unknown rotationGroupId "${input.rotationGroupId}".`,
+        );
+      }
+      const sendNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const activeCallerRunId =
+        parent?.runs.find(
+          (run) =>
+            run.status === "running" || run.status === "starting" || run.status === "preparing",
+        )?.id ?? null;
+      if (
+        parent !== undefined &&
+        mode !== "steer" &&
+        mode !== "restart" &&
+        recordBufferedBatchReport({
+          targetThreadId: parent.thread.id,
+          senderThreadId: target.thread.id,
+          activeRunId: activeCallerRunId,
+          message: input.message,
+          allowWhenUnchecked:
+            currentSettings?.notifySenderOnDoneByThread[parent.thread.id] !== false,
+          nowMs: sendNowMs,
+        })
+      ) {
+        return yield* failure(
+          "thread_not_sendable",
+          "Report buffered for batched delivery to sender thread when all workers in this batch finish. Do not call t3_thread_send again; finish your turn.",
+        );
+      }
+      // Calling thread (e.g. MAIN) explicitly passing notifyOnDone or notifyGroup overrides the user checkbox.
+      const normalizedNotifyGroup = input.notifyGroup?.trim();
+      const effectiveNotifyOnDone =
+        input.notifyOnDone !== undefined
+          ? input.notifyOnDone
+          : normalizedNotifyGroup
+            ? true
+            : undefined;
+      const forcedByCaller = effectiveNotifyOnDone === true;
+      const shouldNotifyOnDone =
+        effectiveNotifyOnDone !== undefined
+          ? effectiveNotifyOnDone
+          : currentSettings?.notifySenderOnDoneByThread[input.threadId] === true;
+      if (input.rotationGroupId !== undefined) {
+        yield* serverSettings
+          .updateSettings({
+            accountRotationByThread: {
+              [input.threadId]: {
+                enabled: input.rotationGroupId !== null,
+                groupId: input.rotationGroupId,
+              },
+            },
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to update thread account rotation group", {
+                threadId: input.threadId,
+                rotationGroupId: input.rotationGroupId,
+                cause,
+              }),
+            ),
+          );
+      }
+      const overrideModelSelection =
+        input.instanceId !== undefined || input.model !== undefined
+          ? {
+              instanceId: input.instanceId ?? target.thread.modelSelection.instanceId,
+              model: input.model ?? target.thread.modelSelection.model,
+            }
+          : undefined;
       const result = yield* threadManagement
         .sendToThread({
           projectId: target.thread.projectId,
@@ -4219,6 +4797,10 @@ const make = Effect.gen(function* () {
           text: input.message,
           attachments: [],
           mode,
+          ...(overrideModelSelection === undefined
+            ? {}
+            : { modelSelection: overrideModelSelection }),
+          ...(input.instanceId !== undefined ? { preserveExplicitInstance: true } : {}),
           ...(input.freshContext ? { freshContext: true } : {}),
           ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
           createdBy: "agent",
@@ -4237,6 +4819,56 @@ const make = Effect.gen(function* () {
                   ),
           ),
         );
+      if (shouldNotifyOnDone && parent !== undefined) {
+        const senderTurnKey =
+          parent.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0]?.id ?? "latest";
+        const groupKey = normalizedNotifyGroup?.toLowerCase();
+        const batchKey =
+          groupKey === "immediate"
+            ? `${parent.thread.id}:${senderTurnKey}:immediate:${result.run.id}`
+            : groupKey
+              ? `${parent.thread.id}:${senderTurnKey}:group:${groupKey}`
+              : `${parent.thread.id}:${senderTurnKey}`;
+        const batchNonce = (yield* random.uuidV4()).slice(0, 8);
+        registerCompletionNotify({
+          batchKey,
+          senderThreadId: parent.thread.id,
+          senderProjectId: parent.thread.projectId,
+          targetThreadId: target.thread.id,
+          targetTitle: target.thread.title,
+          expectedRunId: result.run.id,
+          forcedByCaller,
+          preserveExistingBatchIfSameRun: !normalizedNotifyGroup && input.notifyOnDone !== false,
+          nowMs: sendNowMs,
+          nonce: batchNonce,
+        });
+        const latestRunRecords = yield* threadManagement
+          .getThreadRecords(input.threadId, ["runs"], { runIds: [result.run.id] })
+          .pipe(Effect.orElseSucceed(() => null));
+        const latestRun = latestRunRecords?.runs.find((run) => run.id === result.run.id);
+        if (
+          latestRun !== undefined &&
+          (latestRun.status === "completed" ||
+            latestRun.status === "failed" ||
+            latestRun.status === "interrupted" ||
+            latestRun.status === "cancelled")
+        ) {
+          triggerCompletionNotify({
+            targetThreadId: target.thread.id,
+            runId: result.run.id,
+            status: latestRun.status,
+            finalMessage: null,
+            nowMs: sendNowMs,
+          });
+        }
+      } else if (input.notifyOnDone === false && parent !== undefined) {
+        unregisterCompletionNotify({
+          senderThreadId: parent.thread.id,
+          targetThreadId: target.thread.id,
+          expectedRunId: result.run.id,
+          nowMs: sendNowMs,
+        });
+      }
       return {
         threadId: input.threadId,
         link: threadLinkFor(scope, input.threadId, target.thread.title),

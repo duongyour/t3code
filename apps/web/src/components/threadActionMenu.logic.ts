@@ -21,12 +21,14 @@ export type ThreadActionMenuId =
   | `snooze:${string}`
   | "unsnooze"
   | GroupMenuId
+  | IdentityMenuId
   | "rename"
   | "regenerate-title"
   | "mark-unread"
   | "organize"
   | "hand-off"
   | "share-guest"
+  | "add-folder"
   | "move-workspace"
   | "continue-elsewhere"
   | "copy"
@@ -39,6 +41,15 @@ export type ThreadActionMenuId =
 
 /** `group` opens the dialog. `group:<id>` joins that group. `groups` is the submenu itself. */
 export type GroupMenuId = "groups" | "group" | `group:${string}` | "ungroup";
+
+export type IdentityMenuId =
+  | "identity"
+  | "identity:main"
+  | "identity:worker"
+  | "identity:review"
+  | "identity:audit"
+  | "identity:qa"
+  | "identity:clear";
 
 export type DraftActionMenuId =
   | "copy"
@@ -111,6 +122,7 @@ export interface ThreadActionMenuState {
   readonly isPoppedOut?: boolean;
   /** False where no inline title editor is rendered, such as sidebar search results. */
   readonly canRename?: boolean;
+  readonly identityRole?: string | undefined;
   readonly grouped?: boolean;
   /** The groups this thread can join. */
   readonly groups?: ReadonlyArray<ThreadGroup>;
@@ -137,6 +149,7 @@ export interface ThreadActionMenuState {
   readonly canShareWithGuest?: boolean;
   /** The thread's machine offers links, this client may move threads, and no move is under way. */
   readonly canContinueElsewhere?: boolean;
+  readonly canAddFolder?: boolean;
   readonly canMoveWorkspace?: boolean;
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
@@ -165,6 +178,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
   return ![
     "find",
     "organize",
+    "identity",
     "hand-off",
     "popout",
     "new-thread-on-branch",
@@ -456,6 +470,55 @@ export function buildSidebarThreadMenuItems(
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest…")) }]
       : []),
   ];
+  const identityChildren: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
+    {
+      id: "identity:main",
+      label: resolve(
+        state.identityRole?.toLowerCase() === "main"
+          ? msg("✓ @MAIN (Orchestrator)")
+          : msg("@MAIN (Orchestrator)"),
+      ),
+    },
+    {
+      id: "identity:worker",
+      label: resolve(
+        state.identityRole?.toLowerCase() === "worker"
+          ? msg("✓ @Worker (Executor)")
+          : msg("@Worker (Executor)"),
+      ),
+    },
+    {
+      id: "identity:review",
+      label: resolve(
+        state.identityRole?.toLowerCase() === "review"
+          ? msg("✓ @Review (Reviewer)")
+          : msg("@Review (Reviewer)"),
+      ),
+    },
+    {
+      id: "identity:audit",
+      label: resolve(
+        state.identityRole?.toLowerCase() === "audit"
+          ? msg("✓ @Audit (Auditor)")
+          : msg("@Audit (Auditor)"),
+      ),
+    },
+    {
+      id: "identity:qa",
+      label: resolve(
+        state.identityRole?.toLowerCase() === "qa" ? msg("✓ @QA (Tester)") : msg("@QA (Tester)"),
+      ),
+    },
+    ...(state.identityRole
+      ? [
+          {
+            id: "identity:clear" as const,
+            label: resolve(msg("Clear identity")),
+            separatorBefore: true,
+          },
+        ]
+      : []),
+  ];
   const groupedItems = joinMenuGroups([
     status,
     [
@@ -463,6 +526,11 @@ export function buildSidebarThreadMenuItems(
         id: "rename",
         label: resolve(msg("Rename…")),
         disabled: state.canRename === false,
+      },
+      {
+        id: "identity",
+        label: resolve(msg("Identity")),
+        children: identityChildren,
       },
       ...(state.supports.titleRegeneration
         ? [
@@ -482,6 +550,15 @@ export function buildSidebarThreadMenuItems(
         },
         organize,
       ),
+      ...(state.canAddFolder
+        ? [
+            {
+              id: "add-folder" as const,
+              label: resolve(msg("Add folder…")),
+              icon: "folder-plus",
+            },
+          ]
+        : []),
     ],
     [
       ...(state.canPopout
@@ -621,6 +698,15 @@ export function buildThreadActionMenuItems(
       : []),
     ...(state.canShareWithGuest
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest")), icon: "user-plus" }]
+      : []),
+    ...(state.canAddFolder
+      ? [
+          {
+            id: "add-folder" as const,
+            label: resolve(msg("Add folder…")),
+            icon: "folder-plus",
+          },
+        ]
       : []),
     ...(state.canMoveWorkspace
       ? [

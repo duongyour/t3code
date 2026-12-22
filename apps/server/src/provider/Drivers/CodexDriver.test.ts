@@ -949,7 +949,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         };
 
         const instance = yield* CodexDriver.create({
-          instanceId: ProviderInstanceId.make("codex-portable-uninstalled"),
+          instanceId: ProviderInstanceId.make("codex"),
           displayName: "Codex (Portable)",
           enabled: true,
           environment: [],
@@ -977,9 +977,93 @@ it.layer(layerTest)("CodexDriver", (it) => {
         expect(snapshot.installed).toBe(false);
         expect(snapshot.status).toBe("error");
         expect(snapshot.message).toContain("portable mode");
+        expect(yield* fs.exists(path.join(portableProviderHome, ".codex"))).toBe(true);
         expect(instance.continuationIdentity.continuationKey).toBe(
           `codex:home:${path.join(portableProviderHome, ".codex")}`,
         );
+      }),
+  );
+
+  it.effect(
+    "automatically isolates additional Codex instances with separate CODEX_HOME directories and continuation keys",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const seenHomes = new Map<string, string | undefined>();
+
+        const makeProbeSpawner = (id: string) =>
+          ChildProcessSpawner.make((command) => {
+            if (ChildProcess.isStandardCommand(command)) {
+              const codexHomeEnv = command.options.env?.CODEX_HOME;
+              seenHomes.set(id, typeof codexHomeEnv === "string" ? codexHomeEnv : undefined);
+            }
+            return PlatformError.badArgument({
+              module: "ChildProcessSpawner",
+              method: "spawn",
+              description: "The fixture stops after recording CODEX_HOME",
+            });
+          });
+
+        const first = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex"),
+          displayName: "Codex 1",
+          enabled: true,
+          environment: [],
+          config: CodexDriver.defaultConfig(),
+        }).pipe(
+          Effect.provideService(CodexHomeParentWatcher, silentParentWatcher),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, makeProbeSpawner("codex")),
+        );
+        const second = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex_2"),
+          displayName: "Codex 2",
+          enabled: true,
+          environment: [],
+          config: { ...CodexDriver.defaultConfig(), setupMode: "existing" },
+        }).pipe(
+          Effect.provideService(CodexHomeParentWatcher, silentParentWatcher),
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            makeProbeSpawner("codex_2"),
+          ),
+        );
+        const third = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex_3"),
+          displayName: "Codex 3",
+          enabled: true,
+          environment: [],
+          config: { ...CodexDriver.defaultConfig(), setupMode: "existing" },
+        }).pipe(
+          Effect.provideService(CodexHomeParentWatcher, silentParentWatcher),
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            makeProbeSpawner("codex_3"),
+          ),
+        );
+
+        yield* Effect.all([
+          first.snapshot.refresh,
+          second.snapshot.refresh,
+          third.snapshot.refresh,
+        ]);
+
+        expect(first.continuationIdentity.continuationKey).not.toBe(
+          second.continuationIdentity.continuationKey,
+        );
+        expect(second.continuationIdentity.continuationKey).not.toBe(
+          third.continuationIdentity.continuationKey,
+        );
+        const home2 = seenHomes.get("codex_2");
+        const home3 = seenHomes.get("codex_3");
+        expect(home2).toBeDefined();
+        expect(home3).toBeDefined();
+        expect(home2).not.toBe(home3);
+        expect(home2).toContain(path.join(serverConfig.stateDir, "providers", "codex"));
+        expect(home3).toContain(path.join(serverConfig.stateDir, "providers", "codex"));
+        expect(yield* fs.exists(home2!)).toBe(true);
+        expect(yield* fs.exists(home3!)).toBe(true);
       }),
   );
 });

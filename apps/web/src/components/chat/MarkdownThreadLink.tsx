@@ -33,13 +33,51 @@ const selectShellTitle = (shell: EnvironmentThreadShell | null) =>
   shell === null ? null : shell.title;
 const selectShellProjectId = (shell: EnvironmentThreadShell | null) =>
   shell === null ? null : shell.projectId;
+const selectShellStatus = (shell: EnvironmentThreadShell | null): string | null =>
+  shell?.runtime?.status ?? null;
 
 function useThreadLinkShellSummary(ref: ScopedThreadRef | null) {
   const shellAtom =
     ref === null ? NO_THREAD_SHELL : environmentThreadShells.quietThreadShellAtom(ref);
   const title = useAtomValue(shellAtom, selectShellTitle);
   const projectId = useAtomValue(shellAtom, selectShellProjectId);
-  return title === null ? null : { title, projectId };
+  const status = useAtomValue(shellAtom, selectShellStatus);
+  return title === null ? null : { title, projectId, status };
+}
+
+function ThreadLinkLiveStatus({ status }: { readonly status: string | null | undefined }) {
+  const gt = useGT();
+  const isRunning =
+    status === "preparing" ||
+    status === "running" ||
+    status === "queued" ||
+    status === "starting" ||
+    status === "waiting";
+  const isDone = status === "completed" || status === "idle";
+  const isFailed = status === "failed" || status === "rolled_back";
+  const isCancelled = status === "interrupted" || status === "cancelled";
+  const label = isRunning
+    ? gt`Running`
+    : isDone
+      ? gt`Done`
+      : isFailed
+        ? gt`Failed`
+        : isCancelled
+          ? gt`Stopped`
+          : gt`Unknown`;
+  const dotClass = isRunning
+    ? "bg-primary"
+    : isDone
+      ? "bg-success"
+      : isFailed
+        ? "bg-error"
+        : "bg-muted-foreground/60";
+  return (
+    <span className="ml-1 inline-flex shrink-0 items-center gap-1 text-3xs text-muted-foreground">
+      <span className={`size-1.5 rounded-full ${dotClass}`} aria-hidden="true" />
+      <span>{label}</span>
+    </span>
+  );
 }
 
 /** `label` is the link's written text; an autolink has none. */
@@ -149,11 +187,20 @@ export function MarkdownThreadLink(props: {
   }
   const ref = resolved?.ref ?? writtenRef;
   const title = resolved?.metadata.title.trim() || props.label || gt`Thread`;
+  const liveStatus =
+    resolved !== null &&
+    "status" in resolved.metadata &&
+    typeof resolved.metadata.status === "string"
+      ? resolved.metadata.status
+      : null;
   return (
-    <ThreadContextChip
-      record={{ ...ref, title }}
-      projectId={resolved?.metadata.projectId ?? null}
-      copyMarkdown={formatHostedThreadLink(ref, title, configuredHostedAppUrl())}
-    />
+    <span className="inline-flex max-w-full items-center align-middle">
+      <ThreadContextChip
+        record={{ ...ref, title }}
+        projectId={resolved?.metadata.projectId ?? null}
+        copyMarkdown={formatHostedThreadLink(ref, title, configuredHostedAppUrl())}
+      />
+      <ThreadLinkLiveStatus status={liveStatus} />
+    </span>
   );
 }

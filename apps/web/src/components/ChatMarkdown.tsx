@@ -2410,7 +2410,8 @@ function hastTextHasChip(node: HastElement, skills: ReadonlyArray<ServerProvider
   return node.children.some((child) =>
     child.type === "text"
       ? (skills.length > 0 && !matchInlineSkills(child.value, skills).next().done) ||
-        collectComposerModelMentions(child.value).length > 0
+        collectComposerModelMentions(child.value).length > 0 ||
+        /@[\p{L}\p{N}]/u.test(child.value)
       : child.type === "element" &&
         child.tagName !== "code" &&
         child.tagName !== "a" &&

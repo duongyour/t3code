@@ -21,6 +21,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PORTABLE_DIR_ENV, PORTABLE_PROVIDER_HOME_ENV } from "@t3tools/shared/portableMode";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "../background/HostPowerMonitor.ts";
 import * as ServerConfig from "../config.ts";
@@ -1178,5 +1180,38 @@ it.layer(makeLayerTest(true))("Antigravity periodic health checks", (it) => {
       expect(auth.slice(auth.indexOf("unauthenticated"))).not.toContain("authenticated");
       expect(auth.at(-1)).toBe("unauthenticated");
     }),
+  );
+
+  it.effect(
+    "still probes per-instance Antigravity quota limits when portable mode env is set",
+    () =>
+      Effect.gen(function* () {
+        const limits: ServerProviderUsageLimits = {
+          checkedAt: "2026-10-09T12:00:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Session",
+              usedPercent: 100,
+              resetsAt: "2026-10-09T17:00:00.000Z",
+            },
+          ],
+        };
+        const reads = yield* Ref.make(0);
+        const harness = yield* makeHarness({
+          usageAccess: Effect.succeed(true),
+          probeUsage: Ref.update(reads, (count) => count + 1).pipe(Effect.as(limits)),
+        }).pipe(
+          Effect.provideService(HostProcess.Environment, {
+            [PORTABLE_DIR_ENV]: "/portable/data",
+            [PORTABLE_PROVIDER_HOME_ENV]: "/portable/data/provider-home",
+          }),
+        );
+        const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+        yield* harness.initialize;
+        expect((yield* published)?.usageLimits).toEqual(limits);
+        expect(yield* Ref.get(reads)).toBe(1);
+      }),
   );
 });

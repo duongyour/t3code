@@ -18,6 +18,7 @@ import {
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
   MessageId,
+  parseGoalCommand,
   type OrchestrationV2ProjectedTurnItem,
   OrchestrationV2StopWorkflowError,
   type OrchestrationV2StopWorkflowInput,
@@ -69,6 +70,8 @@ import * as Stream from "effect/Stream";
 
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as AccountRotationService from "./AccountRotationService.ts";
+import { triggerCompletionNotify } from "./ThreadCompletionNotifier.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -178,6 +181,8 @@ export interface ThreadManagementSendInput {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
+  /** When true, keep the explicit `modelSelection.instanceId` even if it matches the thread's current account. */
+  readonly preserveExplicitInstance?: boolean;
   readonly mode: ThreadManagementSendMode;
   /** Start a new provider session; the orchestrator queues it instead of steering. */
   readonly freshContext?: boolean;
@@ -704,6 +709,9 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const accountRotationOption = yield* Effect.serviceOption(
+    AccountRotationService.AccountRotationService,
+  );
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -908,10 +916,120 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+  const applyPreTurnRotation = Effect.fn("ThreadManagementService.applyPreTurnRotation")(function* (
+    command: Parameters<ThreadManagementServiceShape["dispatch"]>[0],
+    options?: { readonly preserveExplicitInstance?: boolean },
+  ) {
+    if (Option.isNone(accountRotationOption)) {
+      return command;
+    }
+    if (command.type === "thread.create") {
+      if (command.initialMessage === undefined) return command;
+      if (
+        isCompactionCommandMessage({
+          role: "user",
+          text: command.initialMessage.text,
+          attachments: command.initialMessage.attachments,
+        }) ||
+        parseGoalCommand({
+          text: command.initialMessage.text,
+          attachments: command.initialMessage.attachments,
+        }) !== null
+      ) {
+        return command;
+      }
+      if (options?.preserveExplicitInstance === true) return command;
+      const alreadyAccepted = yield* hasReceipt(command.commandId);
+      if (alreadyAccepted) return command;
+      const rotatedSelection = yield* accountRotationOption.value
+        .selectPreTurnSelection({
+          threadId: command.threadId,
+          projectId: command.projectId,
+          threadWorktreePath: command.worktreePath,
+          modelSelection: command.modelSelection,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      if (
+        rotatedSelection === null ||
+        rotatedSelection.instanceId === command.modelSelection.instanceId
+      ) {
+        return command;
+      }
+      yield* Effect.logInfo("Proactively rotated account before new thread turn start", {
+        threadId: command.threadId,
+        fromInstanceId: command.modelSelection.instanceId,
+        toInstanceId: rotatedSelection.instanceId,
+        model: rotatedSelection.model,
+      });
+      return { ...command, modelSelection: rotatedSelection };
+    }
+    if (
+      command.type !== "message.dispatch" ||
+      command.accountRotationOfRunId !== undefined ||
+      (command.dispatchMode.type !== "start_immediately" &&
+        command.dispatchMode.type !== "defer_start") ||
+      isCompactionCommandMessage({
+        role: "user",
+        text: command.text,
+        attachments: command.attachments,
+      }) ||
+      parseGoalCommand({
+        text: command.text,
+        attachments: command.attachments,
+      }) !== null
+    ) {
+      return command;
+    }
+    const alreadyAccepted = yield* hasReceipt(command.commandId);
+    if (alreadyAccepted) return command;
+    const projection = yield* orchestrator
+      .getThreadRecords(command.threadId, [])
+      .pipe(Effect.orElseSucceed(() => null));
+    const thread = projection?.thread;
+    if (thread === undefined) return command;
+    // Preserve explicit per-message instance overrides picked by the caller.
+    if (
+      options?.preserveExplicitInstance === true ||
+      (command.modelSelection !== undefined &&
+        command.modelSelection.instanceId !== thread.modelSelection.instanceId)
+    ) {
+      return command;
+    }
+    const candidateSelection = command.modelSelection ?? thread.modelSelection;
+    const rotatedSelection = yield* accountRotationOption.value
+      .selectPreTurnSelection({
+        threadId: command.threadId,
+        projectId: thread.projectId,
+        threadWorktreePath: thread.worktreePath,
+        modelSelection: candidateSelection,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (
+      rotatedSelection === null ||
+      rotatedSelection.instanceId === candidateSelection.instanceId
+    ) {
+      return command;
+    }
+    yield* Effect.logInfo("Proactively rotated account before turn start", {
+      threadId: command.threadId,
+      fromInstanceId: candidateSelection.instanceId,
+      toInstanceId: rotatedSelection.instanceId,
+      model: rotatedSelection.model,
+    });
+    return { ...command, modelSelection: rotatedSelection };
+  });
+
+  const dispatchInternal = (
+    command: Parameters<ThreadManagementServiceShape["dispatch"]>[0],
+    options?: { readonly preserveExplicitInstance?: boolean },
+  ) => {
     const result = ensureCommandTranscripts(command).pipe(
-      Effect.andThen(assertDispatchTargetEnabled(command)),
-      Effect.andThen(orchestrator.dispatch(command)),
+      Effect.andThen(applyPreTurnRotation(command, options)),
+      Effect.flatMap((effectiveCommand) =>
+        assertDispatchTargetEnabled(effectiveCommand).pipe(
+          Effect.andThen(orchestrator.dispatch(effectiveCommand)),
+        ),
+      ),
     );
     if (!observe || command.type !== "thread.visit" || !command.opened) return result;
     return result.pipe(
@@ -921,6 +1039,8 @@ const make = Effect.gen(function* () {
       }),
     );
   };
+
+  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => dispatchInternal(command);
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -975,6 +1095,20 @@ const make = Effect.gen(function* () {
   const sendToThread: ThreadManagementServiceShape["sendToThread"] = Effect.fn(
     "ThreadManagementService.sendToThread",
   )(function* (input) {
+    const goalCommand =
+      input.creationSource !== "mcp"
+        ? parseGoalCommand({ text: input.text, attachments: input.attachments })
+        : null;
+    const autoPlanSettings =
+      input.creationSource !== "mcp" && (goalCommand !== null || input.text.trim().length > 0)
+        ? yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null))
+        : null;
+    const isGoalEnabled = autoPlanSettings?.autoPlanByThread[input.threadId] === true;
+    const savedGoal = autoPlanSettings?.autoPlanStateByThread[input.threadId]?.goal?.trim();
+    const effectiveText =
+      isGoalEnabled && savedGoal && goalCommand === null && !input.text.trimStart().startsWith("/")
+        ? `[Saved Goal: ${savedGoal}]\n\n${input.text}`
+        : input.text;
     // A fresh send, or one that asks for a result, never joins a running turn.
     const startsNewTurn = input.freshContext === true || input.outputSchema !== undefined;
     const mode =
@@ -1056,25 +1190,62 @@ const make = Effect.gen(function* () {
         );
     }
 
-    const dispatched = yield* dispatch({
-      type: "message.dispatch",
-      commandId: input.commandId,
-      threadId: input.threadId,
-      messageId: input.messageId,
-      ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
-      ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
-      ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
-      text: input.text,
-      attachments: input.attachments,
-      ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
-      ...(input.freshContext ? { freshContext: true } : {}),
-      ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
-      dispatchMode,
-      ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
-      ...(mode === "queue" ? { explicitQueue: true as const } : {}),
-      createdBy: input.createdBy,
-      creationSource: input.creationSource,
-    });
+    const wasReplay = goalCommand !== null ? yield* hasReceipt(input.commandId) : false;
+    const dispatched = yield* dispatchInternal(
+      {
+        type: "message.dispatch",
+        commandId: input.commandId,
+        threadId: input.threadId,
+        messageId: input.messageId,
+        ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
+        ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+        ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
+        text: effectiveText,
+        attachments: input.attachments,
+        ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+        ...(input.freshContext ? { freshContext: true } : {}),
+        ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+        dispatchMode,
+        ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
+        ...(mode === "queue" ? { explicitQueue: true as const } : {}),
+        createdBy: input.createdBy,
+        creationSource: input.creationSource,
+      },
+      input.preserveExplicitInstance === true ? { preserveExplicitInstance: true } : undefined,
+    );
+    if (goalCommand !== null && autoPlanSettings !== null && !wasReplay) {
+      const existingState = autoPlanSettings.autoPlanStateByThread[input.threadId];
+      const existingPhases = existingState?.phases ?? [];
+      if (goalCommand.type === "clear") {
+        yield* serverSettings
+          .updateSettings({
+            autoPlanByThread: { [input.threadId]: null },
+            autoPlanStateByThread: { [input.threadId]: null },
+          })
+          .pipe(Effect.ignore);
+      } else if (goalCommand.type === "pause") {
+        yield* serverSettings
+          .updateSettings({ autoPlanByThread: { [input.threadId]: false } })
+          .pipe(Effect.ignore);
+      } else if (goalCommand.type === "resume") {
+        yield* serverSettings
+          .updateSettings({ autoPlanByThread: { [input.threadId]: true } })
+          .pipe(Effect.ignore);
+      } else if (goalCommand.type === "set") {
+        yield* serverSettings
+          .updateSettings({
+            autoPlanByThread: { [input.threadId]: true },
+            autoPlanStateByThread: {
+              [input.threadId]: {
+                ...existingState,
+                goal: goalCommand.objective,
+                phases: existingPhases,
+              },
+            },
+          })
+          .pipe(Effect.ignore);
+      }
+    }
     const projection = yield* getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
       messageIds: [input.messageId],
       runForMessageId: input.messageId,
@@ -1753,6 +1924,13 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         threadId: input.threadId,
         runId: explicitRun.id,
+      });
+      triggerCompletionNotify({
+        targetThreadId: input.threadId,
+        finalMessage: null,
+        runId: explicitRun.id,
+        status: "cancelled",
+        nowMs: DateTime.toEpochMillis(yield* DateTime.now),
       });
       return { type: "interrupt_requested", run: explicitRun, dispatch } as const;
     }

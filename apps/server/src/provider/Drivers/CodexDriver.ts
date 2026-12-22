@@ -74,7 +74,9 @@ import {
 import {
   codexContinuationIdentity,
   codexHomeLaunchArgs,
+  isAutoManagedCodexHome,
   materializeCodexShadowHome,
+  resolveCodexEnvironmentHome,
   resolveCodexHomeLayout,
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
@@ -266,12 +268,19 @@ export const CodexDriver: ProviderDriver<
               ),
         ),
       );
-    const environmentHome = processEnv.CODEX_HOME;
-    const homeConfig =
-      !config.homePath.trim() && environmentHome?.trim()
-        ? { ...config, homePath: environmentHome }
-        : config;
-    const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
+    const instanceEnvironment = yield* mergeProviderInstanceEnvironment(environment, {});
+    const environmentHome = resolveCodexEnvironmentHome({
+      instanceId,
+      isPortable,
+      instanceCodexHome: instanceEnvironment.CODEX_HOME,
+      inheritedCodexHome: processEnv.CODEX_HOME,
+    });
+    const layoutOptions = {
+      instanceId,
+      stateDir: host.paths.stateDir,
+      environmentHome,
+    };
+    const homeLayout = yield* resolveCodexHomeLayout(config, layoutOptions);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
     const continuationIdentity = codexContinuationIdentity(homeLayout);
     const stampInstance = withInstanceIdentity({
@@ -300,6 +309,23 @@ export const CodexDriver: ProviderDriver<
           }),
       ),
     );
+    if (
+      isAutoManagedCodexHome(config, homeLayout, layoutOptions) &&
+      homeLayout.effectiveHomePath !== undefined
+    ) {
+      const effectiveHomePath = homeLayout.effectiveHomePath;
+      yield* fileSystem.makeDirectory(effectiveHomePath, { recursive: true }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: `Could not prepare Codex home at ${effectiveHomePath}.`,
+              cause,
+            }),
+        ),
+      );
+    }
     const effectiveConfig = {
       ...config,
       enabled,
@@ -372,7 +398,7 @@ export const CodexDriver: ProviderDriver<
             accentColor,
             environment,
             enabled,
-            config: homeConfig,
+            config,
           },
           {
             onUsageLimits: (update) => snapshot.applyUsageLimits(update),

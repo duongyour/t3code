@@ -3,7 +3,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import type {
+  OrchestrationV2DomainEvent,
+  ServerSettings as ServerSettingsValue,
+} from "@t3tools/contracts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -38,7 +41,24 @@ const makeSweep = Effect.gen(function* () {
       affectsLimitRecovery(event) ? due.invalidate : Effect.void,
     ),
   );
-  yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
+  let lastRecoveryFingerprint: string | null = null;
+  const recoveryFingerprint = (current: ServerSettingsValue) =>
+    JSON.stringify([
+      current.autoResumeLimitedThreads,
+      current.snoozeLimitedThreads,
+      current.accountRotationEnabled,
+      current.accountRotationInstanceIds,
+      current.accountRotationGroups,
+      current.accountRotationByThread,
+    ]);
+  yield* forkParked(
+    Stream.runForEach(settings.streamChanges, (nextSettings) => {
+      const fingerprint = recoveryFingerprint(nextSettings);
+      if (fingerprint === lastRecoveryFingerprint) return Effect.void;
+      lastRecoveryFingerprint = fingerprint;
+      return due.invalidate;
+    }),
+  );
   return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
@@ -52,7 +72,10 @@ const makeSweep = Effect.gen(function* () {
     });
     let acted = false;
     for (const thread of candidates) {
-      if (preferences.accountRotationEnabled && Option.isSome(accountRotationOption)) {
+      if (
+        AccountRotationService.hasAnyRotationEnabled(preferences) &&
+        Option.isSome(accountRotationOption)
+      ) {
         const projection = yield* orchestrator
           .getThreadProjection(thread.id)
           .pipe(Effect.orElseSucceed(() => null));

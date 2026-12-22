@@ -441,6 +441,19 @@ const migrationEntries = [
   ],
   [150, "ActiveThreadGroupIndex", () => import("./Migrations/150_ActiveThreadGroupIndex.ts")],
   [151, "WebhookTaskDueIndex", () => import("./Migrations/151_WebhookTaskDueIndex.ts")],
+  [152, "ThreadCompletionBatches", () => import("./Migrations/152_ThreadCompletionBatches.ts")],
+  [153, "ApiModelQuota", () => import("./Migrations/153_ApiModelQuota.ts")],
+  [154, "ApiModelQuotaProvider", () => import("./Migrations/154_ApiModelQuotaProvider.ts")],
+  [
+    155,
+    "ApiQuotaTierAndProviderKeys",
+    () => import("./Migrations/155_ApiQuotaTierAndProviderKeys.ts"),
+  ],
+  [
+    156,
+    "ThreadCompletionBatchIdKey",
+    () => import("./Migrations/156_ThreadCompletionBatchIdKey.ts"),
+  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

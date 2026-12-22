@@ -531,6 +531,8 @@ export function FoldedMessageHeader(props: {
   label: string;
   /** A generic label (not a thread title) never truncates, whatever its length in the UI language. */
   fitLabel?: boolean;
+  /** Allow long summaries (e.g. batched completion headers) to wrap instead of clipping with ellipsis. */
+  wrapSummary?: boolean;
   summary: string;
   expanded: boolean;
   onToggle: () => void;
@@ -542,9 +544,17 @@ export function FoldedMessageHeader(props: {
       aria-expanded={props.expanded}
       data-scroll-anchor-ignore
       onClick={props.onToggle}
-      className="flex w-full min-w-0 items-center gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
+      className={cn(
+        "flex w-full min-w-0 gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring",
+        props.wrapSummary ? "items-start" : "items-center",
+      )}
     >
-      <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
+      <Icon
+        className={cn(
+          "size-4 shrink-0 stroke-2 text-muted-foreground",
+          props.wrapSummary && "mt-0.5",
+        )}
+      />
       <span
         className={cn(
           "shrink-0 text-muted-foreground",
@@ -554,10 +564,18 @@ export function FoldedMessageHeader(props: {
         {props.label}
       </span>
       {/* Mentioned macOS paths can be NFD; compose them like the chips in the body. */}
-      <span className="min-w-0 flex-1 truncate">{props.summary.normalize("NFC")}</span>
+      <span
+        className={cn(
+          "min-w-0 flex-1",
+          props.wrapSummary ? "whitespace-normal break-words" : "truncate",
+        )}
+      >
+        {props.summary.normalize("NFC")}
+      </span>
       <ChevronDownIcon
         className={cn(
           "size-3.5 shrink-0 text-muted-foreground transition-transform",
+          props.wrapSummary && "mt-0.5",
           props.expanded && "rotate-180",
         )}
       />
@@ -1152,6 +1170,7 @@ function UserTimelineRow({
             icon={MessagesSquareIcon}
             label={senderLabel}
             fitLabel={!senderTitle}
+            wrapSummary={!senderTitle}
             summary={foldSummary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}
