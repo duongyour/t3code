@@ -8449,12 +8449,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         sourceUserMessage === undefined
           ? null
           : DateTime.toEpochMillis(sourceUserMessage.createdAt);
-      const hasBlockingRun = projection.runs.some(
-        (candidate) =>
-          candidate.id !== targetRunId &&
-          (isLiveRun(candidate) ||
-            candidate.status === "queued" ||
-            (run !== undefined && !cancelledBeforeStart(candidate) && runRanAfter(candidate, run))),
+      // latestExecutedRun already excludes unstarted queue entries. They must stay queued
+      // until the limited turn resumes on a healthy account, then drain in delivery order.
+      const hasBlockingRun = hasLiveRun(projection);
+      const queuedMessageIds = new Set(
+        projection.runs
+          .filter((candidate) => candidate.status === "queued")
+          .map((candidate) => candidate.userMessageId),
       );
       const cancelledBeforeStartRunIds = new Set(
         projection.runs.filter(cancelledBeforeStart).map((candidate) => candidate.id),
@@ -8463,7 +8464,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         run === undefined
           ? undefined
           : projection.messages.find((message, index) => {
-              if (message.role !== "user" || message.id === run.userMessageId) return false;
+              if (
+                message.role !== "user" ||
+                message.id === run.userMessageId ||
+                queuedMessageIds.has(message.id)
+              )
+                return false;
               const messageAtMs = DateTime.toEpochMillis(message.createdAt);
               if (message.runId === run.id) {
                 return (

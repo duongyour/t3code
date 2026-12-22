@@ -136,16 +136,21 @@ export class AccountRotationWorker extends Context.Service<
           return;
         }
 
-        const projection = yield* orchestrator.getThreadProjection(threadId).pipe(
-          Effect.catchCauseIf(
-            (cause) => !Cause.hasInterruptsOnly(cause),
-            (cause) =>
-              Effect.logWarning("account rotation failed to read thread projection", {
-                threadId,
-                cause: Cause.pretty(cause),
-              }).pipe(Effect.as(null)),
-          ),
-        );
+        const projection = yield* orchestrator
+          .getThreadRecords(threadId, ["runs", "providerThreads", "turnItems", "runtimeRequests"], {
+            turnItemTypes: ["error", "run_interrupt_request"],
+            runtimeRequestStatuses: ["pending"],
+          })
+          .pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning("account rotation failed to read thread projection", {
+                  threadId,
+                  cause: Cause.pretty(cause),
+                }).pipe(Effect.as(null)),
+            ),
+          );
         if (projection === null) {
           yield* deleteWaitingEntry(threadId);
           return;
@@ -158,10 +163,7 @@ export class AccountRotationWorker extends Context.Service<
 
         const hasBusyRun = projection.runs.some(
           (run) =>
-            run.status === "preparing" ||
-            run.status === "starting" ||
-            run.status === "running" ||
-            run.status === "queued",
+            run.status === "preparing" || run.status === "starting" || run.status === "running",
         );
         const isSnoozed =
           projection.thread.snoozedUntil != null &&
@@ -410,6 +412,8 @@ export class AccountRotationWorker extends Context.Service<
             yield* enqueueThread(event.threadId);
             return;
           case "run.created":
+            // A queued report has not superseded the failed run or its pending reset wake.
+            if (event.payload.status === "queued") return;
             if (event.payload.accountRotationOfRunId === undefined) {
               yield* rotationService.clearCycleAnchor(event.threadId);
             }

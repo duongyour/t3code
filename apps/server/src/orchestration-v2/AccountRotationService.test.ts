@@ -41,6 +41,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import * as AccountRotationService from "./AccountRotationService.ts";
 import * as AccountRotationWorker from "./AccountRotationWorker.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -196,7 +197,10 @@ function makeMultiInstanceAdapter(options: {
   return {
     instanceId: options.instanceId,
     driver: options.driver,
-    getCapabilities: () => Effect.succeed(AntigravityProviderCapabilities),
+    getCapabilities: () =>
+      Effect.succeed(
+        options.driver === "codex" ? CodexProviderCapabilities : AntigravityProviderCapabilities,
+      ),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
       Effect.gen(function* () {
@@ -278,13 +282,14 @@ function failTurnWithUsageLimit(
   if (projectionTurn.nodeId === null || projectionTurn.runAttemptId === null) {
     return Effect.die("Expected running turn with non-null nodeId and runAttemptId");
   }
+  const driver = turn.turn.providerThread.driver;
   const nodeId = projectionTurn.nodeId;
   const runAttemptId = projectionTurn.runAttemptId;
   return Effect.forEach(
     [
       {
         type: "provider_turn.updated",
-        driver: ANTIGRAVITY_DRIVER,
+        driver,
         providerTurn: {
           id: projectionTurn.id,
           providerThreadId: projectionTurn.providerThreadId,
@@ -299,7 +304,7 @@ function failTurnWithUsageLimit(
       },
       {
         type: "turn.terminal",
-        driver: ANTIGRAVITY_DRIVER,
+        driver,
         providerThreadId: projectionTurn.providerThreadId,
         providerTurnId: projectionTurn.id,
         runOrdinal: turn.turn.runOrdinal,
@@ -308,8 +313,11 @@ function failTurnWithUsageLimit(
         ...(retainedRuntimeRequestIds === undefined ? {} : { retainedRuntimeRequestIds }),
         failure: {
           class: "usage_limit",
-          message: "Quota exhausted.",
-          code: "RESOURCE_EXHAUSTED",
+          message:
+            driver === "codex"
+              ? "Your workspace is out of credits. Add credits to continue."
+              : "Quota exhausted.",
+          code: driver === "codex" ? "usageLimitExceeded" : "RESOURCE_EXHAUSTED",
           retryable: null,
           resetAt: resetAtIso,
         },
@@ -712,30 +720,29 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
     readonly providersRef: Ref.Ref<ReadonlyArray<ServerProvider>>;
     readonly turns: Array<McpToolkitSupport.ScriptedStartedTurn>;
     readonly sweeps: Map<string, Effect.Effect<void>>;
+    readonly codexModel?: string;
   }) => {
+    const driver = input.codexModel ? ProviderDriverKind.make("codex") : ANTIGRAVITY_DRIVER;
     const adapters = [PRO_1, PRO_2, PRO_3].map((instanceId) =>
       makeMultiInstanceAdapter({
         instanceId,
-        driver: ANTIGRAVITY_DRIVER,
-        model: CLAUDE_MODEL,
+        driver,
+        model: input.codexModel ?? CLAUDE_MODEL,
         cwd: input.cwd,
         turns: input.turns,
       }),
     );
     const providerInstances = Object.fromEntries(
-      [PRO_1, PRO_2, PRO_3].map((id) => [
-        id,
-        { driver: ANTIGRAVITY_DRIVER, displayName: id, enabled: true },
-      ]),
+      [PRO_1, PRO_2, PRO_3].map((id) => [id, { driver, displayName: id, enabled: true }]),
     );
     const base = McpToolkitSupport.makeMcpTestBaseLayer({
       prefix: "t3-account-rotation-",
       name: "account-rotation",
       adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(adapters, {
         continuationKeys: {
-          [PRO_1]: "antigravity:instance:pro-1",
-          [PRO_2]: "antigravity:instance:pro-2",
-          [PRO_3]: "antigravity:instance:pro-3",
+          [PRO_1]: `${driver}:instance:pro-1`,
+          [PRO_2]: `${driver}:instance:pro-2`,
+          [PRO_3]: `${driver}:instance:pro-3`,
         },
       }),
       providerRegistry: Layer.succeed(
@@ -771,6 +778,223 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
 
     return workersLayer.pipe(Layer.provideMerge(base));
   };
+
+  it.effect.each(["live failure", "startup sweep"] as const)(
+    "rotates a credit-limited Codex MAIN before draining queued reports exactly once (%s)",
+    (trigger) =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("rotation-queued-reports");
+        const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const sweeps = new Map<string, Effect.Effect<void>>();
+        const threadId = ThreadId.make("thread:main-queued");
+        const driver = ProviderDriverKind.make("codex");
+        const model = "gpt-5.4";
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
+          [PRO_1, PRO_2, PRO_3].map((id) =>
+            makeProvider(id, {
+              driver,
+              models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+            }),
+          ),
+        );
+        const layer = buildIntegrationLayer({
+          cwd,
+          turns,
+          providersRef,
+          sweeps,
+          codexModel: model,
+          settings: {
+            accountRotationEnabled: false,
+            autoResumeLimitedThreads: false,
+            accountRotationGroups: [{ id: "gpt", name: "GPT", instanceIds: [PRO_1, PRO_3] }],
+            accountRotationByThread: { [threadId]: { enabled: true, groupId: "gpt" } },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const rotation = yield* AccountRotationWorker.AccountRotationWorker;
+          const watch = (status: "failed" | "running", count: number) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  ((status === "running" &&
+                    event.type === "provider-turn.updated" &&
+                    event.payload.status === "running") ||
+                    (status === "failed" &&
+                      event.type === "run.updated" &&
+                      event.payload.status === "failed")) &&
+                  turns.length === count,
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+          const read = () => orchestrator.getThreadProjection(threadId);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-main"),
+            threadId,
+            projectId: ProjectId.make("project:queue"),
+            title: "MAIN",
+            modelSelection: { instanceId: PRO_1, model },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const started = yield* watch("running", 1);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("main-start"),
+            threadId,
+            messageId: MessageId.make("main-start"),
+            text: "Work on task",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(started);
+          const initial = yield* read();
+          const reports = [MessageId.make("notify-done:a"), MessageId.make("notify-done:b")];
+          for (const id of reports) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(id),
+              threadId,
+              messageId: id,
+              text: "Worker report " + id,
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              explicitQueue: true,
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+          }
+          const queued = (yield* read()).runs.filter((run) => run.status === "queued");
+          assert.deepEqual(
+            queued.map((run) => run.userMessageId),
+            reports,
+          );
+          const mergedText = "Worker report A with additional results";
+          yield* orchestrator.dispatch({
+            type: "queued-run.edit",
+            commandId: CommandId.make("notify-done-merge:extra"),
+            threadId,
+            runId: queued[0]!.id,
+            text: mergedText,
+          });
+          const catalog = yield* Ref.get(providersRef);
+          if (trigger === "startup sweep") yield* Ref.set(providersRef, [catalog[0]!]);
+          const failed = yield* watch("failed", 1);
+          const rotated = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.created" &&
+                event.payload.accountRotationOfRunId === initial.runs[0]!.id,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          const resumed = yield* watch("running", 2);
+          yield* failTurnWithUsageLimit(
+            turns[0]!,
+            initial.providerTurns[0]!,
+            null,
+            yield* DateTime.now,
+          );
+          yield* Fiber.join(failed);
+          yield* rotation.drain;
+          if (trigger === "startup sweep") {
+            yield* worker.drain();
+            yield* rotation.drain;
+            assert.lengthOf((yield* read()).runs, 3);
+            yield* Ref.set(providersRef, catalog);
+            yield* TestClock.adjust("50 minutes");
+            yield* sweeps.get("account-rotation")!;
+          }
+          yield* Fiber.join(rotated);
+          yield* worker.drain();
+          const after = yield* read();
+          const continuations = after.runs.filter(
+            (run) => run.accountRotationOfRunId === initial.runs[0]!.id,
+          );
+          assert.lengthOf(continuations, 1);
+          assert.equal(continuations[0]!.providerInstanceId, PRO_3);
+          yield* Fiber.join(resumed);
+          for (const [index, report] of queued.entries()) {
+            const current = yield* read();
+            const turn = turns[index + 1]!;
+            const pt = current.providerTurns.find(
+              (item) => item.runAttemptId === turn.turn.attemptId,
+            )!;
+            const running = yield* watch("running", index + 3);
+            const completed = yield* orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "run.updated" &&
+                  event.payload.activeAttemptId === turn.turn.attemptId &&
+                  event.payload.status === "completed",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+            const released = yield* orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "run.updated" &&
+                  event.payload.id === report.id &&
+                  event.payload.status !== "queued",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+            yield* Queue.offer(turn.events, {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: { ...pt, status: "completed", completedAt: yield* DateTime.now },
+            });
+            yield* Queue.offer(turn.events, {
+              type: "turn.terminal",
+              driver,
+              providerThreadId: pt.providerThreadId,
+              providerTurnId: pt.id,
+              runOrdinal: turn.turn.runOrdinal,
+              status: "completed",
+              failure: null,
+              threadDisposition: "reusable",
+            });
+            yield* Fiber.join(completed);
+            yield* worker.drain();
+            yield* Fiber.join(released);
+            yield* worker.drain();
+            yield* Fiber.join(running);
+            const next = yield* read();
+            const active = next.runs.find((run) => run.status === "running");
+            assert.equal(active?.id, report.id);
+            assert.equal(active?.providerInstanceId, PRO_3);
+            assert.lengthOf(
+              next.messages.filter((message) => message.id === report.userMessageId),
+              1,
+            );
+          }
+          assert.lengthOf(turns, 4);
+          const final = yield* read();
+          assert.lengthOf(final.runs, 4);
+          assert.equal(
+            final.messages.find((message) => message.id === reports[0])?.text,
+            mergedText,
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 
   it.effect(
     "rotates Pro 1 -> Pro 2 -> Pro 3 with autoResumeLimitedThreads false and stops when pool is exhausted",
