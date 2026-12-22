@@ -208,8 +208,8 @@ const make = Effect.gen(function* () {
       ? normalizeProvider(explicitProvider)
       : extractModelProvider(rawModel);
     if (providerHint !== undefined) {
-      const exact = limitsCache.get(limitCacheKey(tier, providerHint, modelKey));
-      if (exact !== undefined) return exact;
+      // Never fall back to another provider's rule when a provider was explicitly named.
+      return limitsCache.get(limitCacheKey(tier, providerHint, modelKey));
     }
     const googleRule = limitsCache.get(limitCacheKey(tier, "google", modelKey));
     if (googleRule !== undefined) return googleRule;

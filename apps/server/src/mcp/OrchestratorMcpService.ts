@@ -1662,8 +1662,31 @@ const make = Effect.gen(function* () {
   let completionDbWriteChain: Promise<void> = Promise.resolve();
   const deliveredBatchIds = new Set<string>();
   const deliveredRunKeys = new Set<string>();
+  const pendingDeliveryRunKeys = new Set<string>();
   const deliveryRunKey = (senderThreadId: string, targetThreadId: string, runId: string) =>
     `${senderThreadId}\0${targetThreadId}\0${runId}`;
+  const markPendingDeliveryRuns = (
+    senderThreadId: string,
+    reports: ReadonlyArray<{
+      readonly targetThreadId: string;
+      readonly expectedRunId: string | null;
+    }>,
+    pending: boolean,
+  ) => {
+    for (const report of reports) {
+      if (!report.expectedRunId) continue;
+      const key = deliveryRunKey(senderThreadId, report.targetThreadId, report.expectedRunId);
+      if (pending) {
+        pendingDeliveryRunKeys.add(key);
+        if (pendingDeliveryRunKeys.size > 4096) {
+          const oldest = pendingDeliveryRunKeys.values().next().value;
+          if (oldest !== undefined) pendingDeliveryRunKeys.delete(oldest);
+        }
+      } else {
+        pendingDeliveryRunKeys.delete(key);
+      }
+    }
+  };
   const recordDeliveredBatchId = (
     batchId: string,
     senderThreadId?: string,
@@ -1697,23 +1720,36 @@ const make = Effect.gen(function* () {
   const maxBatchRetryTtlMs = 6 * 60 * 60 * 1000;
   setCompletionNotificationDispatcher((notification) => {
     if (deliveredBatchIds.has(notification.batchId)) return;
+    markPendingDeliveryRuns(notification.senderThreadId, notification.reports, true);
     const commandId = CommandId.make(`notify-done:${notification.batchId}`);
     const messageId = MessageId.make(`notify-done:${notification.batchId}`);
+    const retryDelaysLast = retryDelaysMs[retryDelaysMs.length - 1]!;
     let deadlineMs =
       notification.createdAtMs > 0 ? notification.createdAtMs + maxBatchRetryTtlMs : 0;
 
     // #17: Hold senderDispatchChains only for a single attempt so a failing batch never blocks
     // later batches (including immediate reports) during retry backoff.
     const scheduleAttempt = (attempt: number) => {
-      if (deliveredBatchIds.has(notification.batchId)) return;
+      if (deliveredBatchIds.has(notification.batchId)) {
+        markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
+        return;
+      }
       const previousDispatch =
         senderDispatchChains.get(notification.senderThreadId) ?? Promise.resolve();
       const runAttempt = (): Promise<number | null> =>
         runCompletionDb(
           Effect.gen(function* () {
-            if (deliveredBatchIds.has(notification.batchId)) return null;
+            if (deliveredBatchIds.has(notification.batchId)) {
+              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
+              return null;
+            }
+            const nowAttemptMs = DateTime.toEpochMillis(yield* DateTime.now);
             if (deadlineMs === 0) {
-              deadlineMs = DateTime.toEpochMillis(yield* DateTime.now) + maxBatchRetryTtlMs;
+              deadlineMs = nowAttemptMs + maxBatchRetryTtlMs;
+            }
+            if (nowAttemptMs >= deadlineMs) {
+              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
+              return null;
             }
             const latestSettings = yield* serverSettings.getSettings.pipe(
               Effect.orElseSucceed(() => null),
@@ -1724,6 +1760,7 @@ const make = Effect.gen(function* () {
                 latestSettings?.notifySenderOnDoneByThread[report.targetThreadId] !== false,
             );
             if (allowedReports.length === 0) {
+              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
               recordDeliveredBatchId(
                 notification.batchId,
                 notification.senderThreadId,
@@ -1842,6 +1879,11 @@ const make = Effect.gen(function* () {
                       Effect.orElseSucceed(() => false),
                     );
                   if (merged) {
+                    markPendingDeliveryRuns(
+                      notification.senderThreadId,
+                      notification.reports,
+                      false,
+                    );
                     recordDeliveredBatchId(
                       notification.batchId,
                       notification.senderThreadId,
@@ -1878,6 +1920,7 @@ const make = Effect.gen(function* () {
                 ),
               );
             if (sent) {
+              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
               recordDeliveredBatchId(
                 notification.batchId,
                 notification.senderThreadId,
@@ -1886,10 +1929,11 @@ const make = Effect.gen(function* () {
               markBatchDelivered(notification.batchId);
               return null;
             }
-            const nowRetryMs = DateTime.toEpochMillis(yield* DateTime.now);
-            if (nowRetryMs < deadlineMs) {
-              return retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1]!;
+            const remainingMs = deadlineMs - DateTime.toEpochMillis(yield* DateTime.now);
+            if (remainingMs > 0) {
+              return Math.min(retryDelaysMs[attempt] ?? retryDelaysLast, remainingMs);
             }
+            markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
             return null;
           }),
         );
@@ -4867,6 +4911,7 @@ const make = Effect.gen(function* () {
                   ),
           ),
         );
+      let rotationGroupWarning: string | undefined;
       if (input.rotationGroupId !== undefined && !result.dispatch.replayed) {
         const persistGroup = serverSettings.updateSettings({
           accountRotationByThread: {
@@ -4878,19 +4923,27 @@ const make = Effect.gen(function* () {
         });
         yield* persistGroup.pipe(
           Effect.catchCause(() => persistGroup),
-          Effect.catchCause((cause) =>
-            Effect.logError("Failed to persist thread account rotation group after accepted send", {
-              threadId: input.threadId,
-              rotationGroupId: input.rotationGroupId,
-              cause,
-            }),
-          ),
+          Effect.catchCause((cause) => {
+            rotationGroupWarning =
+              "Message was sent with the requested rotation group, but saving that group as the thread default failed.";
+            return Effect.logError(
+              "Failed to persist thread account rotation group after accepted send",
+              {
+                threadId: input.threadId,
+                rotationGroupId: input.rotationGroupId,
+                cause,
+              },
+            );
+          }),
         );
       }
       const alreadyNotifiedOrRegistered =
         result.dispatch.replayed &&
         parent !== undefined &&
-        (deliveredRunKeys.has(deliveryRunKey(parent.thread.id, target.thread.id, result.run.id)) ||
+        (pendingDeliveryRunKeys.has(
+          deliveryRunKey(parent.thread.id, target.thread.id, result.run.id),
+        ) ||
+          deliveredRunKeys.has(deliveryRunKey(parent.thread.id, target.thread.id, result.run.id)) ||
           hasCompletionNotifyEntry({
             senderThreadId: parent.thread.id,
             targetThreadId: target.thread.id,
@@ -4968,6 +5021,7 @@ const make = Effect.gen(function* () {
         status: result.run.status,
         delivery: result.delivery,
         ...(result.read === undefined ? {} : { read: result.read }),
+        ...(rotationGroupWarning === undefined ? {} : { warning: rotationGroupWarning }),
       } satisfies OrchestratorMcpThreadSendResult;
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {

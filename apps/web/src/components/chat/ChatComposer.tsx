@@ -3291,6 +3291,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     Map<string, { readonly baselineRunId: string; reviewRunId: string | null }>
   >(new Map());
   const reviewFailedThreadRef = useRef<Set<string>>(new Set());
+  const prevAutoTabEnabledByThreadRef = useRef<Map<string, boolean>>(new Map());
+  const prevAssistantAutoSendByThreadRef = useRef<Map<string, boolean>>(new Map());
   const autoTabRoundsRef = useRef<Map<string, number>>(new Map());
   const activeThreadIdRef = useRef(routeThreadId);
   activeThreadIdRef.current = routeThreadId;
@@ -3386,6 +3388,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       reviewInFlightThreadRef.current.delete(threadId);
       reviewFailedThreadRef.current.delete(threadId);
     }
+    // Clear prior review failure latch when the user explicitly re-enables Auto Tab or Assistant.
+    const prevAutoTab = prevAutoTabEnabledByThreadRef.current.get(threadId) === true;
+    const prevAssistantAutoSend = prevAssistantAutoSendByThreadRef.current.get(threadId) === true;
+    if ((!prevAutoTab && autoTabEnabled) || (!prevAssistantAutoSend && assistantAutoSend)) {
+      reviewFailedThreadRef.current.delete(threadId);
+    }
+    prevAutoTabEnabledByThreadRef.current.set(threadId, autoTabEnabled);
+    prevAssistantAutoSendByThreadRef.current.set(threadId, assistantAutoSend);
     const reviewTracking = reviewInFlightThreadRef.current.get(threadId);
     if (reviewTracking !== undefined) {
       if (reviewTracking.reviewRunId === null && latestRunId !== reviewTracking.baselineRunId) {
@@ -3423,7 +3433,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         return;
       }
     }
-    if (reviewFailedThreadRef.current.has(threadId)) return;
     const canAutoSubmit =
       !isComposerApprovalState &&
       !activePendingProgress &&
@@ -3436,6 +3445,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       reviewOnDoneEnabled &&
       props.todoListAllCompleted === true &&
       !reviewedCompletedPlanRef.current.has(threadId) &&
+      !reviewFailedThreadRef.current.has(threadId) &&
       canAutoSubmit;
     if (reviewPending) {
       const timer = window.setTimeout(() => {

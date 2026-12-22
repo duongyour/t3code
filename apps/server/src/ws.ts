@@ -4010,7 +4010,7 @@ const layerWsRpc = (
                             row.cooldownUntilMs > nowMs,
                         );
                       // R5 & #22: never call clearInstanceCooldown across unrelated tiers/providers;
-                      // clear only AccountRotationService's memory cooldown when no DB cooldown remains.
+                      // only clear RAM cooldown for accounts actually covered by this reset scope.
                       if (input.instanceId !== undefined) {
                         if (hasRemainingCooldown(input.instanceId)) return;
                         yield* rotationService.value.clearCooldown(
@@ -4019,14 +4019,19 @@ const layerWsRpc = (
                         );
                         return;
                       }
+                      if (input.modelKey !== undefined || input.provider !== undefined) {
+                        return;
+                      }
                       const candidateIds = new Set<string>([
                         ...Object.keys(snapshot.tierByInstance),
                         ...snapshot.usage.map((row) => row.instanceId),
                       ]);
                       yield* Effect.forEach(
-                        Array.from(candidateIds).filter(
-                          (instanceId) => !hasRemainingCooldown(instanceId),
-                        ),
+                        Array.from(candidateIds).filter((instanceId) => {
+                          const instanceTier = snapshot.tierByInstance[instanceId] ?? "free";
+                          if (input.tier !== undefined && instanceTier !== input.tier) return false;
+                          return !hasRemainingCooldown(instanceId);
+                        }),
                         (instanceId) =>
                           rotationService.value.clearCooldown(ProviderInstanceId.make(instanceId), {
                             clearApiQuota: false,
