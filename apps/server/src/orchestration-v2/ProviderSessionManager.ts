@@ -3357,12 +3357,15 @@ export const layerWithOptions = (
               Duration.millis(retryDelayMs),
             );
             const runNormalWatchdog = Effect.gen(function* () {
-              // Only a thread that stayed silent for a whole window has stalled.
-              do {
-                activeSinceCheck.delete(item.providerTurnId);
-                yield* Effect.sleep(window);
-              } while (activeSinceCheck.has(item.providerTurnId));
-              yield* stopStalledRetry(item, false);
+              // Only a thread that stayed silent for a whole window (including across projection await) has stalled.
+              for (;;) {
+                do {
+                  activeSinceCheck.delete(item.providerTurnId);
+                  yield* Effect.sleep(window);
+                } while (activeSinceCheck.has(item.providerTurnId));
+                const stopped = yield* stopStalledRetry(item, true);
+                if (stopped !== false || runningRetries.get(item.providerTurnId) !== item) return;
+              }
             });
             const rotationEnabledForThread =
               isLongUsageLimitRetry && Option.isSome(serverSettings)

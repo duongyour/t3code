@@ -90,8 +90,8 @@ export const ApiQuotaUpdateUsageInput = Schema.Union([
     instanceId: TrimmedNonEmptyString,
     tier: Schema.optional(ApiQuotaTier),
     modelKey: TrimmedNonEmptyString,
-    requestsToday: Schema.Number,
-    tokensToday: Schema.Number,
+    requestsToday: Schema.optional(Schema.Number),
+    tokensToday: Schema.optional(Schema.Number),
   }),
   Schema.Struct({
     action: Schema.Literal("reset"),

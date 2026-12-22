@@ -2306,6 +2306,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } as Event;
     });
 
+  const notifyTerminalRuns = (
+    events: ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">>,
+    fallbackNowMs: number,
+  ) => {
+    for (const event of events) {
+      if (event.type !== "run.updated") continue;
+      const runPayload = event.payload as Extract<
+        OrchestrationV2DomainEvent,
+        { readonly type: "run.updated" }
+      >["payload"];
+      const runStatus = runPayload.status;
+      if (
+        runStatus !== "completed" &&
+        runStatus !== "failed" &&
+        runStatus !== "interrupted" &&
+        runStatus !== "cancelled"
+      ) {
+        continue;
+      }
+      triggerCompletionNotify({
+        targetThreadId: event.threadId,
+        runId: runPayload.id,
+        status: runStatus,
+        finalMessage: null,
+        nowMs: DateTime.toEpochMillis(event.occurredAt) || fallbackNowMs,
+      });
+    }
+  };
+
   const writeSystemEvents =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
     Effect.fnUntraced(function* (
@@ -2315,6 +2344,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       const withIds = yield* Effect.forEach(events, (event) => makeSystemEvent(event));
       yield* eventSink.writeWithEffects({ events: withIds, effects, ...options });
+      notifyTerminalRuns(
+        events,
+        events.at(-1)?.occurredAt !== undefined
+          ? DateTime.toEpochMillis(events.at(-1)!.occurredAt)
+          : 0,
+      );
     });
 
   const completionDeliveryRun = (
@@ -19228,26 +19263,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Settle completion-notify batches for any run that reached a terminal state (including
     // queued-run.cancel, thread.stop, and pre-turn workspace failures without provider turns).
-    const committedNowMs = DateTime.toEpochMillis(acceptedAt);
-    for (const { event } of committed.storedEvents) {
-      if (event.type !== "run.updated") continue;
-      const runStatus = event.payload.status;
-      if (
-        runStatus !== "completed" &&
-        runStatus !== "failed" &&
-        runStatus !== "interrupted" &&
-        runStatus !== "cancelled"
-      ) {
-        continue;
-      }
-      triggerCompletionNotify({
-        targetThreadId: event.threadId,
-        runId: event.payload.id,
-        status: runStatus,
-        finalMessage: null,
-        nowMs: committedNowMs,
-      });
-    }
+    notifyTerminalRuns(
+      committed.storedEvents.map(({ event }) => event),
+      DateTime.toEpochMillis(acceptedAt),
+    );
     // No run update follows a Stop that reaches a failed restart continuation before its retry.
     if (command.type === "thread.stop" || command.type === "run.interrupt") {
       for (const { event } of committed.storedEvents) {

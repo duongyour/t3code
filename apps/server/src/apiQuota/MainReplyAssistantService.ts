@@ -452,6 +452,7 @@ const make = Effect.gen(function* () {
     const directCandidates: DirectApiCandidate[] = [];
     const seenDirectKeys = new Set<string>();
     const providerCandidates: ProviderCandidate[] = [];
+    let discoverySecretError: string | null = null;
 
     const addDirectGeminiCandidates = (
       instanceId: string,
@@ -659,9 +660,20 @@ const make = Effect.gen(function* () {
           );
           continue;
         }
-        const apiKey = yield* requireSettingsSecret(secrets, cfg.apiKey).pipe(
-          Effect.orElseSucceed(() => ""),
-        );
+        const resolvedKey = yield* requireSettingsSecret(secrets, cfg.apiKey).pipe(Effect.result);
+        if (resolvedKey._tag === "Failure") {
+          const err = resolvedKey.failure;
+          const message =
+            typeof err === "object" &&
+            err !== null &&
+            "message" in err &&
+            typeof err.message === "string"
+              ? err.message
+              : `Unable to resolve secret for ${cfg.label || generatorId}.`;
+          discoverySecretError = message;
+          continue;
+        }
+        const apiKey = resolvedKey.success;
         if (!apiKey.trim()) continue;
         const driver = TEXT_GENERATOR_DRIVERS[cfg.kind];
         const listed = yield* driver
@@ -716,9 +728,36 @@ const make = Effect.gen(function* () {
       }
     }
 
+    // #28: When rotation is enabled and direct HTTP candidates are present, also allow falling
+    // back to defaultModelSelection if every direct HTTP candidate fails (e.g. 503 overload).
+    if (
+      rotationEnabled &&
+      directCandidates.length > 0 &&
+      providerCandidates.length === 0 &&
+      settings.defaultModelSelection &&
+      (!allowlist || allowlist.has(settings.defaultModelSelection.instanceId)) &&
+      settings.providerInstances[settings.defaultModelSelection.instanceId]?.enabled !== false
+    ) {
+      const defaultStatus = yield* apiQuota.getRotationStatus({
+        instanceId: settings.defaultModelSelection.instanceId,
+        model: settings.defaultModelSelection.model,
+        nowMs,
+      });
+      if (!(defaultStatus.managed && defaultStatus.exhausted)) {
+        providerCandidates.push({
+          kind: "provider",
+          instanceId: settings.defaultModelSelection.instanceId,
+          selection: settings.defaultModelSelection,
+          score: 10,
+        });
+      }
+    }
+
     if (directCandidates.length === 0 && providerCandidates.length === 0) {
       return yield* new ApiQuotaError({
-        message: "No assistant account or API key available. Pick a model in the Assistant card.",
+        message:
+          discoverySecretError ??
+          "No assistant account or API key available. Pick a model in the Assistant card.",
       });
     }
 

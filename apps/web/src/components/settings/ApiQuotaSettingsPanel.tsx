@@ -494,20 +494,27 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
       const targetProvider = providers.find((provider) => provider.instanceId === instanceId);
       const builtInModels = (targetProvider?.models ?? []).filter((model) => !model.isCustom);
       if (targetProvider && builtInModels.length > 0) {
+        const currentHiddenSet = new Set(
+          environmentSettings.providerModelPreferences?.[targetProvider.instanceId]?.hiddenModels ??
+            [],
+        );
         if (tier === "free") {
           const paidHidden = computeFreeApiHiddenModels(builtInModels, result.value.limits);
+          const newlyHidden = paidHidden.filter((slug) => !currentHiddenSet.has(slug));
           const existingAutoHidden = readFreeApiAutoHiddenModels(environmentId, instanceId);
           writeFreeApiAutoHiddenModels(environmentId, instanceId, [
             ...existingAutoHidden,
-            ...paidHidden,
+            ...newlyHidden,
           ]);
-          void updateModelPreferences({
-            setModelsHidden: paidHidden.map((model) => ({
-              provider: targetProvider.instanceId,
-              model,
-              hidden: true,
-            })),
-          });
+          if (newlyHidden.length > 0) {
+            void updateModelPreferences({
+              setModelsHidden: newlyHidden.map((model) => ({
+                provider: targetProvider.instanceId,
+                model,
+                hidden: true,
+              })),
+            });
+          }
         } else {
           const autoHidden = readFreeApiAutoHiddenModels(environmentId, instanceId);
           writeFreeApiAutoHiddenModels(environmentId, instanceId, []);
@@ -666,12 +673,13 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
       return;
     }
     let nextSnapshot = limitResult.value;
-    const usageChanged =
-      editor.requestsToday.trim() !== editor.originalRequestsToday ||
-      editor.tokensToday.trim() !== editor.originalTokensToday;
-    if (editor.editUsage && usageChanged && selectedAccount !== ALL_ACCOUNTS_VALUE) {
-      const reqs = parseNullableNumber(editor.requestsToday) ?? 0;
-      const toks = parseNullableNumber(editor.tokensToday) ?? 0;
+    const requestsChanged = editor.requestsToday.trim() !== editor.originalRequestsToday;
+    const tokensChanged = editor.tokensToday.trim() !== editor.originalTokensToday;
+    if (
+      editor.editUsage &&
+      (requestsChanged || tokensChanged) &&
+      selectedAccount !== ALL_ACCOUNTS_VALUE
+    ) {
       const usageResult = await updateApiQuotaUsage({
         environmentId,
         input: {
@@ -679,8 +687,10 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
           instanceId: selectedAccount,
           tier: activeTier,
           modelKey,
-          requestsToday: reqs,
-          tokensToday: toks,
+          ...(requestsChanged
+            ? { requestsToday: parseNullableNumber(editor.requestsToday) ?? 0 }
+            : {}),
+          ...(tokensChanged ? { tokensToday: parseNullableNumber(editor.tokensToday) ?? 0 } : {}),
         },
       });
       if (usageResult._tag !== "Success") {

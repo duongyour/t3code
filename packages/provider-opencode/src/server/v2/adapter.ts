@@ -181,6 +181,7 @@ interface ActiveTurn {
   steps: number;
   readonly models: Set<string>;
   lastStep: Tokens | undefined;
+  lastStepAt: DateTime.Utc | undefined;
   before: string | null | undefined;
   compaction: { readonly nativeId: string; readonly startedAt: DateTime.Utc } | undefined;
   compactions: number;
@@ -1724,7 +1725,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         },
       });
       // The pre-compaction step would otherwise settle the turn as its newest usage.
-      if (status === "completed") turn.lastStep = undefined;
+      if (status === "completed") {
+        turn.lastStep = undefined;
+        turn.lastStepAt = undefined;
+      }
       if (status === "completed" && state.providerThread.contextUsage !== null) {
         state.providerThread = {
           ...state.providerThread,
@@ -1838,6 +1842,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       steps: 0,
       models: new Set(),
       lastStep: undefined,
+      lastStepAt: undefined,
       before: undefined,
       compaction: undefined,
       compactions: 0,
@@ -2679,7 +2684,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         turnTokenUsage: turnTokenUsage(turn, terminal.status),
         ...(lastStep === undefined
           ? {}
-          : { tokenUsage: stepTokenUsage(lastStep, window, completedAt) }),
+          : { tokenUsage: stepTokenUsage(lastStep, window, turn.lastStepAt ?? completedAt) }),
       });
       // Subagent turns are runless; their calls own settlement.
       if (state.subagent !== undefined) {
@@ -3264,6 +3269,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           if (tokens === undefined) return;
           turn.steps += 1;
           turn.lastStep = tokens;
+          const stepAt = yield* DateTime.now;
+          turn.lastStepAt = stepAt;
           turn.usage.input += tokens.input + tokens.cache.read + tokens.cache.write;
           turn.usage.cached += tokens.cache.read;
           turn.usage.cacheWrite += tokens.cache.write;
@@ -3279,7 +3286,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           // A long turn, like a subagent's only one, would otherwise show no context usage until it ends.
           return yield* emitProviderTurn(turn, {
             ...turn.providerTurn,
-            tokenUsage: stepTokenUsage(tokens, stepWindow, yield* DateTime.now),
+            tokenUsage: stepTokenUsage(tokens, stepWindow, stepAt),
           });
         }
         case "session.retry.scheduled":

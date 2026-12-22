@@ -529,18 +529,23 @@ const make = Effect.gen(function* () {
         if (input.action === "set") {
           const modelKey = normalizeApiQuotaModelKey(input.modelKey);
           const tier = input.tier ?? tierCache.get(input.instanceId) ?? "free";
-          const requests = Math.max(0, Math.round(input.requestsToday));
-          const tokens = Math.max(0, Math.round(input.tokensToday));
           const key = usageKey(input.instanceId, tier, modelKey);
           const existing = usageCache.get(key);
+          const existingRequests = existing?.dayBucket === dayBucket ? existing.requestsToday : 0;
           const existingTotal =
             existing?.dayBucket === dayBucket
               ? existing.inputTokensToday + existing.outputTokensToday
               : 0;
+          const hasRequests = input.requestsToday !== undefined;
+          const hasTokens = input.tokensToday !== undefined;
+          const requests = hasRequests
+            ? Math.max(0, Math.round(input.requestsToday!))
+            : existingRequests;
+          const tokens = hasTokens ? Math.max(0, Math.round(input.tokensToday!)) : existingTotal;
           let nextInput = tokens;
           let nextOutput = 0;
           if (existing && existing.dayBucket === dayBucket && existingTotal > 0) {
-            if (tokens === existingTotal) {
+            if (!hasTokens || tokens === existingTotal) {
               nextInput = existing.inputTokensToday;
               nextOutput = existing.outputTokensToday;
             } else {
@@ -574,12 +579,12 @@ const make = Effect.gen(function* () {
               ${nowMs}
             )
             ON CONFLICT(instance_id, tier, model_key, day_bucket) DO UPDATE SET
-              requests_today = excluded.requests_today,
-              input_tokens_today = excluded.input_tokens_today,
-              output_tokens_today = excluded.output_tokens_today,
+              requests_today = CASE WHEN ${hasRequests ? 1 : 0} = 1 THEN excluded.requests_today ELSE api_quota_usage.requests_today END,
+              input_tokens_today = CASE WHEN ${hasTokens ? 1 : 0} = 1 THEN excluded.input_tokens_today ELSE api_quota_usage.input_tokens_today END,
+              output_tokens_today = CASE WHEN ${hasTokens ? 1 : 0} = 1 THEN excluded.output_tokens_today ELSE api_quota_usage.output_tokens_today END,
               updated_at_ms = excluded.updated_at_ms
           `;
-          if (requests === 0 && tokens === 0) {
+          if (hasRequests && hasTokens && requests === 0 && tokens === 0) {
             minuteWindows.delete(key);
           }
         } else if (input.instanceId && input.modelKey) {

@@ -158,12 +158,15 @@ function candidateRemainingQuotaPercent(
   if (provider.driver === "cursor" && /^(auto|default|grok|composer)/.test(model)) {
     const autoWin = relevant.find((window) => window.id === "autoPercentUsed");
     const apiWin = relevant.find((window) => window.id === "apiPercentUsed");
+    const otherPcts = relevant
+      .filter((window) => window.id !== "autoPercentUsed" && window.id !== "apiPercentUsed")
+      .map((window) => remainingPercent(window));
     if (autoWin !== undefined && apiWin !== undefined) {
-      const otherPcts = relevant
-        .filter((window) => window.id !== "autoPercentUsed" && window.id !== "apiPercentUsed")
-        .map((window) => remainingPercent(window));
       const combinedCursorPct = Math.max(remainingPercent(autoWin), remainingPercent(apiWin));
       return Math.min(combinedCursorPct, ...otherPcts);
+    }
+    if (autoWin === undefined && apiWin !== undefined) {
+      return otherPcts.length > 0 ? Math.min(...otherPcts) : null;
     }
   }
   return Math.min(...relevant.map((window) => remainingPercent(window)));
@@ -388,6 +391,7 @@ export class AccountRotationService extends Context.Service<
       readonly threadWorktreePath?: string | null;
       readonly modelSelection: ModelSelection;
       readonly fallbackDriver?: ProviderDriverKind;
+      readonly rotationGroupIdOverride?: string | null;
     }) => Effect.Effect<ModelSelection | null>;
     readonly shouldDeferLimitRecovery: (
       projection: Pick<
@@ -615,11 +619,17 @@ export class AccountRotationService extends Context.Service<
             if (!isWake && attemptedSet.has(candidate.instanceId)) continue;
             const compatibleModel = isHealthyCandidate(candidate);
             if (compatibleModel === null) continue;
+            const providerPct = candidateRemainingQuotaPercent(
+              candidate,
+              compatibleModel,
+              input.nowMs,
+            );
+            const apiStatus = apiQuotaStatuses?.get(candidate.instanceId);
+            const apiPct = apiStatus?.managed ? apiStatus.remainingPercent : null;
             const remaining =
-              candidateRemainingQuotaPercent(candidate, compatibleModel, input.nowMs) ??
-              (apiQuotaStatuses?.get(candidate.instanceId)?.managed
-                ? apiQuotaStatuses.get(candidate.instanceId)!.remainingPercent
-                : null);
+              providerPct !== null && apiPct !== null
+                ? Math.min(providerPct, apiPct)
+                : (providerPct ?? apiPct);
             // Prefer candidates with higher known remaining quota; unknown stays neutral (50) and round-robin breaks ties.
             const score = remaining ?? 50;
             if (nextInstanceId === null || score > bestScore) {
@@ -795,9 +805,25 @@ export class AccountRotationService extends Context.Service<
           readonly threadWorktreePath?: string | null;
           readonly modelSelection: ModelSelection;
           readonly fallbackDriver?: ProviderDriverKind;
+          readonly rotationGroupIdOverride?: string | null;
         }) {
-          const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
-          if (settings === null) return null;
+          const baseSettings = yield* serverSettings.getSettings.pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          if (baseSettings === null) return null;
+          const settings =
+            input.rotationGroupIdOverride === undefined
+              ? baseSettings
+              : {
+                  ...baseSettings,
+                  accountRotationByThread: {
+                    ...baseSettings.accountRotationByThread,
+                    [input.threadId]: {
+                      enabled: input.rotationGroupIdOverride !== null,
+                      groupId: input.rotationGroupIdOverride,
+                    },
+                  },
+                };
           const policy = resolveThreadRotationPolicy(settings, input.threadId);
           if (!policy.enabled) return null;
           const providers = yield* getProviders;

@@ -3287,7 +3287,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !hasDraftExtras;
   const lastAutoTabKeyByThreadRef = useRef<Map<string, string>>(new Map());
   const reviewedCompletedPlanRef = useRef<Set<string>>(new Set());
-  const reviewInFlightThreadRef = useRef<Set<string>>(new Set());
+  const reviewInFlightThreadRef = useRef<Map<string, string>>(new Map());
   const autoTabRoundsRef = useRef<Map<string, number>>(new Map());
   const activeThreadIdRef = useRef(routeThreadId);
   activeThreadIdRef.current = routeThreadId;
@@ -3382,6 +3382,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       reviewedCompletedPlanRef.current.delete(threadId);
       reviewInFlightThreadRef.current.delete(threadId);
     }
+    const awaitingReviewBaselineRun = reviewInFlightThreadRef.current.get(threadId);
+    if (awaitingReviewBaselineRun !== undefined) {
+      if (phase !== "running" && latestRunId !== awaitingReviewBaselineRun) {
+        reviewInFlightThreadRef.current.delete(threadId);
+        reviewedCompletedPlanRef.current.add(threadId);
+      } else {
+        return;
+      }
+    }
     const canAutoSubmit =
       !isComposerApprovalState &&
       !activePendingProgress &&
@@ -3394,12 +3403,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       reviewOnDoneEnabled &&
       props.todoListAllCompleted === true &&
       !reviewedCompletedPlanRef.current.has(threadId) &&
-      !reviewInFlightThreadRef.current.has(threadId) &&
       canAutoSubmit;
     if (reviewPending) {
       const timer = window.setTimeout(() => {
         if (!autoSubmitReadyRef.current || reviewInFlightThreadRef.current.has(threadId)) return;
-        reviewInFlightThreadRef.current.add(threadId);
+        const baselineRunId = latestRunId;
+        reviewInFlightThreadRef.current.set(threadId, baselineRunId);
         const reviewPrompt =
           "Review the completed plan steps against the goal (read-only: check for bugs, missing tests, broken callers, and edge cases).";
         dismissPromptSuggestion();
@@ -3411,17 +3420,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           [],
           true,
         );
-        void Promise.resolve(onSend({ preventDefault: () => {} }))
-          .then(() => {
-            reviewedCompletedPlanRef.current.add(threadId);
-          })
-          .finally(() => {
-            reviewInFlightThreadRef.current.delete(threadId);
-          });
+        void Promise.resolve(onSend({ preventDefault: () => {} })).catch(() => {
+          reviewInFlightThreadRef.current.delete(threadId);
+        });
       }, 1000);
       return () => window.clearTimeout(timer);
     }
-    if (reviewInFlightThreadRef.current.has(threadId)) return;
     if (assistantAutoSend && latestRunId.length > 0 && canAutoSubmit) {
       const apiKey = `${threadId}:${latestRunId}`;
       if (lastApiSuggestKeyByThreadRef.current.get(threadId) !== apiKey) {

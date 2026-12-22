@@ -1812,8 +1812,14 @@ const make = Effect.gen(function* () {
           }
           const message = formatCompletionNotificationMessage(enrichedReports);
           const retryDelaysMs = [5_000, 15_000, 45_000, 120_000, 300_000];
+          const maxRetryDurationMs = 6 * 60 * 60 * 1000;
+          const startedRetryAtMs = DateTime.toEpochMillis(yield* DateTime.now);
           let delivered = false;
-          for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+          for (let attempt = 0; ; attempt += 1) {
+            if (deliveredBatchIds.has(notification.batchId)) {
+              delivered = true;
+              break;
+            }
             const sent = yield* threadManagement
               .sendToThread({
                 projectId: notification.senderProjectId,
@@ -1841,10 +1847,12 @@ const make = Effect.gen(function* () {
               delivered = true;
               break;
             }
-            const delayMs = retryDelaysMs[attempt];
-            if (delayMs !== undefined) {
-              yield* Effect.sleep(Duration.millis(delayMs));
+            const nowRetryMs = DateTime.toEpochMillis(yield* DateTime.now);
+            if (nowRetryMs - startedRetryAtMs >= maxRetryDurationMs) {
+              break;
             }
+            const delayMs = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1]!;
+            yield* Effect.sleep(Duration.millis(delayMs));
           }
           if (delivered) {
             recordDeliveredBatchId(notification.batchId);
@@ -4306,28 +4314,33 @@ const make = Effect.gen(function* () {
                       attachments: [],
                     };
               const created = yield* threadManagement
-                .dispatch({
-                  type: "thread.create",
-                  createdBy: "agent",
-                  creationSource: "mcp",
-                  commandId,
-                  threadId,
-                  projectId: parent.thread.projectId,
-                  title,
-                  ...(request.title?.trim() ? { titleRenamed: true } : {}),
-                  modelSelection: target.modelSelection,
-                  runtimeMode,
-                  interactionMode,
-                  branch: parent.thread.branch,
-                  worktreePath: parent.thread.worktreePath,
-                  ...(parent.thread.toolOverrides === undefined
-                    ? {}
-                    : { toolOverrides: parent.thread.toolOverrides }),
-                  ...(parent.thread.linkOrigin === undefined
-                    ? {}
-                    : { linkOrigin: parent.thread.linkOrigin }),
-                  ...(initialMessage === undefined ? {} : { initialMessage }),
-                })
+                .dispatch(
+                  {
+                    type: "thread.create",
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    commandId,
+                    threadId,
+                    projectId: parent.thread.projectId,
+                    title,
+                    ...(request.title?.trim() ? { titleRenamed: true } : {}),
+                    modelSelection: target.modelSelection,
+                    runtimeMode,
+                    interactionMode,
+                    branch: parent.thread.branch,
+                    worktreePath: parent.thread.worktreePath,
+                    ...(parent.thread.toolOverrides === undefined
+                      ? {}
+                      : { toolOverrides: parent.thread.toolOverrides }),
+                    ...(parent.thread.linkOrigin === undefined
+                      ? {}
+                      : { linkOrigin: parent.thread.linkOrigin }),
+                    ...(initialMessage === undefined ? {} : { initialMessage }),
+                  },
+                  request.target?.providerInstanceId !== undefined
+                    ? { preserveExplicitInstance: true }
+                    : undefined,
+                )
                 .pipe(
                   Effect.mapError((error) =>
                     failure(
@@ -4752,26 +4765,6 @@ const make = Effect.gen(function* () {
         effectiveNotifyOnDone !== undefined
           ? effectiveNotifyOnDone
           : currentSettings?.notifySenderOnDoneByThread[input.threadId] === true;
-      if (input.rotationGroupId !== undefined) {
-        yield* serverSettings
-          .updateSettings({
-            accountRotationByThread: {
-              [input.threadId]: {
-                enabled: input.rotationGroupId !== null,
-                groupId: input.rotationGroupId,
-              },
-            },
-          })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to update thread account rotation group", {
-                threadId: input.threadId,
-                rotationGroupId: input.rotationGroupId,
-                cause,
-              }),
-            ),
-          );
-      }
       const overrideModelSelection =
         input.instanceId !== undefined || input.model !== undefined
           ? {
@@ -4801,6 +4794,9 @@ const make = Effect.gen(function* () {
             ? {}
             : { modelSelection: overrideModelSelection }),
           ...(input.instanceId !== undefined ? { preserveExplicitInstance: true } : {}),
+          ...(input.rotationGroupId !== undefined
+            ? { rotationGroupIdOverride: input.rotationGroupId }
+            : {}),
           ...(input.freshContext ? { freshContext: true } : {}),
           ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
           createdBy: "agent",
@@ -4819,6 +4815,40 @@ const make = Effect.gen(function* () {
                   ),
           ),
         );
+      if (input.rotationGroupId !== undefined && !result.dispatch.replayed) {
+        yield* serverSettings
+          .updateSettings({
+            accountRotationByThread: {
+              [input.threadId]: {
+                enabled: input.rotationGroupId !== null,
+                groupId: input.rotationGroupId,
+              },
+            },
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to update thread account rotation group", {
+                threadId: input.threadId,
+                rotationGroupId: input.rotationGroupId,
+                cause,
+              }),
+            ),
+          );
+      }
+      if (result.dispatch.replayed) {
+        return {
+          threadId: input.threadId,
+          link: threadLinkFor(scope, input.threadId, target.thread.title),
+          messageId,
+          runId: result.run.id,
+          ...(result.run.delegatedTaskId === undefined
+            ? {}
+            : { taskId: result.run.delegatedTaskId }),
+          status: result.run.status,
+          delivery: result.delivery,
+          ...(result.read === undefined ? {} : { read: result.read }),
+        } satisfies OrchestratorMcpThreadSendResult;
+      }
       if (shouldNotifyOnDone && parent !== undefined) {
         const senderTurnKey =
           parent.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0]?.id ?? "latest";
@@ -4829,7 +4859,6 @@ const make = Effect.gen(function* () {
             : groupKey
               ? `${parent.thread.id}:${senderTurnKey}:group:${groupKey}`
               : `${parent.thread.id}:${senderTurnKey}`;
-        const batchNonce = (yield* random.uuidV4()).slice(0, 8);
         registerCompletionNotify({
           batchKey,
           senderThreadId: parent.thread.id,
@@ -4840,7 +4869,7 @@ const make = Effect.gen(function* () {
           forcedByCaller,
           preserveExistingBatchIfSameRun: !normalizedNotifyGroup && input.notifyOnDone !== false,
           nowMs: sendNowMs,
-          nonce: batchNonce,
+          nonce: result.run.id,
         });
         const latestRunRecords = yield* threadManagement
           .getThreadRecords(input.threadId, ["runs"], { runIds: [result.run.id] })

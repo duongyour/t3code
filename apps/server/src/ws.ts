@@ -3993,17 +3993,36 @@ const layerWsRpc = (
           [WS_METHODS.apiQuotaUpdateLimit]: (input) => apiQuota.updateLimit(input),
           [WS_METHODS.apiQuotaUpdateUsage]: (input) =>
             apiQuota.updateUsage(input).pipe(
-              Effect.tap(() => {
-                if (input.action !== "reset" || input.modelKey !== undefined) {
+              Effect.tap((snapshot) => {
+                if (input.action !== "reset") {
                   return Effect.void;
                 }
                 return Effect.serviceOption(AccountRotationService.AccountRotationService).pipe(
                   Effect.flatMap((rotationService) => {
-                    if (Option.isNone(rotationService) || input.instanceId === undefined) {
+                    if (Option.isNone(rotationService)) {
                       return Effect.void;
                     }
-                    return rotationService.value.clearCooldown(
-                      ProviderInstanceId.make(input.instanceId),
+                    // R5 & #22: only clear rotation cooldown when the reset actually covers the
+                    // instance's active tier and isn't narrowed to a single unrelated model.
+                    if (input.modelKey !== undefined) {
+                      return Effect.void;
+                    }
+                    if (input.instanceId !== undefined) {
+                      const activeTier = snapshot.tierByInstance[input.instanceId] ?? "free";
+                      if (input.tier !== undefined && input.tier !== activeTier) {
+                        return Effect.void;
+                      }
+                      return rotationService.value.clearCooldown(
+                        ProviderInstanceId.make(input.instanceId),
+                      );
+                    }
+                    return Effect.forEach(
+                      Object.entries(snapshot.tierByInstance).filter(
+                        ([, tier]) => input.tier === undefined || tier === input.tier,
+                      ),
+                      ([instanceId]) =>
+                        rotationService.value.clearCooldown(ProviderInstanceId.make(instanceId)),
+                      { discard: true },
                     );
                   }),
                 );

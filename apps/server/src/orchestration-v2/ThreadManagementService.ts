@@ -183,6 +183,8 @@ export interface ThreadManagementSendInput {
   readonly modelSelection?: ModelSelection;
   /** When true, keep the explicit `modelSelection.instanceId` even if it matches the thread's current account. */
   readonly preserveExplicitInstance?: boolean;
+  /** Temporary rotation group override evaluated before settings are persisted on accepted send. */
+  readonly rotationGroupIdOverride?: string | null;
   readonly mode: ThreadManagementSendMode;
   /** Start a new provider session; the orchestrator queues it instead of steering. */
   readonly freshContext?: boolean;
@@ -460,6 +462,10 @@ export interface ThreadManagementServiceShape {
   ) => Effect.Effect<void, LegacyV1ThreadImporter.LegacyV1ThreadImportError>;
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
+    options?: {
+      readonly preserveExplicitInstance?: boolean;
+      readonly rotationGroupIdOverride?: string | null;
+    },
   ) => Effect.Effect<
     Orchestrator.OrchestratorV2DispatchResult,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -918,7 +924,10 @@ const make = Effect.gen(function* () {
 
   const applyPreTurnRotation = Effect.fn("ThreadManagementService.applyPreTurnRotation")(function* (
     command: Parameters<ThreadManagementServiceShape["dispatch"]>[0],
-    options?: { readonly preserveExplicitInstance?: boolean },
+    options?: {
+      readonly preserveExplicitInstance?: boolean;
+      readonly rotationGroupIdOverride?: string | null;
+    },
   ) {
     if (Option.isNone(accountRotationOption)) {
       return command;
@@ -1002,6 +1011,9 @@ const make = Effect.gen(function* () {
         projectId: thread.projectId,
         threadWorktreePath: thread.worktreePath,
         modelSelection: candidateSelection,
+        ...(options?.rotationGroupIdOverride === undefined
+          ? {}
+          : { rotationGroupIdOverride: options.rotationGroupIdOverride }),
       })
       .pipe(Effect.orElseSucceed(() => null));
     if (
@@ -1021,7 +1033,10 @@ const make = Effect.gen(function* () {
 
   const dispatchInternal = (
     command: Parameters<ThreadManagementServiceShape["dispatch"]>[0],
-    options?: { readonly preserveExplicitInstance?: boolean },
+    options?: {
+      readonly preserveExplicitInstance?: boolean;
+      readonly rotationGroupIdOverride?: string | null;
+    },
   ) => {
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(applyPreTurnRotation(command, options)),
@@ -1040,7 +1055,8 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => dispatchInternal(command);
+  const dispatch: ThreadManagementServiceShape["dispatch"] = (command, options) =>
+    dispatchInternal(command, options);
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -1211,7 +1227,14 @@ const make = Effect.gen(function* () {
         createdBy: input.createdBy,
         creationSource: input.creationSource,
       },
-      input.preserveExplicitInstance === true ? { preserveExplicitInstance: true } : undefined,
+      input.preserveExplicitInstance === true || input.rotationGroupIdOverride !== undefined
+        ? {
+            ...(input.preserveExplicitInstance === true ? { preserveExplicitInstance: true } : {}),
+            ...(input.rotationGroupIdOverride === undefined
+              ? {}
+              : { rotationGroupIdOverride: input.rotationGroupIdOverride }),
+          }
+        : undefined,
     );
     if (goalCommand !== null && autoPlanSettings !== null && !wasReplay) {
       const existingState = autoPlanSettings.autoPlanStateByThread[input.threadId];
