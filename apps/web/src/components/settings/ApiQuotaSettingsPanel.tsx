@@ -343,15 +343,17 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
       const rowTier = row.tier ?? tierByInstance[row.instanceId];
       if (rowTier !== activeTier) continue;
       if (selectedAccount !== ALL_ACCOUNTS_VALUE && row.instanceId !== selectedAccount) continue;
-      const existing = usageByModel.get(row.modelKey);
+      const rowProvider = (row.provider || "google").trim().toLowerCase();
+      const mapKey = `${rowProvider}\0${row.modelKey}`;
+      const existing = usageByModel.get(mapKey);
       if (!existing) {
-        usageByModel.set(row.modelKey, { ...row });
+        usageByModel.set(mapKey, { ...row });
       } else {
         const nextCooldown =
           existing.cooldownUntilMs !== null && row.cooldownUntilMs !== null
             ? Math.max(existing.cooldownUntilMs, row.cooldownUntilMs)
             : (existing.cooldownUntilMs ?? row.cooldownUntilMs);
-        usageByModel.set(row.modelKey, {
+        usageByModel.set(mapKey, {
           ...existing,
           requestsToday: existing.requestsToday + row.requestsToday,
           inputTokensToday: existing.inputTokensToday + row.inputTokensToday,
@@ -398,7 +400,9 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
       });
 
     const rows = filtered.map((rule) => {
-      const usage = usageByModel.get(rule.modelKey);
+      const usage = usageByModel.get(
+        `${rule.provider.trim().toLowerCase() || "google"}\0${rule.modelKey}`,
+      );
       const inputTokens = usage?.inputTokensToday ?? 0;
       const outputTokens = usage?.outputTokensToday ?? 0;
       const costUsd =
@@ -534,14 +538,17 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
     }
   };
 
-  const handleResetUsage = async (modelKey?: string) => {
+  const handleResetUsage = async (modelKey?: string, provider?: string) => {
     setBusy(true);
     setErrorMessage(null);
+    const effectiveProvider =
+      provider ?? (selectedProvider !== ALL_PROVIDERS_VALUE ? selectedProvider : undefined);
     const result = await updateApiQuotaUsage({
       environmentId,
       input: {
         action: "reset",
         tier: activeTier,
+        ...(effectiveProvider !== undefined ? { provider: effectiveProvider } : {}),
         ...(selectedAccount !== ALL_ACCOUNTS_VALUE ? { instanceId: selectedAccount } : {}),
         ...(modelKey !== undefined ? { modelKey } : {}),
       },
@@ -686,6 +693,7 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
           action: "set",
           instanceId: selectedAccount,
           tier: activeTier,
+          provider: editor.provider.trim().toLowerCase() || "google",
           modelKey,
           ...(requestsChanged
             ? { requestsToday: parseNullableNumber(editor.requestsToday) ?? 0 }
@@ -1144,7 +1152,7 @@ export function ApiQuotaSettingsPanel({ environmentId }: { environmentId: Enviro
                                 size="icon-xs"
                                 aria-label={gt`Reset model usage`}
                                 disabled={busy}
-                                onClick={() => void handleResetUsage(rule.modelKey)}
+                                onClick={() => void handleResetUsage(rule.modelKey, rule.provider)}
                               />
                             }
                           >

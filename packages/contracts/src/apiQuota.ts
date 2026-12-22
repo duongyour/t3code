@@ -37,6 +37,7 @@ export type ApiQuotaLimitRule = typeof ApiQuotaLimitRule.Type;
 export const ApiQuotaUsageRow = Schema.Struct({
   instanceId: TrimmedNonEmptyString,
   tier: Schema.optional(ApiQuotaTier),
+  provider: Schema.optional(TrimmedNonEmptyString),
   modelKey: TrimmedNonEmptyString,
   dayBucket: TrimmedNonEmptyString,
   requestsToday: Schema.Number,
@@ -89,6 +90,7 @@ export const ApiQuotaUpdateUsageInput = Schema.Union([
     action: Schema.Literal("set"),
     instanceId: TrimmedNonEmptyString,
     tier: Schema.optional(ApiQuotaTier),
+    provider: Schema.optional(TrimmedNonEmptyString),
     modelKey: TrimmedNonEmptyString,
     requestsToday: Schema.optional(Schema.Number),
     tokensToday: Schema.optional(Schema.Number),
@@ -97,6 +99,7 @@ export const ApiQuotaUpdateUsageInput = Schema.Union([
     action: Schema.Literal("reset"),
     instanceId: Schema.optional(TrimmedNonEmptyString),
     tier: Schema.optional(ApiQuotaTier),
+    provider: Schema.optional(TrimmedNonEmptyString),
     modelKey: Schema.optional(TrimmedNonEmptyString),
   }),
 ]);

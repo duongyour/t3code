@@ -2513,6 +2513,12 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Record(Schema.String, Schema.NullOr(AutoPlanState)),
   ),
   promptTemplates: Schema.optionalKey(Schema.Array(PromptTemplate)),
+  promptTemplateChanges: Schema.optionalKey(
+    Schema.Struct({
+      upsert: Schema.optionalKey(Schema.Array(PromptTemplate)),
+      remove: Schema.optionalKey(Schema.Array(Schema.String)),
+    }),
+  ),
   autoTabByThread: Schema.optionalKey(Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean))),
   autoTabDelaySecondsByThread: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.NullOr(AutoTabDelaySeconds)),

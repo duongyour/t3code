@@ -89,6 +89,7 @@ interface CachedLimitRow {
 interface CachedUsageRow {
   readonly instance_id: string;
   readonly tier: string;
+  readonly provider: string;
   readonly model_key: string;
   readonly day_bucket: string;
   readonly requests_today: number;
@@ -123,24 +124,22 @@ const toLimitRule = (row: CachedLimitRow): ApiQuotaLimitRule => ({
   sortOrder: row.sort_order,
 });
 
-const usageKey = (instanceId: string, tier: ApiQuotaTier, modelKey: string) =>
-  `${instanceId}\0${tier}\0${modelKey}`;
+const usageKey = (instanceId: string, tier: ApiQuotaTier, provider: string, modelKey: string) =>
+  `${instanceId}\0${tier}\0${normalizeProvider(provider)}\0${modelKey}`;
 
 const parseUsageKey = (
   key: string,
 ): {
   readonly instanceId: string;
   readonly tier: ApiQuotaTier;
+  readonly provider: string;
   readonly modelKey: string;
 } | null => {
-  const firstSep = key.indexOf("\0");
-  if (firstSep === -1) return null;
-  const secondSep = key.indexOf("\0", firstSep + 1);
-  if (secondSep === -1) return null;
-  const instanceId = key.slice(0, firstSep);
-  const rawTier = key.slice(firstSep + 1, secondSep);
-  const modelKey = key.slice(secondSep + 1);
-  return { instanceId, tier: rawTier === "paid" ? "paid" : "free", modelKey };
+  const parts = key.split("\0");
+  if (parts.length !== 4) return null;
+  const [instanceId, rawTier, provider, modelKey] = parts;
+  if (!instanceId || !rawTier || !provider || !modelKey) return null;
+  return { instanceId, tier: rawTier === "paid" ? "paid" : "free", provider, modelKey };
 };
 
 const fail = (message: string, cause?: unknown) => new ApiQuotaError({ message, cause });
@@ -203,8 +202,11 @@ const make = Effect.gen(function* () {
     tier: ApiQuotaTier,
     rawModel: string,
     modelKey: string,
+    explicitProvider?: string,
   ): ApiQuotaLimitRule | undefined => {
-    const providerHint = extractModelProvider(rawModel);
+    const providerHint = explicitProvider
+      ? normalizeProvider(explicitProvider)
+      : extractModelProvider(rawModel);
     if (providerHint !== undefined) {
       const exact = limitsCache.get(limitCacheKey(tier, providerHint, modelKey));
       if (exact !== undefined) return exact;
@@ -215,6 +217,20 @@ const make = Effect.gen(function* () {
       if (rule.tier === tier && rule.modelKey === modelKey) return rule;
     }
     return undefined;
+  };
+
+  const resolveUsageProvider = (
+    tier: ApiQuotaTier,
+    rawModel: string,
+    modelKey: string,
+    explicitProvider?: string,
+  ): string => {
+    if (explicitProvider && explicitProvider.trim().length > 0) {
+      return normalizeProvider(explicitProvider);
+    }
+    const hint = extractModelProvider(rawModel);
+    if (hint !== undefined) return hint;
+    return findRule(tier, rawModel, modelKey)?.provider ?? "google";
   };
 
   const pruneMinuteWindow = (key: string, nowMs: number): MinuteEntry[] => {
@@ -304,6 +320,7 @@ const make = Effect.gen(function* () {
         SELECT
           instance_id,
           tier,
+          provider,
           model_key,
           day_bucket,
           requests_today,
@@ -317,7 +334,8 @@ const make = Effect.gen(function* () {
     for (const row of usageRows) {
       const isToday = row.day_bucket === dayBucket;
       const tier: ApiQuotaTier = row.tier === "paid" ? "paid" : "free";
-      const cacheKey = usageKey(row.instance_id, tier, row.model_key);
+      const provider = normalizeProvider(row.provider);
+      const cacheKey = usageKey(row.instance_id, tier, provider, row.model_key);
       const prev = usageCache.get(cacheKey);
       const cooldownMs = row.cooldown_until_ms === null ? null : Number(row.cooldown_until_ms);
       const mergedCooldown =
@@ -391,6 +409,7 @@ const make = Effect.gen(function* () {
       usage.push({
         instanceId: parsed.instanceId,
         tier: parsed.tier,
+        provider: parsed.provider,
         modelKey: parsed.modelKey,
         dayBucket,
         requestsToday: entry.requestsToday,
@@ -417,6 +436,7 @@ const make = Effect.gen(function* () {
       usage.push({
         instanceId: parsed.instanceId,
         tier: parsed.tier,
+        provider: parsed.provider,
         modelKey: parsed.modelKey,
         dayBucket,
         requestsToday: 0,
@@ -529,7 +549,8 @@ const make = Effect.gen(function* () {
         if (input.action === "set") {
           const modelKey = normalizeApiQuotaModelKey(input.modelKey);
           const tier = input.tier ?? tierCache.get(input.instanceId) ?? "free";
-          const key = usageKey(input.instanceId, tier, modelKey);
+          const provider = resolveUsageProvider(tier, input.modelKey, modelKey, input.provider);
+          const key = usageKey(input.instanceId, tier, provider, modelKey);
           const existing = usageCache.get(key);
           const existingRequests = existing?.dayBucket === dayBucket ? existing.requestsToday : 0;
           const existingTotal =
@@ -560,6 +581,7 @@ const make = Effect.gen(function* () {
             INSERT INTO api_quota_usage (
               instance_id,
               tier,
+              provider,
               model_key,
               day_bucket,
               requests_today,
@@ -570,6 +592,7 @@ const make = Effect.gen(function* () {
             ) VALUES (
               ${input.instanceId},
               ${tier},
+              ${provider},
               ${modelKey},
               ${dayBucket},
               ${requests},
@@ -578,7 +601,7 @@ const make = Effect.gen(function* () {
               NULL,
               ${nowMs}
             )
-            ON CONFLICT(instance_id, tier, model_key, day_bucket) DO UPDATE SET
+            ON CONFLICT(instance_id, tier, provider, model_key, day_bucket) DO UPDATE SET
               requests_today = CASE WHEN ${hasRequests ? 1 : 0} = 1 THEN excluded.requests_today ELSE api_quota_usage.requests_today END,
               input_tokens_today = CASE WHEN ${hasTokens ? 1 : 0} = 1 THEN excluded.input_tokens_today ELSE api_quota_usage.input_tokens_today END,
               output_tokens_today = CASE WHEN ${hasTokens ? 1 : 0} = 1 THEN excluded.output_tokens_today ELSE api_quota_usage.output_tokens_today END,
@@ -587,125 +610,41 @@ const make = Effect.gen(function* () {
           if (hasRequests && hasTokens && requests === 0 && tokens === 0) {
             minuteWindows.delete(key);
           }
-        } else if (input.instanceId && input.modelKey) {
-          const modelKey = normalizeApiQuotaModelKey(input.modelKey);
-          if (input.tier !== undefined) {
-            yield* sql`
-              DELETE FROM api_quota_usage
-              WHERE instance_id = ${input.instanceId} AND tier = ${input.tier} AND model_key = ${modelKey} AND day_bucket = ${dayBucket}
-            `;
-            yield* sql`
-              UPDATE api_quota_usage
-              SET cooldown_until_ms = NULL
-              WHERE instance_id = ${input.instanceId} AND tier = ${input.tier} AND model_key = ${modelKey} AND cooldown_until_ms > ${nowMs}
-            `;
-            minuteWindows.delete(usageKey(input.instanceId, input.tier, modelKey));
-          } else {
-            yield* sql`
-              DELETE FROM api_quota_usage
-              WHERE instance_id = ${input.instanceId} AND model_key = ${modelKey} AND day_bucket = ${dayBucket}
-            `;
-            yield* sql`
-              UPDATE api_quota_usage
-              SET cooldown_until_ms = NULL
-              WHERE instance_id = ${input.instanceId} AND model_key = ${modelKey} AND cooldown_until_ms > ${nowMs}
-            `;
-            for (const key of minuteWindows.keys()) {
-              const parsed = parseUsageKey(key);
-              if (parsed?.instanceId === input.instanceId && parsed.modelKey === modelKey) {
-                minuteWindows.delete(key);
-              }
-            }
-          }
-        } else if (input.modelKey) {
-          const modelKey = normalizeApiQuotaModelKey(input.modelKey);
-          if (input.tier !== undefined) {
-            yield* sql`
-              DELETE FROM api_quota_usage
-              WHERE tier = ${input.tier} AND model_key = ${modelKey} AND day_bucket = ${dayBucket}
-            `;
-            yield* sql`
-              UPDATE api_quota_usage
-              SET cooldown_until_ms = NULL
-              WHERE tier = ${input.tier} AND model_key = ${modelKey} AND cooldown_until_ms > ${nowMs}
-            `;
-            for (const key of minuteWindows.keys()) {
-              const parsed = parseUsageKey(key);
-              if (parsed?.tier === input.tier && parsed.modelKey === modelKey) {
-                minuteWindows.delete(key);
-              }
-            }
-          } else {
-            yield* sql`
-              DELETE FROM api_quota_usage
-              WHERE model_key = ${modelKey} AND day_bucket = ${dayBucket}
-            `;
-            yield* sql`
-              UPDATE api_quota_usage
-              SET cooldown_until_ms = NULL
-              WHERE model_key = ${modelKey} AND cooldown_until_ms > ${nowMs}
-            `;
-            for (const key of minuteWindows.keys()) {
-              const parsed = parseUsageKey(key);
-              if (parsed?.modelKey === modelKey) {
-                minuteWindows.delete(key);
-              }
-            }
-          }
-        } else if (input.instanceId) {
-          if (input.tier !== undefined) {
-            yield* sql`
-              DELETE FROM api_quota_usage
-              WHERE instance_id = ${input.instanceId} AND tier = ${input.tier} AND day_bucket = ${dayBucket}
-            `;
-            yield* sql`
-              UPDATE api_quota_usage
-              SET cooldown_until_ms = NULL
-              WHERE instance_id = ${input.instanceId} AND tier = ${input.tier} AND cooldown_until_ms > ${nowMs}
-            `;
-            for (const key of minuteWindows.keys()) {
-              const parsed = parseUsageKey(key);
-              if (parsed?.instanceId === input.instanceId && parsed.tier === input.tier) {
-                minuteWindows.delete(key);
-              }
-            }
-          } else {
-            yield* sql`
-              DELETE FROM api_quota_usage
-              WHERE instance_id = ${input.instanceId} AND day_bucket = ${dayBucket}
-            `;
-            yield* sql`
-              UPDATE api_quota_usage
-              SET cooldown_until_ms = NULL
-              WHERE instance_id = ${input.instanceId} AND cooldown_until_ms > ${nowMs}
-            `;
-            for (const key of minuteWindows.keys()) {
-              const parsed = parseUsageKey(key);
-              if (parsed?.instanceId === input.instanceId) {
-                minuteWindows.delete(key);
-              }
-            }
-          }
-        } else if (input.tier !== undefined) {
+        } else {
+          const filterInstanceId = input.instanceId ?? null;
+          const filterTier = input.tier ?? null;
+          const filterProvider =
+            input.provider !== undefined && input.provider.trim().length > 0
+              ? normalizeProvider(input.provider)
+              : null;
+          const filterModelKey =
+            input.modelKey !== undefined ? normalizeApiQuotaModelKey(input.modelKey) : null;
           yield* sql`
             DELETE FROM api_quota_usage
-            WHERE tier = ${input.tier} AND day_bucket = ${dayBucket}
+            WHERE day_bucket = ${dayBucket}
+              AND (${filterInstanceId} IS NULL OR instance_id = ${filterInstanceId})
+              AND (${filterTier} IS NULL OR tier = ${filterTier})
+              AND (${filterProvider} IS NULL OR provider = ${filterProvider})
+              AND (${filterModelKey} IS NULL OR model_key = ${filterModelKey})
           `;
           yield* sql`
             UPDATE api_quota_usage
             SET cooldown_until_ms = NULL
-            WHERE tier = ${input.tier} AND cooldown_until_ms > ${nowMs}
+            WHERE cooldown_until_ms > ${nowMs}
+              AND (${filterInstanceId} IS NULL OR instance_id = ${filterInstanceId})
+              AND (${filterTier} IS NULL OR tier = ${filterTier})
+              AND (${filterProvider} IS NULL OR provider = ${filterProvider})
+              AND (${filterModelKey} IS NULL OR model_key = ${filterModelKey})
           `;
           for (const key of minuteWindows.keys()) {
             const parsed = parseUsageKey(key);
-            if (parsed?.tier === input.tier) {
-              minuteWindows.delete(key);
-            }
+            if (parsed === null) continue;
+            if (filterInstanceId !== null && parsed.instanceId !== filterInstanceId) continue;
+            if (filterTier !== null && parsed.tier !== filterTier) continue;
+            if (filterProvider !== null && parsed.provider !== filterProvider) continue;
+            if (filterModelKey !== null && parsed.modelKey !== filterModelKey) continue;
+            minuteWindows.delete(key);
           }
-        } else {
-          yield* sql`DELETE FROM api_quota_usage WHERE day_bucket = ${dayBucket}`;
-          yield* sql`UPDATE api_quota_usage SET cooldown_until_ms = NULL WHERE cooldown_until_ms > ${nowMs}`;
-          minuteWindows.clear();
         }
       }).pipe(Effect.mapError((cause) => fail("Failed to update API quota usage.", cause)));
       return yield* buildSnapshot();
@@ -721,7 +660,8 @@ const make = Effect.gen(function* () {
       const totalTokens = Math.max(inTokens + outTokens, Math.round(input.totalTokens ?? 0));
       const recordedInput = inTokens === 0 && outTokens === 0 ? totalTokens : inTokens;
       const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
-      const key = usageKey(input.instanceId, tier, modelKey);
+      const provider = resolveUsageProvider(tier, input.model, modelKey);
+      const key = usageKey(input.instanceId, tier, provider, modelKey);
 
       const recent = pruneMinuteWindow(key, nowMs);
       recent.push({ atMs: nowMs, tokens: totalTokens, requests: requestCount });
@@ -756,6 +696,7 @@ const make = Effect.gen(function* () {
           INSERT INTO api_quota_usage (
             instance_id,
             tier,
+            provider,
             model_key,
             day_bucket,
             requests_today,
@@ -766,6 +707,7 @@ const make = Effect.gen(function* () {
           ) VALUES (
             ${input.instanceId},
             ${tier},
+            ${provider},
             ${modelKey},
             ${dayBucket},
             ${requestCount},
@@ -774,7 +716,7 @@ const make = Effect.gen(function* () {
             NULL,
             ${nowMs}
           )
-          ON CONFLICT(instance_id, tier, model_key, day_bucket) DO UPDATE SET
+          ON CONFLICT(instance_id, tier, provider, model_key, day_bucket) DO UPDATE SET
             requests_today = api_quota_usage.requests_today + excluded.requests_today,
             input_tokens_today = api_quota_usage.input_tokens_today + excluded.input_tokens_today,
             output_tokens_today = api_quota_usage.output_tokens_today + excluded.output_tokens_today,
@@ -797,7 +739,8 @@ const make = Effect.gen(function* () {
         const modelKey = normalizeApiQuotaModelKey(input.model);
         if (modelKey.length === 0) return;
         const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
-        const key = usageKey(input.instanceId, tier, modelKey);
+        const provider = resolveUsageProvider(tier, input.model, modelKey);
+        const key = usageKey(input.instanceId, tier, provider, modelKey);
         const prev = usageCache.get(key);
         const nextCooldown = Math.max(prev?.cooldownUntilMs ?? 0, input.resetAtMs);
         usageCache.set(key, {
@@ -812,6 +755,7 @@ const make = Effect.gen(function* () {
           INSERT INTO api_quota_usage (
             instance_id,
             tier,
+            provider,
             model_key,
             day_bucket,
             requests_today,
@@ -822,6 +766,7 @@ const make = Effect.gen(function* () {
           ) VALUES (
             ${input.instanceId},
             ${tier},
+            ${provider},
             ${modelKey},
             ${dayBucket},
             0,
@@ -830,7 +775,7 @@ const make = Effect.gen(function* () {
             ${nextCooldown},
             ${nowMs}
           )
-          ON CONFLICT(instance_id, tier, model_key, day_bucket) DO UPDATE SET
+          ON CONFLICT(instance_id, tier, provider, model_key, day_bucket) DO UPDATE SET
             cooldown_until_ms = MAX(COALESCE(api_quota_usage.cooldown_until_ms, 0), excluded.cooldown_until_ms),
             updated_at_ms = excluded.updated_at_ms
         `),
@@ -871,11 +816,14 @@ const make = Effect.gen(function* () {
       Effect.sync(() => {
         const modelKey = normalizeApiQuotaModelKey(input.model);
         const dayBucket = apiQuotaDayBucket(input.nowMs);
+        const tier = tierCache.get(input.instanceId);
+        const resolvedProvider = resolveUsageProvider(tier ?? "free", input.model, modelKey);
         let activeCooldownMs: number | null = null;
         for (const [entryKey, entryValue] of usageCache) {
           const parsed = parseUsageKey(entryKey);
           if (
             parsed?.instanceId === input.instanceId &&
+            parsed.provider === resolvedProvider &&
             parsed.modelKey === modelKey &&
             entryValue.cooldownUntilMs !== null &&
             entryValue.cooldownUntilMs > input.nowMs
@@ -891,13 +839,12 @@ const make = Effect.gen(function* () {
             resetAtMs: activeCooldownMs,
           };
         }
-        const tier = tierCache.get(input.instanceId);
         if (tier === undefined) {
           return { managed: false, exhausted: false, remainingPercent: null, resetAtMs: null };
         }
-        const key = usageKey(input.instanceId, tier, modelKey);
+        const key = usageKey(input.instanceId, tier, resolvedProvider, modelKey);
         const entry = usageCache.get(key);
-        const rule = findRule(tier, input.model, modelKey);
+        const rule = findRule(tier, input.model, modelKey, resolvedProvider);
         const requestsToday = entry?.dayBucket === dayBucket ? entry.requestsToday : 0;
         const recent = pruneMinuteWindow(key, input.nowMs);
         const rpmUsed = recent.reduce((sum, item) => sum + item.requests, 0);

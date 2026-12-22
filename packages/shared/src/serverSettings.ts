@@ -442,6 +442,7 @@ export function applyServerSettingsPatch(
     autoPlanByThread: autoPlanByThreadPatch,
     autoPlanStateByThread: autoPlanStateByThreadPatch,
     promptTemplates: promptTemplatesPatch,
+    promptTemplateChanges: promptTemplateChangesPatch,
     autoTabByThread: autoTabByThreadPatch,
     autoTabDelaySecondsByThread: autoTabDelaySecondsByThreadPatch,
     reviewOnDoneByThread: reviewOnDoneByThreadPatch,
@@ -772,7 +773,32 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
-    ...(promptTemplatesPatch !== undefined ? { promptTemplates: promptTemplatesPatch } : {}),
+    ...(promptTemplatesPatch !== undefined
+      ? { promptTemplates: promptTemplatesPatch }
+      : promptTemplateChangesPatch !== undefined
+        ? {
+            promptTemplates: (() => {
+              const removedIds = new Set(promptTemplateChangesPatch.remove ?? []);
+              const upserts = promptTemplateChangesPatch.upsert ?? [];
+              const upsertById = new Map(upserts.map((item) => [item.id, item]));
+              const next: Array<(typeof current.promptTemplates)[number]> = [];
+              for (const existing of current.promptTemplates) {
+                if (removedIds.has(existing.id)) continue;
+                const updated = upsertById.get(existing.id);
+                if (updated !== undefined) {
+                  next.push(updated);
+                  upsertById.delete(existing.id);
+                } else {
+                  next.push(existing);
+                }
+              }
+              for (const added of upsertById.values()) {
+                if (!removedIds.has(added.id)) next.push(added);
+              }
+              return next;
+            })(),
+          }
+        : {}),
     ...(autoTabByThreadPatch !== undefined
       ? {
           autoTabByThread: mergeSettingsEntries(current.autoTabByThread, autoTabByThreadPatch),

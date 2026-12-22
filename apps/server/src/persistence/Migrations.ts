@@ -454,6 +454,7 @@ const migrationEntries = [
     "ThreadCompletionBatchIdKey",
     () => import("./Migrations/156_ThreadCompletionBatchIdKey.ts"),
   ],
+  [157, "ApiQuotaUsageProvider", () => import("./Migrations/157_ApiQuotaUsageProvider.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

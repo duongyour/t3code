@@ -374,10 +374,6 @@ export function ComposerPromptTemplatesCard({
   const [editorHeight, setEditorHeight] = useState(DEFAULT_TEMPLATE_EDITOR_HEIGHT);
   const nextIdRef = useRef(0);
 
-  const persistTemplates = (next: ReadonlyArray<PromptTemplate>) => {
-    updateSettings({ promptTemplates: [...next] });
-  };
-
   const handleStartAdd = () => {
     setEditingId(null);
     setEditingContent("");
@@ -392,7 +388,7 @@ export function ComposerPromptTemplatesCard({
     if (content.trim().length === 0) return;
     nextIdRef.current += 1;
     const id = `tpl-${Date.now().toString(36)}-${nextIdRef.current}-${Math.random().toString(36).slice(2, 6)}`;
-    persistTemplates([...templates, { id, content }]);
+    updateSettings({ promptTemplateChanges: { upsert: [{ id, content }] } });
   };
 
   const handleStartEdit = (template: PromptTemplate) => {
@@ -407,11 +403,11 @@ export function ComposerPromptTemplatesCard({
     setEditingId(null);
     setEditingContent("");
     if (content.trim().length === 0) return;
-    persistTemplates(templates.map((item) => (item.id === id ? { ...item, content } : item)));
+    updateSettings({ promptTemplateChanges: { upsert: [{ id, content }] } });
   };
 
   const handleDelete = (id: string) => {
-    persistTemplates(templates.filter((item) => item.id !== id));
+    updateSettings({ promptTemplateChanges: { remove: [id] } });
     if (editingId === id) {
       setEditingId(null);
       setEditingContent("");

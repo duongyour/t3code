@@ -610,6 +610,14 @@ function formatStatusLabel(status: CompletionTerminalStatus): string {
   }
 }
 
+function formatMentionToken(title: string): string {
+  const token = title
+    .trim()
+    .replace(/\s+/g, "-")
+    .replace(/[^\p{L}\p{N}_.-]/gu, "");
+  return token.length > 0 ? token : sanitizeTitleForMarkdown(title);
+}
+
 export function formatCompletionNotificationMessage(
   reports: ReadyCompletionNotification["reports"],
 ): string {
@@ -617,10 +625,10 @@ export function formatCompletionNotificationMessage(
   const allCompleted = reports.every((report) => report.status === "completed");
   const header =
     reports.length === 1
-      ? `@${safeTitle(reports[0]!.targetTitle)} (${formatStatusLabel(reports[0]!.status)}):`
+      ? `@${formatMentionToken(reports[0]!.targetTitle)} (${formatStatusLabel(reports[0]!.status)}):`
       : allCompleted
-        ? `Threads completed (${reports.map((r) => `@${safeTitle(r.targetTitle)}`).join(", ")}):`
-        : `Threads finished (${reports.map((r) => `@${safeTitle(r.targetTitle)} [${formatStatusLabel(r.status)}]`).join(", ")}):`;
+        ? `Threads completed (${reports.map((r) => `@${formatMentionToken(r.targetTitle)}`).join(", ")}):`
+        : `Threads finished (${reports.map((r) => `@${formatMentionToken(r.targetTitle)} [${formatStatusLabel(r.status)}]`).join(", ")}):`;
   const sections = reports.map((report) => {
     const body = report.finalMessage?.trim();
     const heading = `### ${safeTitle(report.targetTitle)} (\`${report.targetThreadId}\`, ${formatStatusLabel(report.status)})`;
@@ -657,8 +665,8 @@ export function mergeCompletionNotificationMessages(
   }
   const allCompleted = summaries.every((item) => item.status === "completed");
   const header = allCompleted
-    ? `Threads completed (${summaries.map((item) => `@${item.title}`).join(", ")}):`
-    : `Threads finished (${summaries.map((item) => `@${item.title} [${formatStatusLabel(item.status)}]`).join(", ")}):`;
+    ? `Threads completed (${summaries.map((item) => `@${formatMentionToken(item.title)}`).join(", ")}):`
+    : `Threads finished (${summaries.map((item) => `@${formatMentionToken(item.title)} [${formatStatusLabel(item.status)}]`).join(", ")}):`;
   const newSections = newReports.map((report) => {
     const body = report.finalMessage?.trim();
     const heading = `### ${sanitizeTitleForMarkdown(report.targetTitle)} (\`${report.targetThreadId}\`, ${formatStatusLabel(report.status)})`;
