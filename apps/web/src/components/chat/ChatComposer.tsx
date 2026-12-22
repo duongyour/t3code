@@ -3417,7 +3417,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ) {
             reviewInFlightThreadRef.current.delete(threadId);
             reviewFailedThreadRef.current.add(threadId);
-            updateThreadSettingsRef.current({ autoTabByThread: { [threadId]: false } });
+            updateThreadSettingsRef.current({
+              autoTabByThread: { [threadId]: false },
+              assistantAutoSendByThread: { [threadId]: false },
+            });
             toastManager.add({
               type: "warning",
               title: gt`Auto Tab paused: review did not complete`,
@@ -3433,6 +3436,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         return;
       }
     }
+    if (reviewFailedThreadRef.current.has(threadId)) return;
     const canAutoSubmit =
       !isComposerApprovalState &&
       !activePendingProgress &&

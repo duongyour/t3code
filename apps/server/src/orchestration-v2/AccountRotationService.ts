@@ -380,7 +380,7 @@ export class AccountRotationService extends Context.Service<
     }) => Effect.Effect<void>;
     readonly clearCooldown: (
       instanceId: ProviderInstanceId,
-      options?: { readonly clearApiQuota?: boolean },
+      options?: { readonly clearApiQuota?: boolean; readonly poolKey?: string },
     ) => Effect.Effect<void>;
     readonly setCycleAnchor: (
       threadId: ThreadId,
@@ -475,16 +475,22 @@ export class AccountRotationService extends Context.Service<
 
       const clearCooldown = Effect.fnUntraced(function* (
         instanceId: ProviderInstanceId,
-        options?: { readonly clearApiQuota?: boolean },
+        options?: { readonly clearApiQuota?: boolean; readonly poolKey?: string },
       ) {
         const prefix = `${instanceId}\0`;
+        const exactKey =
+          options?.poolKey !== undefined ? cooldownKey(instanceId, options.poolKey) : undefined;
         yield* Ref.update(stateRef, (state) => {
           let changed = false;
           const nextCooldowns = new Map(state.cooldowns);
-          for (const key of nextCooldowns.keys()) {
-            if (key.startsWith(prefix)) {
-              nextCooldowns.delete(key);
-              changed = true;
+          if (exactKey !== undefined) {
+            if (nextCooldowns.delete(exactKey)) changed = true;
+          } else {
+            for (const key of nextCooldowns.keys()) {
+              if (key.startsWith(prefix)) {
+                nextCooldowns.delete(key);
+                changed = true;
+              }
             }
           }
           return changed ? { ...state, cooldowns: nextCooldowns } : state;

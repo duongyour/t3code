@@ -1836,6 +1836,19 @@ const make = Effect.gen(function* () {
                 }),
               );
             });
+            const alreadyAccepted = yield* threadManagement
+              .hasReceipt(commandId)
+              .pipe(Effect.orElseSucceed(() => false));
+            if (alreadyAccepted) {
+              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
+              recordDeliveredBatchId(
+                notification.batchId,
+                notification.senderThreadId,
+                notification.reports,
+              );
+              markBatchDelivered(notification.batchId);
+              return null;
+            }
             if (Option.isSome(orchestratorOpt)) {
               const orchestrator = orchestratorOpt.value;
               const senderRecords = yield* threadManagement
@@ -1851,6 +1864,7 @@ const make = Effect.gen(function* () {
                   const msg = senderRecords.messages.find((m) => m.id === run.userMessageId);
                   return (
                     msg !== undefined &&
+                    msg.id !== messageId &&
                     msg.id.startsWith("notify-done:") &&
                     msg.delegatedCompletion === undefined &&
                     msg.notification === undefined

@@ -35,16 +35,19 @@ export default Effect.gen(function* () {
     SELECT
       u.instance_id,
       u.tier,
-      COALESCE(
-        (
+      CASE
+        WHEN (
+          SELECT COUNT(DISTINCT LOWER(l.provider))
+          FROM api_quota_limits l
+          WHERE l.tier = u.tier AND l.model_key = u.model_key
+        ) = 1 THEN (
           SELECT LOWER(l.provider)
           FROM api_quota_limits l
           WHERE l.tier = u.tier AND l.model_key = u.model_key
-          ORDER BY CASE WHEN LOWER(l.provider) = 'google' THEN 0 ELSE 1 END, l.provider
           LIMIT 1
-        ),
-        'google'
-      ),
+        )
+        ELSE 'unknown'
+      END,
       u.model_key,
       u.day_bucket,
       u.requests_today,

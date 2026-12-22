@@ -232,6 +232,9 @@ function finalizeBatchIfReady(
     if (!item.done) return null;
   }
   batches.delete(batch.batchKey);
+  for (const entry of batch.entries.values()) {
+    removeTargetBatchKey(entry.targetThreadId, batch.batchKey);
+  }
   // Keep persisted until the dispatcher confirms delivery so restarts replay undelivered batches.
   persistBatchUpsert(batch, updatedAtMs);
   return {
@@ -381,7 +384,6 @@ export function registerCompletionNotify(input: {
   const existing = batch.entries.get(targetEntryKey);
   if (
     existing !== undefined &&
-    !existing.done &&
     existing.expectedRunId !== null &&
     input.expectedRunId === existing.expectedRunId
   ) {
@@ -526,9 +528,6 @@ function markTargetCompletedAll(input: {
       continue;
     }
     entry.done = true;
-    if (!batchHasPendingTarget(batch, input.targetThreadId)) {
-      removeTargetBatchKey(input.targetThreadId, batchKey);
-    }
     if (input.status !== undefined) {
       entry.status = input.status;
     }
