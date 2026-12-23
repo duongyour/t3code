@@ -3241,6 +3241,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const latestRunId = latestRun?.id ?? "";
   const latestRunStatus = latestRun?.status;
   const lastApiSuggestKeyByThreadRef = useRef<Map<string, string>>(new Map());
+  const claimAssistantAutoSend = (targetThreadId: string, runId: string): boolean => {
+    try {
+      const key = `t3:assistant-autosend:${targetThreadId}:${runId}`;
+      const now = Date.now();
+      const raw = window.localStorage.getItem(key);
+      if (raw !== null) {
+        const claimedAt = Number(raw);
+        if (Number.isFinite(claimedAt) && now - claimedAt < 60_000) {
+          return false;
+        }
+      }
+      window.localStorage.setItem(key, String(now));
+      return true;
+    } catch {
+      return true;
+    }
+  };
   const autoTabEnabled = useEnvironmentSettings(
     environmentId,
     (settings) => settings.autoTabByThread[routeThreadId] === true,
@@ -3496,6 +3513,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             return;
           }
           lastApiSuggestKeyByThreadRef.current.set(threadId, apiKey);
+          if (!claimAssistantAutoSend(threadId, latestRunId)) {
+            return;
+          }
           const requestId = ++apiSuggestRequestSeqRef.current;
           setIsApiSuggestBusy(true);
           void suggestMainReply({

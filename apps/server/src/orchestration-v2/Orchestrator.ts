@@ -1,5 +1,11 @@
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
-import { triggerCompletionNotify } from "./ThreadCompletionNotifier.ts";
+import {
+  type CompletionTerminalStatus,
+  deferCompletionNotifyForBackgroundWork,
+  getDeferredCompletionTargetIds,
+  hasPendingCompletionTarget,
+  triggerCompletionNotify,
+} from "./ThreadCompletionNotifier.ts";
 
 import type {
   OrchestrationV2ThreadLinkMetadata,
@@ -251,6 +257,7 @@ import {
   delegatedTaskProgress,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
+  subagentHoldsCompletion,
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 import {
@@ -2306,10 +2313,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } as Event;
     });
 
-  const notifyTerminalRuns = (
+  const threadHoldsCompletion = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    excludeRunId?: RunId,
+  ) {
+    const records = yield* projectionStore
+      .getThreadRecords(threadId, ["providerThreads", "subagents", "runs"])
+      .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    if (records === null) return false;
+    const hasActiveRun = records.runs.some(
+      (run) =>
+        (excludeRunId === undefined || run.id !== excludeRunId) &&
+        (run.status === "preparing" || run.status === "starting" || run.status === "running"),
+    );
+    if (hasActiveRun) return true;
+    if (records.subagents.some(subagentHoldsCompletion)) return true;
+    return records.providerThreads.some((thread) =>
+      backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+    );
+  });
+
+  const notifyTerminalRuns = Effect.fnUntraced(function* (
     events: ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">>,
     fallbackNowMs: number,
-  ) => {
+  ) {
     for (const event of events) {
       if (event.type !== "run.updated") continue;
       const runPayload = event.payload as Extract<
@@ -2325,15 +2352,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         continue;
       }
+      const nowMs = DateTime.toEpochMillis(event.occurredAt) || fallbackNowMs;
+      if (
+        runStatus === "completed" &&
+        hasPendingCompletionTarget(event.threadId) &&
+        (yield* threadHoldsCompletion(event.threadId, runPayload.id))
+      ) {
+        deferCompletionNotifyForBackgroundWork({
+          targetThreadId: event.threadId,
+          runId: runPayload.id,
+          nowMs,
+        });
+        continue;
+      }
       triggerCompletionNotify({
         targetThreadId: event.threadId,
         runId: runPayload.id,
         status: runStatus,
         finalMessage: null,
-        nowMs: DateTime.toEpochMillis(event.occurredAt) || fallbackNowMs,
+        nowMs,
       });
     }
-  };
+  });
 
   const writeSystemEvents =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -2344,7 +2384,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       const withIds = yield* Effect.forEach(events, (event) => makeSystemEvent(event));
       yield* eventSink.writeWithEffects({ events: withIds, effects, ...options });
-      notifyTerminalRuns(
+      yield* notifyTerminalRuns(
         events,
         events.at(-1)?.occurredAt !== undefined
           ? DateTime.toEpochMillis(events.at(-1)!.occurredAt)
@@ -19284,7 +19324,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Settle completion-notify batches for any run that reached a terminal state (including
     // queued-run.cancel, thread.stop, and pre-turn workspace failures without provider turns).
-    notifyTerminalRuns(
+    yield* notifyTerminalRuns(
       committed.storedEvents.map(({ event }) => event),
       DateTime.toEpochMillis(acceptedAt),
     );
@@ -19861,11 +19901,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType: "subagent.updated" }),
   ).pipe(
     Stream.filter(settlesChildWork),
-    Stream.runForEach(({ event: { threadId } }) =>
+    Stream.runForEach(({ event: { threadId, occurredAt } }) =>
       // Let the child's terminal reaction requeue unread steers before reporting its result.
       threadReactions.run(
         threadId,
-        parentUpdates.run(threadId, updateDelegatedParentTask(threadId)),
+        parentUpdates.run(threadId, updateDelegatedParentTask(threadId)).pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              if (!hasPendingCompletionTarget(threadId)) return;
+              if (yield* threadHoldsCompletion(threadId)) return;
+              const records = yield* projectionStore.getThreadRecords(threadId, ["runs"]).pipe(
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+                }),
+              );
+              if (records === null) return;
+              const latestTerminal = records.runs
+                .filter(
+                  (run) =>
+                    run.status === "completed" ||
+                    run.status === "failed" ||
+                    run.status === "interrupted" ||
+                    run.status === "cancelled",
+                )
+                .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
+              if (latestTerminal === undefined) return;
+              triggerCompletionNotify({
+                targetThreadId: threadId,
+                runId: latestTerminal.id,
+                status: latestTerminal.status as CompletionTerminalStatus,
+                finalMessage: null,
+                nowMs: DateTime.toEpochMillis(occurredAt),
+              });
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to settle deferred completion notification", {
+                  threadId,
+                  cause,
+                }),
+              ),
+            ),
+          ),
+        ),
       ),
     ),
     withoutParentSpan,
@@ -19873,6 +19950,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   const recoverDelegatedTasks = Effect.gen(function* () {
+    // Reconcile any completion-notify batches deferred for background work before restart.
+    yield* Effect.forEach(
+      getDeferredCompletionTargetIds(),
+      (threadId) =>
+        threadDispatch
+          .withLock(
+            threadId,
+            Effect.gen(function* () {
+              if (!hasPendingCompletionTarget(threadId)) return;
+              if (yield* threadHoldsCompletion(threadId)) return;
+              const records = yield* projectionStore
+                .getThreadRecords(threadId, ["runs"])
+                .pipe(Effect.catchCause(() => Effect.succeed(null)));
+              if (records === null) return;
+              const latestTerminal = records.runs
+                .filter(
+                  (run) =>
+                    run.status === "completed" ||
+                    run.status === "failed" ||
+                    run.status === "interrupted" ||
+                    run.status === "cancelled",
+                )
+                .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
+              if (latestTerminal === undefined) return;
+              const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+              triggerCompletionNotify({
+                targetThreadId: threadId,
+                runId: latestTerminal.id,
+                status: latestTerminal.status as CompletionTerminalStatus,
+                finalMessage: null,
+                nowMs,
+              });
+            }),
+          )
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to recover deferred completion notification", {
+                threadId,
+                cause,
+              }),
+            ),
+          ),
+      { discard: true },
+    );
     // Settle unread steers first. Stop can discard one without another run update to notify the parent.
     yield* projectionStore.getRecoveryThreadIds("unread-steers").pipe(
       Effect.flatMap((threadIds) =>

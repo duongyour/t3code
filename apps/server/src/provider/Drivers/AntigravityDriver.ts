@@ -1362,7 +1362,9 @@ export const AntigravityDriver: ProviderDriver<
     return {
       instanceId,
       driverKind: DRIVER,
-      continuationIdentity: getContinuationIdentity(),
+      get continuationIdentity() {
+        return getContinuationIdentity();
+      },
       displayName,
       accentColor,
       enabled,

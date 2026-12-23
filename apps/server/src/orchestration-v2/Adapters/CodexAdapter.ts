@@ -2043,6 +2043,17 @@ const CODEX_THREAD_ENV_CONFIG_KEY = `shell_environment_policy.set.${PortScanner.
  * One app-server serves every Codex thread on an instance, so each frame is routed to the
  * T3 thread it belongs to. Frames tied to no thread, such as `initialize`, go to the global log.
  */
+const CODEX_PROTOCOL_ROUTER_MAX_ENTRIES = 4096;
+
+function setBoundedThreadMapEntry(map: Map<string, ThreadId>, key: string, value: ThreadId): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > CODEX_PROTOCOL_ROUTER_MAX_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
 function makeCodexProtocolThreadRouter() {
   const threadIdsByNativeId = new Map<string, ThreadId>();
   const threadIdsByRequest = new Map<string, ThreadId>();
@@ -2060,7 +2071,7 @@ function makeCodexProtocolThreadRouter() {
       threadIdsByRequest.delete(requestKey);
       const nativeThreadId = readCodexProtocolPath(frame, "result", "thread", "id");
       if (threadId !== undefined && typeof nativeThreadId === "string") {
-        threadIdsByNativeId.set(nativeThreadId, threadId);
+        setBoundedThreadMapEntry(threadIdsByNativeId, nativeThreadId, threadId);
       }
       return threadId ?? null;
     }
@@ -2088,10 +2099,15 @@ function makeCodexProtocolThreadRouter() {
         typeof parentNativeThreadId === "string"
           ? threadIdsByNativeId.get(parentNativeThreadId)
           : undefined;
-      if (threadId !== undefined) threadIdsByNativeId.set(nativeThreadId, threadId);
+      if (threadId !== undefined) {
+        setBoundedThreadMapEntry(threadIdsByNativeId, nativeThreadId, threadId);
+      }
     }
     if (threadId !== undefined && requestKey !== undefined) {
-      threadIdsByRequest.set(requestKey, threadId);
+      setBoundedThreadMapEntry(threadIdsByRequest, requestKey, threadId);
+    }
+    if (method === "thread/closed" && typeof nativeThreadId === "string") {
+      threadIdsByNativeId.delete(nativeThreadId);
     }
     return threadId ?? null;
   };

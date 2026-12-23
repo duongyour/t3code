@@ -1,4 +1,10 @@
-import { triggerCompletionNotify } from "./ThreadCompletionNotifier.ts";
+import {
+  deferCompletionNotifyForBackgroundWork,
+  hasPendingCompletionTarget,
+  triggerCompletionNotify,
+} from "./ThreadCompletionNotifier.ts";
+import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentProjection";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   NodeId,
   CommandId,
@@ -1164,14 +1170,43 @@ export const layer: Layer.Layer<
                   if (providerTurn.status === "pending" || providerTurn.status === "running") {
                     return;
                   }
-                  if (!alreadyNotified && endedRunId !== undefined) {
-                    completedTurnNotify.add(key);
-                    if (completedTurnNotify.size > 4096) {
-                      const oldest = completedTurnNotify.values().next().value;
-                      if (oldest !== undefined) completedTurnNotify.delete(oldest);
-                    }
-                  }
                   if (!alreadyNotified) {
+                    if (
+                      providerTurn.status === "completed" &&
+                      hasPendingCompletionTarget(input.threadId)
+                    ) {
+                      const threadRecords = yield* projections
+                        .getThreadRecords(input.threadId, ["providerThreads", "subagents", "runs"])
+                        .pipe(Effect.orElseSucceed(() => null));
+                      const holdsCompletion =
+                        threadRecords !== null &&
+                        (threadRecords.runs.some(
+                          (run) =>
+                            (endedRunId === undefined || run.id !== endedRunId) &&
+                            (run.status === "preparing" ||
+                              run.status === "starting" ||
+                              run.status === "running"),
+                        ) ||
+                          threadRecords.subagents.some(subagentHoldsCompletion) ||
+                          threadRecords.providerThreads.some((thread) =>
+                            backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+                          ));
+                      if (holdsCompletion) {
+                        deferCompletionNotifyForBackgroundWork({
+                          targetThreadId: input.threadId,
+                          runId: endedRunId ?? null,
+                          nowMs: turnNowMs,
+                        });
+                        return;
+                      }
+                    }
+                    if (endedRunId !== undefined) {
+                      completedTurnNotify.add(key);
+                      if (completedTurnNotify.size > 4096) {
+                        const oldest = completedTurnNotify.values().next().value;
+                        if (oldest !== undefined) completedTurnNotify.delete(oldest);
+                      }
+                    }
                     triggerCompletionNotify({
                       targetThreadId: input.threadId,
                       finalMessage: null,

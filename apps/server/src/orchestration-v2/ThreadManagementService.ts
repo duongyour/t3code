@@ -1599,6 +1599,7 @@ const make = Effect.gen(function* () {
       const progress = delegatedTaskProgress(records);
       // A thread rolled back past all its work, with nothing left running, has no answer to wait for.
       if (
+        progress.state !== "waiting_for_children" &&
         progress.resultRun === undefined &&
         records.runs.every((run) => isTerminalRunStatus(run.status))
       ) {

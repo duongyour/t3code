@@ -36,6 +36,7 @@ import * as ServerConfig from "../config.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
@@ -1963,7 +1964,13 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const shared = yield* Layer.build(
-          Layer.mergeAll(layerTest, Layer.succeed(Orchestrator.OrchestratorV2, orchestrator)),
+          Layer.mergeAll(
+            layerTest,
+            Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+            Layer.succeed(ThreadManagementService.ThreadManagementService, {
+              getThreadShell: () => Effect.succeed(null),
+            } as never),
+          ),
         );
         const issued = yield* issueAssetUrl({
           resource: {
@@ -2014,7 +2021,13 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
         Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const shared = yield* Layer.build(
-            Layer.mergeAll(layerTest, Layer.succeed(Orchestrator.OrchestratorV2, orchestrator)),
+            Layer.mergeAll(
+              layerTest,
+              Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+              Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                getThreadShell: () => Effect.succeed(null),
+              } as never),
+            ),
           );
           const fs = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;

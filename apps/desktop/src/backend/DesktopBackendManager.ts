@@ -559,6 +559,16 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
         activeSpawnedBackendPids.delete(handle.pid);
       }),
   );
+  // Drop the PID as soon as the child exits to narrow the Windows PID-reuse window.
+  yield* handle.exitCode.pipe(
+    Effect.ignore,
+    Effect.andThen(
+      Effect.sync(() => {
+        activeSpawnedBackendPids.delete(handle.pid);
+      }),
+    ),
+    Effect.forkScoped,
+  );
   // The child has a deadline for reading fd 3. Keep recovery bookkeeping off its startup path.
   const tracking = options.trackProcess
     ? yield* options.trackProcess(handle.pid).pipe(Effect.forkScoped)

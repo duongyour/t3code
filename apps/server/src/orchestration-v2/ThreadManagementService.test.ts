@@ -623,3 +623,124 @@ it.effect("item, timeline and transcript reads carry a running command's live ou
     }),
   );
 });
+
+it.effect(
+  "waitForThread with untilDelegatedWorkSettled waits while pendingBackgroundTasks has awaited: true",
+  () => {
+    const layer = makeLayer();
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make("project:bg-wait");
+      const threadId = ThreadId.make("thread:bg-wait");
+      const providerThreadId = ProviderThreadId.make("pt:bg-wait");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("bg-wait:thread"),
+        threadId,
+        projectId,
+        title: "bg-wait",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("bg-wait:msg"),
+        threadId,
+        messageId: MessageId.make("bg-wait:msg"),
+        text: "Run background task",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const baseProviderThread = {
+        id: providerThreadId,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerSessionId: null,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "idle" as const,
+        firstRunOrdinal: run.ordinal,
+        lastRunOrdinal: run.ordinal,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("bg-wait:pt:open"),
+            type: "provider-thread.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...baseProviderThread,
+              pendingBackgroundTasks: [
+                {
+                  taskId: "call_awaited_1",
+                  kind: "command",
+                  runId: run.id,
+                  awaited: true,
+                },
+              ],
+            },
+          },
+          {
+            id: EventId.make("bg-wait:run:done"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+
+      const waiter = yield* threads
+        .waitForThread({
+          projectId,
+          threadId,
+          runId: run.id,
+          untilDelegatedWorkSettled: true,
+          timeoutMs: 60_000,
+        })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      expect(waiter.pollUnsafe()).toBeUndefined();
+
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("bg-wait:pt:clear"),
+            type: "provider-thread.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...baseProviderThread,
+              pendingBackgroundTasks: [],
+            },
+          },
+        ],
+      });
+
+      const waited = yield* Fiber.join(waiter);
+      expect(waited.timedOut).toBe(false);
+      expect(waited.run?.id).toBe(run.id);
+      expect(waited.run?.status).toBe("completed");
+    }).pipe(Effect.provide(layer));
+  },
+);

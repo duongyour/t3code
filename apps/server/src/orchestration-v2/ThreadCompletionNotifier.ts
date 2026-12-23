@@ -12,6 +12,7 @@ export interface CompletionNotifyEntry {
   readonly expectedRunId: RunId | null;
   forcedByCaller: boolean;
   done: boolean;
+  deferredForBackgroundWork?: boolean;
   status: CompletionTerminalStatus;
   finalMessage: string | null;
   bufferedMessages: string[];
@@ -74,7 +75,12 @@ const findEntryForRun = (
   if (wildcard !== undefined) return { key: wildcardKey, entry: wildcard };
   for (const [key, entry] of batch.entries) {
     if (entry.targetThreadId !== targetThreadId) continue;
-    if (entry.expectedRunId === null || (runId !== undefined && runId === entry.expectedRunId)) {
+    if (
+      entry.expectedRunId === null ||
+      (runId !== undefined &&
+        runId !== null &&
+        (runId === entry.expectedRunId || entry.deferredForBackgroundWork === true))
+    ) {
       return { key, entry };
     }
   }
@@ -160,6 +166,7 @@ function serializeBatch(batch: CompletionNotifyBatch): PersistedCompletionNotify
       expectedRunId: entry.expectedRunId,
       forcedByCaller: entry.forcedByCaller,
       done: entry.done,
+      ...(entry.deferredForBackgroundWork === true ? { deferredForBackgroundWork: true } : {}),
       status: entry.status,
       finalMessage: entry.finalMessage,
       bufferedMessages: [...entry.bufferedMessages],
@@ -224,6 +231,7 @@ export function restoreCompletionNotifyBatches(
         expectedRunId: entry.expectedRunId,
         forcedByCaller: entry.forcedByCaller === true,
         done: entry.done === true,
+        ...(entry.deferredForBackgroundWork === true ? { deferredForBackgroundWork: true } : {}),
         status: entry.status,
         finalMessage: entry.finalMessage,
         bufferedMessages: [...entry.bufferedMessages],
@@ -265,8 +273,17 @@ function evictExpiredBatches(nowMs: number): void {
   }
   for (const [batchKey, batch] of batches) {
     if (batch.createdAtMs <= 0 || nowMs - batch.createdAtMs < BATCH_TTL_MS) continue;
+    let hasPendingEntries = false;
     for (const entry of batch.entries.values()) {
+      if (!entry.done) hasPendingEntries = true;
       removeTargetBatchKey(entry.targetThreadId, batchKey);
+    }
+    if (hasPendingEntries) {
+      // oxlint-disable-next-line effecttsgo/global-console -- Synchronous eviction helper runs outside Effect.
+      console.warn("Evicting expired incomplete completion batch", {
+        batchId: batch.batchId,
+        senderThreadId: batch.senderThreadId,
+      });
     }
     batches.delete(batchKey);
     persistBatchRemove(batch.batchId);
@@ -581,7 +598,11 @@ function markTargetCompletedAll(input: {
     }
     const { entry } = matched;
     if (entry.done) continue;
-    if (entry.expectedRunId !== null && input.runId !== entry.expectedRunId) {
+    if (
+      entry.expectedRunId !== null &&
+      input.runId !== entry.expectedRunId &&
+      entry.deferredForBackgroundWork !== true
+    ) {
       continue;
     }
     entry.done = true;
@@ -621,6 +642,53 @@ export function setCompletionNotificationDispatcher(
   dispatcher: CompletionNotificationDispatcher | null,
 ): void {
   registeredDispatcher = dispatcher;
+}
+
+export function getDeferredCompletionTargetIds(): ReadonlyArray<ThreadId> {
+  const targetIds = new Set<ThreadId>();
+  for (const batch of batches.values()) {
+    for (const entry of batch.entries.values()) {
+      if (!entry.done && entry.deferredForBackgroundWork === true) {
+        targetIds.add(entry.targetThreadId);
+      }
+    }
+  }
+  return Array.from(targetIds);
+}
+
+export function hasPendingCompletionTarget(targetThreadId: ThreadId): boolean {
+  const batchKeys = targetToBatchKeys.get(targetThreadId);
+  if (batchKeys === undefined) return false;
+  for (const batchKey of batchKeys) {
+    const batch = batches.get(batchKey);
+    if (batch !== undefined && batchHasPendingTarget(batch, targetThreadId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function deferCompletionNotifyForBackgroundWork(input: {
+  readonly targetThreadId: ThreadId;
+  readonly runId?: RunId | null;
+  readonly nowMs?: number;
+}): void {
+  const batchKeys = targetToBatchKeys.get(input.targetThreadId);
+  if (batchKeys === undefined) return;
+  for (const batchKey of batchKeys) {
+    const batch = batches.get(batchKey);
+    if (batch === undefined) continue;
+    const matched = findEntryForRun(batch, input.targetThreadId, input.runId);
+    if (
+      matched === null ||
+      matched.entry.done ||
+      matched.entry.deferredForBackgroundWork === true
+    ) {
+      continue;
+    }
+    matched.entry.deferredForBackgroundWork = true;
+    persistBatchUpsert(batch, input.nowMs ?? batch.createdAtMs);
+  }
 }
 
 export function triggerCompletionNotify(input: {

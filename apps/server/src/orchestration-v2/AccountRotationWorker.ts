@@ -42,6 +42,7 @@ interface WaitingRotationEntry {
   readonly wakeAtMs: number;
   readonly targetInstanceId: ProviderInstanceId;
   readonly kind: "reset-wake" | "retry-dispatch";
+  readonly wasPostResetWake?: boolean;
 }
 
 const MAX_RECORDED_RUNS = 1_000;
@@ -234,7 +235,8 @@ export class AccountRotationWorker extends Context.Service<
         const existingWait = (yield* Ref.get(waitingRef)).get(threadId);
         const dueWait =
           options?.isPostResetWake === true &&
-          existingWait?.kind === "reset-wake" &&
+          (existingWait?.kind === "reset-wake" ||
+            (existingWait?.kind === "retry-dispatch" && existingWait.wasPostResetWake === true)) &&
           existingWait.failedRunId === latestRun.id &&
           existingWait.wakeAtMs <= nowMs;
         // A restart clears waitingRef. Reconstruct only a real, recent reset for this failed run.
@@ -313,6 +315,7 @@ export class AccountRotationWorker extends Context.Service<
                 wakeAtMs: nowMs + 60_000,
                 targetInstanceId,
                 kind: "retry-dispatch",
+                ...(isPostResetWake ? { wasPostResetWake: true } : {}),
               });
               return next;
             });
@@ -380,7 +383,9 @@ export class AccountRotationWorker extends Context.Service<
               for (const entry of waitingSnapshot) {
                 if (entry.wakeAtMs <= nowMs) {
                   yield* evaluateThreadUnsafe(entry.threadId, {
-                    isPostResetWake: entry.kind === "reset-wake",
+                    isPostResetWake:
+                      entry.kind === "reset-wake" ||
+                      (entry.kind === "retry-dispatch" && entry.wasPostResetWake === true),
                   });
                 }
               }
