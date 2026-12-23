@@ -1,3 +1,5 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type AntigravityAuthMethod,
@@ -150,9 +152,14 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
         : { httpMcpServers: filter(options.httpMcpServers) }),
     };
   };
+  const hostPlatform =
+    input.processGroupPlatform ??
+    Option.getOrUndefined(yield* Effect.serviceOption(HostProcess.Platform));
   const context = yield* Layer.build(
     AcpSessionRuntime.layer({
       ...withoutProfileMcp(input),
+      ownDetachedProcessGroup: input.ownDetachedProcessGroup ?? true,
+      ...(hostPlatform === undefined ? {} : { processGroupPlatform: hostPlatform }),
       authMethodId: input.authMethod ?? "oauth-personal",
       authenticateEagerly: true,
       resumeMethod: "resume",

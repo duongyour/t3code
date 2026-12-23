@@ -95,6 +95,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
         Schema.Struct({ type: Schema.Literal("detach") }),
       ]),
     ),
+    handoffProviderThread: Schema.optional(Schema.toCodecJson(OrchestrationV2ProviderThread)),
   }),
   Schema.Struct({
     type: Schema.Literal("runtime-request.respond"),

@@ -196,23 +196,36 @@ export const layerExecutor: Layer.Layer<
           }
           case "provider-session.detach": {
             const { handoffRunId } = effect.request;
-            const detach = providerSessions.detach({
+            const detachWithoutHandoff = providerSessions.detach({
               providerSessionId: effect.request.providerSessionId,
               threadId: effect.threadId,
               ...(effect.request.detail === undefined ? {} : { detail: effect.request.detail }),
               ...(effect.request.revokeMcpCredential === undefined
                 ? {}
                 : { revokeMcpCredential: effect.request.revokeMcpCredential }),
-              ...(effect.request.handoffProviderThread === undefined
-                ? {}
-                : { handoffProviderThread: effect.request.handoffProviderThread }),
             });
+            const detach =
+              effect.request.handoffProviderThread === undefined
+                ? detachWithoutHandoff
+                : providerSessions.detach({
+                    providerSessionId: effect.request.providerSessionId,
+                    threadId: effect.threadId,
+                    ...(effect.request.detail === undefined
+                      ? {}
+                      : { detail: effect.request.detail }),
+                    ...(effect.request.revokeMcpCredential === undefined
+                      ? {}
+                      : { revokeMcpCredential: effect.request.revokeMcpCredential }),
+                    handoffProviderThread: effect.request.handoffProviderThread,
+                  });
             return Effect.gen(function* () {
               if (handoffRunId === undefined) return yield* detach;
               const run = yield* projectionStore.getRun(effect.threadId, handoffRunId);
               const attemptId = run?.activeAttemptId;
               const rootNodeId = run?.rootNodeId;
-              if (run?.status !== "starting" || attemptId == null || rootNodeId == null) return;
+              if (run?.status !== "starting" || attemptId == null || rootNodeId == null) {
+                return yield* detachWithoutHandoff;
+              }
               yield* detach.pipe(
                 Effect.catch((cause) =>
                   Effect.logWarning(
@@ -222,6 +235,20 @@ export const layerExecutor: Layer.Layer<
                       cause,
                     },
                   ).pipe(
+                    // Release the stale session binding without blocking again on handoff unload.
+                    Effect.andThen(
+                      detachWithoutHandoff.pipe(
+                        Effect.catch((fallbackCause) =>
+                          Effect.logWarning(
+                            "Provider account handoff could not clear detached session binding",
+                            {
+                              runId: handoffRunId,
+                              cause: fallbackCause,
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
                     Effect.andThen(
                       providerTurnStart.failStartingRun({
                         threadId: effect.threadId,
@@ -508,6 +535,9 @@ export const layerExecutor: Layer.Layer<
                         providerSessionId: effect.request.providerSessionId,
                         threadId: effect.threadId,
                         detail: "Selection change requires a provider session restart.",
+                        ...(effect.request.handoffProviderThread === undefined
+                          ? {}
+                          : { handoffProviderThread: effect.request.handoffProviderThread }),
                       })
                     : effect.request.sessionTransition?.type === "detach"
                       ? providerSessions.detach({

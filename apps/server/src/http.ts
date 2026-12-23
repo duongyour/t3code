@@ -58,6 +58,8 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
+import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import { createThreadExportStream } from "./threadExport/ThreadExportService.ts";
 import * as ServerConfig from "./config.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
@@ -816,6 +818,49 @@ export const layerAssetRoute = HttpRouter.add(
         request.method === "HEAD" ? "HEAD" : "GET",
         asset.mimeType,
       );
+    }
+    if (asset.kind === "thread-export") {
+      if (request.method === "HEAD") {
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const shell = yield* threadManagement
+          .getThreadShell(asset.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (!shell || shell.deletedAt !== null) {
+          return HttpServerResponse.text("Not Found", { status: 404 });
+        }
+        return HttpServerResponse.empty({
+          status: 200,
+          headers: {
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+      const exported = yield* createThreadExportStream({
+        threadId: asset.threadId,
+        format: asset.format,
+      }).pipe(
+        Effect.tapError((cause) =>
+          Effect.logError("Failed to export thread.", {
+            threadId: asset.threadId,
+            format: asset.format,
+            cause,
+          }),
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+      if (!exported) {
+        return HttpServerResponse.text("Not Found", { status: 404 });
+      }
+      return HttpServerResponse.stream(exported.stream, {
+        headers: {
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Disposition": downloadContentDisposition(exported.fileName),
+          "Content-Security-Policy": "default-src 'none'; sandbox",
+          "Content-Type": exported.mimeType,
+        },
+      });
     }
     if (asset.kind === "source-control-media") {
       return yield* sourceControlMediaResponse(asset, request.headers).pipe(

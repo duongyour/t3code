@@ -50,12 +50,16 @@ import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
+  CommandId,
+  DEFAULT_MODEL,
+  DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
+  ThreadId,
   type DesktopWslState,
   type EnvironmentId,
   type FilesystemBrowseResult,
   SourceControlProviderKind,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
-  type Project,
   resolveEnvironmentMachineKind,
   type ScopedProjectRef,
 } from "@t3tools/contracts";
@@ -114,6 +118,11 @@ import { useActiveCopyReferenceTarget } from "../hooks/useActiveCopyReferenceTar
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { copyActiveReference, resolveActiveReferenceCopyTarget } from "../lib/copyThreadReference";
 import { moveDraftToProject } from "../lib/moveDraftToProject";
+import { waitForClone } from "../lib/addProjectToMachine";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { environmentProjectClonesAtom } from "../state/projectClones";
+import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   queueWorkspaceFocusFromPalette,
   restoreWorkspaceFocusFromPalette,
@@ -539,6 +548,7 @@ function OpenCommandPaletteDialog(props: {
   const createProject = useAtomCommand(projectEnvironment.create, {
     reportFailure: false,
   });
+  const createMainThread = useAtomCommand(threadEnvironment.create, { reportFailure: false });
   const updateProject = useOrchestrationCommand(projectEnvironment.update, {
     label: "project unarchive",
   });
@@ -723,31 +733,61 @@ function OpenCommandPaletteDialog(props: {
         : useComposerDraftStore.getState().getDraftSession(addProjectDraftId)?.group;
     return group ? handleNewThread(projectRef, { group }) : handleNewThread(projectRef);
   };
-  const openSyncedProject = async (
+  const openNewProjectMain = async (
     projectRef: ScopedProjectRef,
     project: EnvironmentProject | null,
     projectOpen: ReturnType<typeof captureProjectOpen>,
   ): Promise<void> => {
-    if (!projectOpen.isCurrent()) return;
-    if (project !== null && (await moveDraftToAddedProject(project, projectOpen.pathname))) return;
-    if (router.latestLocation.pathname === projectOpen.pathname) {
-      await openProjectNewThread(projectRef);
+    const config = environments.find(
+      (entry) => entry.environmentId === projectRef.environmentId,
+    )?.serverConfig;
+    const settings = config?.settings ?? DEFAULT_SERVER_SETTINGS;
+    const defaults = resolveProjectSettings(settings, projectRef.projectId, project).settings;
+    const modelSelection = defaults.defaultModelSelection ??
+      resolveProjectDefaultProviderModelSelection(
+        readEnvironmentProviders(projectRef.environmentId) ?? [],
+        settings,
+        projectRef.projectId,
+      ) ?? { instanceId: ProviderInstanceId.make("codex"), model: DEFAULT_MODEL };
+    const threadId = ThreadId.make(`main:${projectRef.projectId}`);
+    const existingMain = readVisibleThreadShells().find(
+      (thread) => thread.environmentId === projectRef.environmentId && thread.id === threadId,
+    );
+    if (existingMain === undefined) {
+      const result = await createMainThread({
+        environmentId: projectRef.environmentId,
+        input: {
+          commandId: CommandId.make(`create-project-main:${projectRef.projectId}`),
+          projectId: projectRef.projectId,
+          threadId,
+          title: "MAIN",
+          titleRenamed: true,
+          modelSelection,
+          runtimeMode: defaults.defaultRuntimeMode,
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        },
+      });
+      if (result._tag === "Failure") {
+        const error = squashAtomCommandFailure(result);
+        const message = error instanceof Error ? error.message : String(error ?? "");
+        const tag =
+          error !== null && typeof error === "object" && "_tag" in error
+            ? String((error as { readonly _tag: unknown })._tag)
+            : "";
+        const alreadyExists =
+          tag === "OrchestratorThreadAlreadyExistsError" || /already exists/i.test(message);
+        if (!alreadyExists) throw error;
+      }
     }
-  };
-  const openAddedProject = async (
-    projectRef: ScopedProjectRef,
-    created: Project,
-    projectOpen: ReturnType<typeof captureProjectOpen>,
-  ): Promise<void> => {
-    // Project defaults read the synced record, but a lagging shell must not strand the draft.
-    const project =
-      addProjectDraftId === null
-        ? null
-        : ((await waitForProject(projectRef, 3_000).catch(() => null)) ?? {
-            ...created,
-            environmentId: projectRef.environmentId,
-          });
-    await openSyncedProject(projectRef, project, projectOpen);
+    if (!projectOpen.isCurrent() || router.latestLocation.pathname !== projectOpen.pathname) return;
+    // Keep any text or voice draft the user brought to the add-project flow.
+    if (project !== null && (await moveDraftToAddedProject(project, projectOpen.pathname))) return;
+    await navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(scopeThreadRef(projectRef.environmentId, threadId)),
+    });
   };
   const createNewProject = useNewProject();
   const cloneLookupGeneration = useRef(0);
@@ -2485,13 +2525,21 @@ function OpenCommandPaletteDialog(props: {
       return;
     }
 
-    const navigationResult = await settlePromise(() =>
-      openAddedProject(
-        scopeProjectRef(input.environmentId, projectId),
-        createResult.value,
-        projectOpen,
-      ),
-    );
+    const targetProjectRef = scopeProjectRef(input.environmentId, createResult.value.id);
+    const navigationResult = await settlePromise(async () => {
+      if (createResult.value.id === projectId) {
+        await openNewProjectMain(
+          targetProjectRef,
+          { ...createResult.value, environmentId: input.environmentId },
+          projectOpen,
+        );
+      } else if (
+        projectOpen.isCurrent() &&
+        router.latestLocation.pathname === projectOpen.pathname
+      ) {
+        await openProjectNewThread(targetProjectRef);
+      }
+    });
     if (navigationResult._tag === "Failure") {
       const error = squashAtomCommandFailure(navigationResult);
       toastManager.add(
@@ -2606,7 +2654,7 @@ function OpenCommandPaletteDialog(props: {
           name: newProjectName,
           publishTo: newProjectPublishes ? newProjectPublishTarget : null,
         },
-        (projectRef, project) => openSyncedProject(projectRef, project, projectOpen),
+        (projectRef, project) => openNewProjectMain(projectRef, project, projectOpen),
       ),
     );
     newProjectSubmittingRef.current = false;
@@ -2785,11 +2833,15 @@ function OpenCommandPaletteDialog(props: {
     const paletteAtStart = useCommandPaletteStore.getState();
     const flowGeneration = cloneLookupGeneration.current;
     using projectOpen = captureProjectOpen();
+    const requestedProjectId = newProjectId();
+    const earlierClones = appAtomRegistry.get(
+      environmentProjectClonesAtom(addProjectCloneFlow.environmentId),
+    );
     setIsRemoteProjectCloning(true);
     const startResult = await startProjectClone({
       environmentId: addProjectCloneFlow.environmentId,
       input: {
-        projectId: newProjectId(),
+        projectId: requestedProjectId,
         title: inferProjectTitleFromPath(destinationPath),
         createdAt: new Date().toISOString(),
         remoteUrl: addProjectCloneFlow.remoteUrl,
@@ -2814,27 +2866,38 @@ function OpenCommandPaletteDialog(props: {
       addProjectCloneFlow.remoteUrl,
     );
     const palette = useCommandPaletteStore.getState();
-    if (
-      palette.session !== paletteAtStart.session ||
-      (palette.open &&
-        (palette !== paletteAtStart || cloneLookupGeneration.current !== flowGeneration))
-    ) {
-      return;
-    }
-    if (palette.open) setOpen(false);
+    const canOpen =
+      palette.session === paletteAtStart.session &&
+      (!palette.open ||
+        (palette === paletteAtStart && cloneLookupGeneration.current === flowGeneration));
+    if (canOpen && palette.open) setOpen(false);
     const projectRef = scopeProjectRef(
       addProjectCloneFlow.environmentId,
       startResult.value.projectId,
     );
-    const project = await waitForProject(
-      projectRef,
-      addProjectDraftId === null ? 3_000 : 6_000,
-    ).catch(() => null);
-    const paletteAfterSync = useCommandPaletteStore.getState();
-    if (paletteAfterSync.open || paletteAfterSync.session !== paletteAtStart.session) return;
-    const navigationResult = await settlePromise(() =>
-      openSyncedProject(projectRef, project, projectOpen),
+    const earlierStart = earlierClones.find(
+      (clone) => clone.projectId === projectRef.projectId,
+    )?.startedAt;
+    const clone = await waitForClone(
+      projectRef.environmentId,
+      projectRef.projectId,
+      false,
+      earlierStart,
     );
+    if (clone?.phase !== "done") return;
+    const project = await waitForProject(projectRef, 3_000).catch(() => null);
+    const paletteAfterSync = useCommandPaletteStore.getState();
+    const openClaim =
+      canOpen && !paletteAfterSync.open && paletteAfterSync.session === paletteAtStart.session
+        ? projectOpen
+        : { ...projectOpen, isCurrent: () => false };
+    const navigationResult = await settlePromise(async () => {
+      if (projectRef.projectId === requestedProjectId) {
+        await openNewProjectMain(projectRef, project, openClaim);
+      } else if (openClaim.isCurrent() && router.latestLocation.pathname === projectOpen.pathname) {
+        await openProjectNewThread(projectRef);
+      }
+    });
     if (navigationResult._tag === "Failure") {
       const error = squashAtomCommandFailure(navigationResult);
       toastManager.add(

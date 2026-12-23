@@ -1,3 +1,7 @@
+import { identityConflict } from "@t3tools/shared/threadIdentity";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { assertNotLinked, assertSameLink } from "./linkOrigin.ts";
+import { readThreadContexts } from "./threadContextUsage.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 import {
   type CompletionNotifyEntry,
@@ -5,6 +9,7 @@ import {
   composeAssistantRunReport,
   formatCompletionNotificationMessage,
   hasCompletionNotifyEntry,
+  hasPendingCompletion,
   markBatchDelivered,
   mergeCompletionNotificationMessages,
   type PersistedCompletionNotifyBatch,
@@ -64,6 +69,10 @@ import {
   type OrchestratorMcpThreadInterruptResult,
   type OrchestratorMcpThreadListInput,
   type OrchestratorMcpThreadListItem,
+  type ThreadIdentity,
+  type ThreadIdentityMcpUpdateResult,
+  type ServerSettings as Settings,
+  ServerSettingsError,
   type OrchestratorMcpThreadListResult,
   type OrchestratorMcpThreadReadInput,
   type OrchestratorMcpThreadReadResult,
@@ -249,6 +258,11 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpTaskCancelInput,
   ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
+  readonly updateIdentity: (
+    scope: McpInvocationScope,
+    threadId: ThreadId,
+    identity: ThreadIdentity | null,
+  ) => Effect.Effect<ThreadIdentityMcpUpdateResult, OrchestratorMcpFailure>;
   readonly createThreads: (
     scope: McpInvocationScope,
     input: OrchestratorMcpCreateThreadsInput,
@@ -305,6 +319,7 @@ export class OrchestratorMcpService extends Context.Service<
   OrchestratorMcpServiceShape
 >()("t3/mcp/OrchestratorMcpService") {}
 
+const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadManagementError);
 
 function failure(code: OrchestratorMcpFailure["code"], message: string): OrchestratorMcpFailure {
@@ -1607,6 +1622,76 @@ function timelineItemsWithinBudget(
     : { items, start: 0 };
 }
 
+export function computeReportPromotionDue(input: {
+  readonly nowMs: number;
+  readonly urgent: boolean;
+  readonly pending: { readonly firstAt: number; readonly due: number } | undefined;
+  readonly cooldownUntil: number;
+}): { readonly firstAt: number; readonly due: number; readonly replace: boolean } {
+  if (input.urgent) {
+    // Urgent/failed reports bypass the 30s non-urgent cooldown.
+    const due = input.nowMs;
+    const replace = !input.pending || input.pending.due > due;
+    return { firstAt: input.pending?.firstAt ?? input.nowMs, due, replace };
+  }
+  const firstAt = input.pending?.firstAt ?? input.nowMs;
+  const slidingDue = Math.min(input.nowMs + 5_000, firstAt + 15_000);
+  const due = Math.max(slidingDue, input.cooldownUntil);
+  const replace = !input.pending || due !== input.pending.due;
+  return { firstAt, due, replace };
+}
+
+export function isThreadSnoozed(
+  snoozedUntil: DateTime.Utc | null | undefined,
+  nowMs: number,
+): boolean {
+  return (
+    snoozedUntil !== null &&
+    snoozedUntil !== undefined &&
+    DateTime.toEpochMillis(snoozedUntil) > nowMs
+  );
+}
+
+export function resolveCompletionBatchKey(input: {
+  readonly senderThreadId: ThreadId;
+  readonly senderTurnKey: string;
+  readonly targetRunId: RunId;
+  readonly configuredMode: string | undefined;
+  readonly senderRole: string | undefined;
+  readonly notifyGroup: string | undefined;
+}): { readonly smart: boolean; readonly batchKey: string } {
+  const groupKey = input.notifyGroup?.toLowerCase();
+  const isMain = input.senderRole?.trim().toLowerCase() === "main";
+  const smart =
+    groupKey !== "immediate" &&
+    (input.configuredMode === "smart" || (input.configuredMode === undefined && isMain));
+  const batchKey = smart
+    ? groupKey
+      ? `smart:${input.senderThreadId}:${input.senderTurnKey}:group:${groupKey}`
+      : `smart:${input.senderThreadId}:${input.senderTurnKey}:${input.targetRunId}`
+    : groupKey === "immediate" || input.configuredMode === "immediate"
+      ? `${input.senderThreadId}:${input.senderTurnKey}:immediate:${input.targetRunId}`
+      : groupKey
+        ? `${input.senderThreadId}:${input.senderTurnKey}:group:${groupKey}`
+        : `${input.senderThreadId}:${input.senderTurnKey}`;
+  return { smart, batchKey };
+}
+
+export function smartReportHead<
+  R extends Pick<
+    OrchestrationV2Run,
+    "status" | "queueHeld" | "ordinal" | "queuePosition" | "userMessageId"
+  >,
+>(runs: readonly R[]) {
+  const queued = runs.filter((run) => run.status === "queued");
+  if (queued.some((run) => run.queueHeld)) return undefined;
+  const first = queued.toSorted(
+    (a, b) =>
+      (a.queuePosition ?? Infinity) - (b.queuePosition ?? Infinity) || a.ordinal - b.ordinal,
+  )[0];
+  return first?.userMessageId?.startsWith("notify-done:smart:") ? first : undefined;
+}
+
 // Reconstruct the retry id after restart. Only a recorded rejection permits a new id.
 export const resolveCompletionDelivery = Effect.fn(
   "OrchestratorMcpService.resolveCompletionDelivery",
@@ -1655,6 +1740,14 @@ const make = Effect.gen(function* () {
   const runCompletionDb = Effect.runPromiseWith(serviceContext);
   const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
   const orchestratorOpt = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
+  const contextsFor = (page: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+    readThreadContexts(Option.getOrUndefined(sqlOpt), page).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not read thread context usage", error).pipe(
+          Effect.as(new Map<ThreadId, never>()),
+        ),
+      ),
+    );
   const senderDispatchChains = new Map<ThreadId, Promise<void>>();
   const PersistedCompletionEntrySchema = Schema.Struct({
     targetThreadId: Schema.String,
@@ -1747,6 +1840,59 @@ const make = Effect.gen(function* () {
   const enqueueCompletionDbWrite = (task: () => Promise<void>) => {
     completionDbWriteChain = completionDbWriteChain.then(task, task).catch(() => {});
   };
+  // The queued message is the durable inbox entry. Promote it in place only when the
+  // provider accepts non-interrupting steering. Never resend it on a failed promotion.
+  const promotionTimers = new Map<ThreadId, { firstAt: number; due: number; token: symbol }>();
+  const nextPromotion = new Map<ThreadId, number>();
+  const scheduleReportPromotion = (threadId: ThreadId, nowMs: number, urgent: boolean) => {
+    const plan = computeReportPromotionDue({
+      nowMs,
+      urgent,
+      pending: promotionTimers.get(threadId),
+      cooldownUntil: nextPromotion.get(threadId) ?? 0,
+    });
+    if (!plan.replace) return;
+    const token = Symbol();
+    promotionTimers.set(threadId, { firstAt: plan.firstAt, due: plan.due, token });
+    runCompletionNotify(
+      Effect.gen(function* () {
+        yield* Effect.sleep(Duration.millis(Math.max(0, plan.due - nowMs)));
+        if (promotionTimers.get(threadId)?.token !== token) return;
+        promotionTimers.delete(threadId);
+        const settings = yield* serverSettings.getSettings;
+        const mode =
+          settings.reportModeByThread?.[threadId] ??
+          (settings.threadIdentityByThread[threadId]?.role.trim().toLowerCase() === "main"
+            ? "smart"
+            : "group");
+        if (mode !== "smart") return;
+        const records = yield* threadManagement.getThreadRecords(threadId, ["runs"], {
+          runStatuses: ["queued", "running"],
+        });
+        const active = records.runs.find((run) => run.status === "running");
+        const first = smartReportHead(records.runs);
+        const checkNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        if (
+          !active ||
+          !first ||
+          records.thread.archivedAt ||
+          records.thread.deletedAt ||
+          isThreadSnoozed(records.thread.snoozedUntil, checkNowMs)
+        )
+          return;
+        const sent = yield* threadManagement.steerQueuedRun({
+          threadId,
+          queuedRunId: first.id,
+          commandId: CommandId.make(`smart-report:${first.id}:${active.id}`),
+        });
+        if (sent) {
+          const now = DateTime.toEpochMillis(yield* DateTime.now);
+          for (const [id, until] of nextPromotion) if (until <= now) nextPromotion.delete(id);
+          nextPromotion.set(threadId, now + 30000);
+        }
+      }).pipe(Effect.ignore),
+    );
+  };
   const retryDelaysMs = [5_000, 15_000, 45_000, 120_000, 300_000];
   const maxBatchRetryTtlMs = 6 * 60 * 60 * 1000;
   setCompletionNotificationDispatcher((notification) => {
@@ -1770,8 +1916,7 @@ const make = Effect.gen(function* () {
     const retryDelay = Effect.fn("OrchestratorMcpService.retryDelay")(function* (attempt: number) {
       const remainingMs = deadlineMs - DateTime.toEpochMillis(yield* DateTime.now);
       if (remainingMs > 0) return Math.min(retryDelaysMs[attempt] ?? retryDelaysLast, remainingMs);
-      markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
-      return null;
+      return finishDelivery();
     });
 
     // #17: Hold senderDispatchChains only for a single attempt so a failing batch never blocks
@@ -1795,8 +1940,7 @@ const make = Effect.gen(function* () {
               deadlineMs = nowAttemptMs + maxBatchRetryTtlMs;
             }
             if (nowAttemptMs >= deadlineMs) {
-              markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
-              return null;
+              return finishDelivery();
             }
             const latestSettings = yield* serverSettings.getSettings.pipe(
               Effect.orElseSucceed(() => null),
@@ -1890,6 +2034,20 @@ const make = Effect.gen(function* () {
                 }),
               );
             });
+            const smart = notification.batchKey.startsWith("smart:");
+            const finishQueued = () => {
+              if (smart)
+                scheduleReportPromotion(
+                  notification.senderThreadId,
+                  nowAttemptMs,
+                  enrichedReports.some(
+                    (report) =>
+                      report.status === "failed" ||
+                      /^\s*\[(urgent|critical|p0)\]/i.test(report.finalMessage ?? ""),
+                  ),
+                );
+              return finishDelivery();
+            };
             if (mergeCommandId !== null && Option.isSome(orchestratorOpt)) {
               const orchestrator = orchestratorOpt.value;
               const senderRecords = yield* threadManagement
@@ -1899,14 +2057,27 @@ const make = Effect.gen(function* () {
                 })
                 .pipe(Effect.orElseSucceed(() => null));
               const queuedNotifyRun = senderRecords?.runs
-                .filter((run) => run.status === "queued" && run.userMessageId !== null)
+                .filter(
+                  (run) => run.status === "queued" && !run.queueHeld && run.userMessageId !== null,
+                )
                 .toSorted((left, right) => right.ordinal - left.ordinal)
                 .find((run) => {
+                  if (
+                    smart &&
+                    senderRecords.runs.some(
+                      (other) =>
+                        other.status === "queued" &&
+                        other.ordinal > run.ordinal &&
+                        !other.userMessageId?.startsWith("notify-done:smart:"),
+                    )
+                  )
+                    return false;
                   const msg = senderRecords.messages.find((m) => m.id === run.userMessageId);
                   return (
                     msg !== undefined &&
                     msg.id !== messageId &&
                     msg.id.startsWith("notify-done:") &&
+                    msg.id.startsWith("notify-done:smart:") === smart &&
                     msg.delegatedCompletion === undefined &&
                     msg.notification === undefined
                   );
@@ -1935,7 +2106,7 @@ const make = Effect.gen(function* () {
                     );
                   // A lost response may follow a committed edit. Recheck before falling back to send.
                   if (!merged) return yield* retryDelay(attempt);
-                  return finishDelivery();
+                  return finishQueued();
                 }
               }
             }
@@ -1963,7 +2134,7 @@ const make = Effect.gen(function* () {
                   }).pipe(Effect.as(false)),
                 ),
               );
-            if (sent) return finishDelivery();
+            if (sent) return finishQueued();
             return yield* retryDelay(attempt);
           }),
         );
@@ -3328,7 +3499,142 @@ const make = Effect.gen(function* () {
     return task;
   });
 
+  // Called again under the settings write semaphore. Never read settings inside this check.
+  const checkIdentity = Effect.fn("OrchestratorMcpService.checkIdentity")(function* (
+    scope: McpThreadInvocationScope,
+    current: Settings,
+    target: { id: ThreadId; title: string },
+    identity: ThreadIdentity | null,
+    mode: "preflight" | "create" | "update",
+  ) {
+    const callerId = scope.thread.threadId;
+    if (callerId === target.id)
+      return yield* failure("invalid_request", "Cannot change this thread's own identity.");
+    if (
+      scope.client ||
+      current.threadIdentityByThread[callerId]?.role.trim().toLowerCase() !== "main"
+    ) {
+      return yield* failure(
+        "capability_denied",
+        "Only a local MAIN thread can manage worker identities.",
+      );
+    }
+    const caller = yield* threadManagement
+      .getThreadShell(callerId)
+      .pipe(Effect.mapError(threadManagementFailure));
+    if (
+      !caller ||
+      caller.deletedAt !== null ||
+      !caller.activeRunId ||
+      !isLiveCallerShell(caller, scope.thread.providerInstanceId) ||
+      caller.runtimeMode !== "full-access" ||
+      caller.interactionMode !== "default"
+    ) {
+      return yield* failure(
+        "capability_denied",
+        "Identity changes require a live full-access/default MAIN.",
+      );
+    }
+    const access = { scope, caller };
+    yield* assertNotLinked(access, "change identities");
+    if (Option.isNone(sqlOpt))
+      return yield* failure("orchestration_error", "Cannot verify worker state.");
+    const sql = sqlOpt.value;
+    if (mode !== "preflight") {
+      const shell = yield* threadManagement
+        .getThreadShell(target.id)
+        .pipe(Effect.mapError(threadManagementFailure));
+      if (
+        !shell ||
+        shell.projectId !== caller.projectId ||
+        shell.deletedAt !== null ||
+        shell.archivedAt !== null ||
+        orchestratorMcpThreadReadOnly(shell).readOnly
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Choose a writable active thread in MAIN's project.",
+        );
+      }
+      yield* assertSameLink(access, shell);
+      yield* assertTargetWithinLimits(caller, shell, scope.client);
+      if (mode === "create" && current.threadIdentityByThread[target.id]) {
+        return yield* failure("invalid_request", "A user already assigned this thread's identity.");
+      }
+      const records = yield* loadThreadRecords(target.id, ["runs", "runtimeRequests"], {
+        runStatuses: [...ThreadManagementService.ACTIVE_RUN_STATUSES, "queued"],
+        runtimeRequestStatuses: ["pending"],
+      });
+      if (
+        records.runs.length ||
+        records.runtimeRequests.length ||
+        shell.pendingRuntimeRequest ||
+        shell.blockedOnThreadWait ||
+        shell.pendingBackgroundTasks?.length ||
+        shell.runningSubagentCount ||
+        shell.pendingGuestMessageCount ||
+        (yield* hasPendingCompletion(sql, target.id).pipe(Effect.mapError(threadManagementFailure)))
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Wait for pending work, queues, approvals and completion reports to finish.",
+        );
+      }
+    }
+    if (identity) {
+      const threads = yield* sql<{ id: ThreadId; title: string }>`
+        SELECT thread_id AS id, title FROM orchestration_v2_projection_threads
+        WHERE project_id = ${caller.projectId} AND deleted_at IS NULL AND archived_at IS NULL
+      `.pipe(NodeSqliteClient.readOnly, Effect.mapError(threadManagementFailure));
+      const conflict = identityConflict(
+        threads.find((t) => t.id === target.id) ?? target,
+        identity,
+        threads,
+        current.threadIdentityByThread,
+      );
+      if (conflict) return yield* failure("invalid_request", conflict);
+    }
+  });
+
+  const persistIdentity = (
+    scope: McpThreadInvocationScope,
+    threadId: ThreadId,
+    identity: ThreadIdentity | null,
+    mode: "create" | "update",
+  ) =>
+    serverSettings
+      .updateSettings({ threadIdentityByThread: { [threadId]: identity } }, (current) =>
+        checkIdentity(scope, current, { id: threadId, title: "" }, identity, mode).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ServerSettingsError({
+                settingsPath: "threadIdentityByThread",
+                operation: "write-file",
+                cause,
+              }),
+          ),
+        ),
+      )
+      .pipe(
+        Effect.mapError((error) =>
+          isOrchestratorMcpFailure(error.cause)
+            ? error.cause
+            : failure("orchestration_error", "Could not save the worker identity."),
+        ),
+      );
+
   return OrchestratorMcpService.of({
+    updateIdentity: Effect.fn("OrchestratorMcpService.updateIdentity")(
+      function* (callerScope, threadId, identity) {
+        const { scope } = yield* loadThreadCaller(callerScope, "t3_thread_update");
+        yield* persistIdentity(scope, threadId, identity, "update");
+        return {
+          threadId,
+          action: identity ? ("set_identity" as const) : ("clear_identity" as const),
+          identity,
+        };
+      },
+    ),
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -4360,6 +4666,19 @@ const make = Effect.gen(function* () {
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
+        if (
+          input.threads.some(
+            ({ target }) =>
+              (target?.environmentId !== undefined &&
+                target.environmentId !== scope.environmentId) ||
+              (target?.projectId !== undefined && target.projectId !== parent.thread.projectId),
+          )
+        ) {
+          return yield* failure(
+            "invalid_request",
+            "create_threads is local to this project. Remote identity writes are unsupported.",
+          );
+        }
         const parentRun = ThreadManagementService.latestActiveRun(parent);
         if (
           parentRun === undefined ||
@@ -4375,6 +4694,32 @@ const make = Effect.gen(function* () {
         const providers = yield* loadProviders;
         const cwd = yield* parentWorkspaceCwd(parent);
         const key = yield* requestKey(input.clientRequestId);
+        if (input.threads.some((t) => t.identity)) {
+          const current = yield* serverSettings.getSettings.pipe(
+            Effect.mapError(threadManagementFailure),
+          );
+          const planned = input.threads.map((request, index) => ({
+            id: stableThreadId({ scope, requestKey: key, index }),
+            title: threadTitle({
+              parentTitle: parent.thread.title,
+              prompt: request.prompt,
+              title: request.title,
+              index,
+            }),
+          }));
+          const identities = Object.fromEntries(
+            input.threads.flatMap((request, index) =>
+              request.identity ? [[planned[index]!.id, request.identity] as const] : [],
+            ),
+          );
+          for (const [index, request] of input.threads.entries()) {
+            if (!request.identity) continue;
+            const target = planned[index]!;
+            const conflict = identityConflict(target, request.identity, planned, identities);
+            if (conflict) return yield* failure("invalid_request", conflict);
+            yield* checkIdentity(scope, current, target, request.identity, "preflight");
+          }
+        }
         const created = yield* Effect.forEach(
           input.threads,
           (request, index) =>
@@ -4461,7 +4806,7 @@ const make = Effect.gen(function* () {
                     ...(parent.thread.linkOrigin === undefined
                       ? {}
                       : { linkOrigin: parent.thread.linkOrigin }),
-                    ...(initialMessage === undefined ? {} : { initialMessage }),
+                    ...(initialMessage === undefined || request.identity ? {} : { initialMessage }),
                   },
                   request.target?.providerInstanceId !== undefined
                     ? { preserveExplicitInstance: true }
@@ -4479,9 +4824,33 @@ const make = Effect.gen(function* () {
               const resolvedModelSelection = (yield* threadManagement
                 .getThreadRecords(threadId, [])
                 .pipe(Effect.mapError(threadManagementFailure))).thread.modelSelection;
+              let identityWarning: string | undefined;
+              let savedIdentity: ThreadIdentity | undefined;
+              if (request.identity) {
+                // Replays must not undo a manual edit or reattach an identity a user removed.
+                const replay = created.replayed || isRetryOfAcceptedCreation;
+                const saved = yield* (
+                  replay
+                    ? serverSettings.getSettings.pipe(Effect.mapError(threadManagementFailure))
+                    : persistIdentity(scope, threadId, request.identity, "create")
+                ).pipe(Effect.result);
+                if (saved._tag === "Success")
+                  savedIdentity = saved.success.threadIdentityByThread[threadId];
+                if (
+                  !savedIdentity ||
+                  savedIdentity.role !== request.identity.role ||
+                  savedIdentity.tag !== request.identity.tag
+                ) {
+                  identityWarning =
+                    saved._tag === "Failure"
+                      ? saved.failure.message
+                      : "Identity differs or was cleared. Check this thread and use t3_thread_update before sending.";
+                }
+              }
               // A replayed creation that carried no prompt has no run yet.
               if (
                 initialMessage !== undefined &&
+                identityWarning === undefined &&
                 !created.storedEvents.some(({ event }) => event.type === "run.created")
               ) {
                 const currentParent = (yield* loadThreadRecords(scope.thread.threadId, [])).thread;
@@ -4579,6 +4948,8 @@ const make = Effect.gen(function* () {
                 creationSource: projection.thread.creationSource,
                 providerInstanceId: resolvedModelSelection.instanceId,
                 model: resolvedModelSelection.model,
+                ...(savedIdentity ? { identity: savedIdentity } : {}),
+                ...(identityWarning ? { identityWarning } : {}),
               } satisfies OrchestratorMcpCreatedThread;
             }),
           { concurrency: 1 },
@@ -4666,11 +5037,15 @@ const make = Effect.gen(function* () {
       const identitySettings = yield* serverSettings.getSettings.pipe(
         Effect.orElseSucceed(() => null),
       );
+      const contexts = yield* contextsFor(page);
       const nextCursor = cursor + limit < total ? cursor + limit : null;
       return {
         projectId,
         currentThreadId: parent?.thread.id ?? null,
-        threads: page.map((shell) => listItemFromShell(scope, shell, nowMs, identitySettings)),
+        threads: page.map((shell) => ({
+          ...listItemFromShell(scope, shell, nowMs, identitySettings),
+          contextUsage: contexts.get(shell.id) ?? null,
+        })),
         nextCursor,
         total,
       } satisfies OrchestratorMcpThreadListResult;
@@ -4723,16 +5098,19 @@ const make = Effect.gen(function* () {
         input.itemId === undefined &&
         (input.beforePosition === undefined || input.beforePosition >= timeline.totalItems);
       const readSettings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
-      const thread = threadDetail(
-        scope,
-        target,
-        runCount,
-        timeline.totalItems,
-        shell,
-        yield* Clock.currentTimeMillis,
-        firstPage,
-        readSettings ?? undefined,
-      );
+      const thread = {
+        ...threadDetail(
+          scope,
+          target,
+          runCount,
+          timeline.totalItems,
+          shell,
+          yield* Clock.currentTimeMillis,
+          firstPage,
+          readSettings ?? undefined,
+        ),
+        contextUsage: (yield* contextsFor([shell])).get(shell.id) ?? null,
+      };
       const effectiveRunLimit = input.runLimit ?? (firstPage ? DEFAULT_THREAD_RUN_LIMIT : 0);
       const recentRuns =
         effectiveRunLimit === 0
@@ -4996,13 +5374,14 @@ const make = Effect.gen(function* () {
       if (shouldNotifyOnDone && parent !== undefined) {
         const senderTurnKey =
           parent.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0]?.id ?? "latest";
-        const groupKey = normalizedNotifyGroup?.toLowerCase();
-        const batchKey =
-          groupKey === "immediate"
-            ? `${parent.thread.id}:${senderTurnKey}:immediate:${result.run.id}`
-            : groupKey
-              ? `${parent.thread.id}:${senderTurnKey}:group:${groupKey}`
-              : `${parent.thread.id}:${senderTurnKey}`;
+        const { batchKey } = resolveCompletionBatchKey({
+          senderThreadId: parent.thread.id,
+          senderTurnKey,
+          targetRunId: result.run.id,
+          configuredMode: currentSettings?.reportModeByThread?.[parent.thread.id],
+          senderRole: currentSettings?.threadIdentityByThread[parent.thread.id]?.role,
+          notifyGroup: normalizedNotifyGroup,
+        });
         registerCompletionNotify({
           batchKey,
           senderThreadId: parent.thread.id,

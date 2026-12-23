@@ -1,4 +1,8 @@
 import {
+  compactionSupersedesUsage,
+  contextWindowPercentage,
+} from "@t3tools/shared/threadContextUsage";
+import {
   resolveIdleCompaction,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
@@ -60,28 +64,89 @@ export function keptProviderTurns(
   );
 }
 
+/** Provider-thread snapshots can outlive a model change on the same native session. */
+export function currentContextProvider(
+  projection: Pick<ThreadStructure, "thread" | "providerThreads" | "runs">,
+) {
+  const { activeProviderThreadId, modelSelection } = projection.thread;
+  const active = projection.providerThreads.find(
+    (thread) =>
+      thread.id === activeProviderThreadId &&
+      thread.providerInstanceId === modelSelection.instanceId,
+  );
+  if (!active?.contextUsage) return active;
+  const source = projection.runs.findLast(
+    (run) =>
+      run.providerThreadId === active.id && run.startedAt != null && run.status !== "rolled_back",
+  );
+  return source && source.modelSelection.model !== modelSelection.model
+    ? { ...active, contextUsage: { usedTokens: active.contextUsage.usedTokens } }
+    : active;
+}
+
 /**
  * Newest report by timestamp among the active provider thread's turns, since a provider switch leaves
- * the previous provider's report behind. Without an active provider thread, every turn is a candidate.
+ * the previous provider's report behind. An unresolved active thread must never expose a previous session.
  */
 export function latestProviderTurnTokenUsage(
-  turns: ReadonlyArray<Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "tokenUsage">>,
-  projection?: Pick<ThreadStructure, "thread" | "contextTransfers"> | null,
-  providerThread?: Pick<OrchestrationV2ProviderThread, "id" | "contextUsage"> | null,
+  turns: ReadonlyArray<
+    Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "tokenUsage"> &
+      Partial<Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "nodeId" | "nativeThreadRef">>
+  >,
+  projection?:
+    | (Pick<ThreadStructure, "thread" | "contextTransfers"> &
+        Partial<Pick<ThreadStructure, "runs" | "attempts">>)
+    | null,
+  providerThread?:
+    | (Pick<OrchestrationV2ProviderThread, "id" | "contextUsage"> &
+        Partial<Pick<OrchestrationV2ProviderThread, "nativeThreadRef">>)
+    | null,
 ): OrchestrationV2ProviderTurnTokenUsage | null {
+  // A caller may pass a stand-alone list already scoped to one session. A projection,
+  // however, must resolve its active provider before any historic report is usable.
+  if (
+    projection &&
+    providerThread &&
+    providerThread.id !== projection.thread.activeProviderThreadId
+  )
+    return null;
+  if (
+    !providerThread &&
+    (projection !== undefined || providerThread !== undefined) &&
+    turns.length > 0
+  )
+    return null;
   let latest: OrchestrationV2ProviderTurnTokenUsage | null = null;
   let latestMs = 0;
-  for (const { providerThreadId, tokenUsage } of turns) {
+  let sourceAttempt: OrchestrationV2ProviderTurn["runAttemptId"] | undefined;
+  const nativeId = providerThread?.nativeThreadRef?.nativeId;
+  const attempts = projection?.attempts && new Map(projection.attempts.map((a) => [a.id, a]));
+  for (const { providerThreadId, tokenUsage, runAttemptId, nodeId, nativeThreadRef } of turns) {
     if (tokenUsage === undefined) continue;
     if (providerThread != null && providerThreadId !== providerThread.id) continue;
+    if (runAttemptId === null) continue;
+    const attempt = runAttemptId && attempts?.get(runAttemptId);
+    if (attempt && nodeId && attempt.rootNodeId !== nodeId) continue;
+    const destination = nativeThreadRef?.nativeId ?? (attempt ? attempt.nativeThreadId : undefined);
+    if (nativeId && destination && nativeId !== destination) continue;
     const ms = Date.parse(tokenUsage.updatedAt);
     // Ties go to the later entry, since live upserts append.
     if (latest === null || ms >= latestMs) {
       latest = tokenUsage;
+      sourceAttempt = runAttemptId;
       latestMs = ms;
     }
   }
+  if (latest && sourceAttempt && projection) {
+    const attempt = attempts?.get(sourceAttempt);
+    const selection =
+      attempt && projection.runs?.find((run) => run.id === attempt.runId)?.modelSelection;
+    if (selection && selection.model !== projection.thread.modelSelection.model) {
+      return { usedTokens: latest.usedTokens, updatedAt: latest.updatedAt };
+    }
+  }
   if (latest !== null || projection == null || providerThread?.contextUsage != null) return latest;
+  if (!providerThread && projection.thread.activeProviderThreadId != null) return null;
   const forkedFrom = projection.thread.forkedFrom;
   if (forkedFrom?.type !== "run") return null;
   return (
@@ -118,8 +183,7 @@ function compactionSnapshot(
 ): ContextWindowSnapshot | null {
   const usedTokens = asFiniteNumber(item.afterTokenCount);
   if (usedTokens === null || usedTokens < 0) return null;
-  const usedPercentage =
-    maxTokens !== null && maxTokens > 0 ? Math.min(100, (usedTokens / maxTokens) * 100) : null;
+  const usedPercentage = contextWindowPercentage(usedTokens, maxTokens);
   return {
     usedTokens,
     totalProcessedTokens: asFiniteNumber(item.beforeTokenCount),
@@ -167,10 +231,12 @@ export function deriveLatestContextWindowSnapshot(
     );
     // Usage reported before the compaction describes the context it just discarded; usage at
     // the same instant is the provider's own post-compaction report.
-    if (usageUpdatedAt === null || Date.parse(compactedAt) > Date.parse(usageUpdatedAt)) {
+    if (compactionSupersedesUsage(compactedAt, usageUpdatedAt)) {
       return compactionSnapshot(
         latestCompletedCompaction,
-        liveUsage?.maxTokens ?? asFiniteNumber(providerThread?.contextUsage?.maxTokens),
+        liveUsage
+          ? (liveUsage.maxTokens ?? null)
+          : asFiniteNumber(providerThread?.contextUsage?.maxTokens),
         compactedAt,
       );
     }
@@ -178,9 +244,8 @@ export function deriveLatestContextWindowSnapshot(
 
   if (liveUsage != null) {
     const usedTokens = Math.max(0, liveUsage.usedTokens);
-    const maxTokens = liveUsage.maxTokens ?? null;
-    const usedPercentage =
-      maxTokens !== null && maxTokens > 0 ? Math.min(100, (usedTokens / maxTokens) * 100) : null;
+    const maxTokens = liveUsage.maxTokens && liveUsage.maxTokens > 0 ? liveUsage.maxTokens : null;
+    const usedPercentage = contextWindowPercentage(usedTokens, maxTokens);
     const remainingTokens =
       maxTokens !== null ? Math.max(0, Math.round(maxTokens - usedTokens)) : null;
     const remainingPercentage = usedPercentage !== null ? Math.max(0, 100 - usedPercentage) : null;
@@ -217,8 +282,7 @@ export function deriveLatestContextWindowSnapshot(
   ) {
     const maxTokens = asFiniteNumber(providerUsage.maxTokens);
     const usedTokens = providerUsage.usedTokens;
-    const usedPercentage =
-      maxTokens !== null && maxTokens > 0 ? Math.min(100, (usedTokens / maxTokens) * 100) : null;
+    const usedPercentage = contextWindowPercentage(usedTokens, maxTokens);
     return {
       usedTokens,
       totalProcessedTokens: asFiniteNumber(providerUsage.totalProcessedTokens),
@@ -243,19 +307,6 @@ export function deriveLatestContextWindowSnapshot(
       updatedAt: DateTime.formatIso(providerUsageUpdatedAt),
     };
   }
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const item = entries[index]?.item;
-    if (item?.type !== "compaction" || isRetiredProviderThreadItem(item, providerThread)) {
-      continue;
-    }
-    const snapshot = compactionSnapshot(
-      item,
-      null,
-      DateTime.formatIso(item.startedAt ?? item.updatedAt),
-    );
-    if (snapshot !== null) return snapshot;
-  }
-
   return null;
 }
 
@@ -369,9 +420,7 @@ export function compactBeforeSendTokens(input: {
     return null;
   }
   const activeProviderThreadId = projection.thread.activeProviderThreadId;
-  const providerThread = projection.providerThreads.find(
-    (thread) => thread.id === activeProviderThreadId,
-  );
+  const providerThread = currentContextProvider(projection);
   const liveUsage = latestProviderTurnTokenUsage(
     keptProviderTurns(projection).filter(
       (turn) => turn.providerThreadId === activeProviderThreadId,
@@ -380,7 +429,7 @@ export function compactBeforeSendTokens(input: {
     providerThread,
   );
   const contextWindow = deriveLatestContextWindowSnapshot(
-    input.visibleTurnItems,
+    providerThread ? input.visibleTurnItems : [],
     liveUsage,
     providerThread,
   );

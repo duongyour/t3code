@@ -1,4 +1,5 @@
 import * as CodexInstallation from "../CodexInstallation.ts";
+import { resolveCodexShadowHomePath } from "../CodexManagedHome.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
@@ -265,8 +266,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
         expect(catalogTokens).toEqual(["Bearer dummy-owned-access"]);
         expect(restored.auth.email).toBe("account@example.test");
         expect(restored.runtimePaths?.homePath).toBe(sharedHome);
-        expect(restored.runtimePaths?.shadowHomePath).toContain(
-          path.join("providers", "codex", instanceId, "shadow"),
+        expect(restored.runtimePaths?.shadowHomePath).toBe(
+          resolveCodexShadowHomePath(path, serverConfig.stateDir, instanceId),
         );
         const scan = yield* instance.snapshotForCwd!(serverConfig.stateDir).pipe(Effect.exit);
         expect(Exit.isFailure(scan)).toBe(true);

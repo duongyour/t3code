@@ -99,6 +99,7 @@ export interface DeleteProjectInput extends CommandMetadata {
 }
 
 export interface CreateThreadInput extends CommandMetadata {
+  readonly titleRenamed?: boolean;
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
   readonly title: string;
@@ -584,6 +585,7 @@ export const createThread = Effect.fn("EnvironmentCommands.createThread")(functi
     threadId: input.threadId,
     projectId: input.projectId,
     title: input.title,
+    ...(input.titleRenamed === undefined ? {} : { titleRenamed: input.titleRenamed }),
     modelSelection: input.modelSelection,
     runtimeMode: input.runtimeMode,
     interactionMode: input.interactionMode,

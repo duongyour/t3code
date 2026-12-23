@@ -8939,12 +8939,31 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         // Codex refuses to resume a session archived elsewhere until it is unarchived, and
         // one it is still unloading after thread/unsubscribe until it emits thread/closed.
+        const CODEX_ACTIVE_WRITER_RETRY_DELAYS_MS = [250, 500, 1000] as const;
         const resumeNativeThread = Effect.fn("CodexAdapter.resumeNativeThread")(function* (
           threadId: string,
           mcpServerNames: CodexMcpServerNames,
           params: Record<string, unknown> & ReturnType<typeof codexThreadRuntimeParams>,
         ) {
           const resume = client.raw.request("thread/resume", { threadId, ...params });
+          const retryActiveWriter = Effect.fn("CodexAdapter.retryActiveWriter")(function* (
+            initialError: CodexErrors.CodexAppServerRequestError,
+          ) {
+            let lastError = initialError;
+            for (const delayMs of CODEX_ACTIVE_WRITER_RETRY_DELAYS_MS) {
+              yield* Effect.sleep(delayMs);
+              const result = yield* Effect.result(resume);
+              if (result._tag === "Success") return result.success;
+              if (
+                !isCodexActiveWriterError(result.failure) ||
+                !isCodexAppServerRequestError(result.failure)
+              ) {
+                return yield* result.failure;
+              }
+              lastError = result.failure;
+            }
+            return yield* lastError;
+          });
           return yield* resume.pipe(
             Effect.catchTags({
               CodexAppServerRequestError: (cause) => {
@@ -8962,6 +8981,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       ? Effect.void
                       : Deferred.await(closing).pipe(Effect.timeoutOption("10 seconds"))
                   ).pipe(Effect.andThen(resume));
+                }
+                if (isCodexActiveWriterError(cause)) {
+                  return retryActiveWriter(cause);
                 }
                 return Effect.fail(cause);
               },

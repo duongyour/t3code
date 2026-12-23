@@ -1,4 +1,4 @@
-import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, TurnItemId, type ScopedThreadRef } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { Nodes } from "mdast";
@@ -177,11 +177,13 @@ function findCodeSpanEnd(
 
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
+const decodeTurnItemId = Schema.decodeUnknownOption(TurnItemId);
 
 /** A v1 link names no environment; the message's own, or a unique match, stands in. */
 export interface ThreadLink {
   readonly environmentId: EnvironmentId | null;
   readonly threadId: ThreadId;
+  readonly itemId?: TurnItemId;
   readonly hosted?: boolean;
 }
 
@@ -258,12 +260,26 @@ export function parseThreadLinkHref(
     return threadId === null ? null : { environmentId: null, threadId };
   }
   if (!href.startsWith(V2_PREFIX)) return null;
-  const path = href.slice(V2_PREFIX.length);
+  const rawPath = href.slice(V2_PREFIX.length);
+  const queryIndex = rawPath.indexOf("?");
+  const path = queryIndex < 0 ? rawPath : rawPath.slice(0, queryIndex);
+  let itemId: TurnItemId | undefined;
+  if (queryIndex >= 0) {
+    const query = rawPath.slice(queryIndex + 1);
+    const params = new URLSearchParams(query);
+    const rawItem = params.get("item");
+    if (rawItem !== null) {
+      itemId = Option.getOrUndefined(decodeTurnItemId(rawItem));
+      if (itemId === undefined) return null;
+    }
+  }
   const slash = path.indexOf("/");
   if (slash < 0) return null;
   const environmentId = Option.getOrNull(decodeEnvironmentId(path.slice(0, slash)));
   const threadId = Option.getOrNull(decodeThreadId(path.slice(slash + 1)));
-  return environmentId === null || threadId === null ? null : { environmentId, threadId };
+  return environmentId === null || threadId === null
+    ? null
+    : { environmentId, threadId, ...(itemId !== undefined ? { itemId } : {}) };
 }
 
 function percentDecodedThreadLinkId(threadId: ThreadId): ThreadId | null {
@@ -310,14 +326,21 @@ export function guessThreadLinkRef(
 // become hosted links, which escape; v1 ids may be escaped because their readers also try decoding.
 const UNSAFE_HREF = /[\s<>\\\p{Cc}]/u;
 
-function threadLinkHref({ environmentId, threadId }: ThreadLink): string {
+function threadLinkHref({ environmentId, threadId, itemId }: ThreadLink): string {
   if (environmentId === null) {
     return V1_PREFIX + (UNSAFE_HREF.test(threadId) ? encodeURIComponent(threadId) : threadId);
   }
   // A v2 link splits at its first slash, so an environment id holding one cannot be written there.
-  return environmentId.includes("/") || UNSAFE_HREF.test(environmentId + threadId)
-    ? hostedThreadLink({ environmentId, threadId })
-    : `${V2_PREFIX}${environmentId}/${threadId}`;
+  if (environmentId.includes("/") || UNSAFE_HREF.test(environmentId + threadId)) {
+    return hostedThreadLink({ environmentId, threadId });
+  }
+  const base = `${V2_PREFIX}${environmentId}/${threadId}`;
+  return itemId !== undefined ? `${base}?item=${encodeURIComponent(itemId)}` : base;
+}
+
+/** Shareable link targeting a single message/item inside a thread. */
+export function formatThreadMessageLink(ref: ScopedThreadRef, itemId: TurnItemId): string {
+  return `${V2_PREFIX}${ref.environmentId}/${ref.threadId}?item=${encodeURIComponent(itemId)}`;
 }
 
 // A label is plain text, such as a thread's title: escaped, its brackets, backslashes and inline

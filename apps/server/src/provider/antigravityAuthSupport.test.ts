@@ -597,4 +597,309 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       });
     }),
   );
+
+  it.effect("links shared session dirs across accounts and migrates existing entries safely", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { antigravityManagedPath, antigravityProfileRoot } = yield* Effect.promise(
+        () => import("./acp/AntigravityProfilePaths.ts"),
+      );
+      const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+      const sharedSessionsDirectory = path.join(temporaryDirectory, "_shared-sessions");
+      const profileA = path.join(temporaryDirectory, "profile-a");
+      const profileB = path.join(temporaryDirectory, "profile-b");
+      const acpA = path.join(profileA, "antigravity-acp");
+      const acpB = path.join(profileB, "antigravity-acp");
+      const conversationsA = path.join(acpA, "conversations");
+      const conversationsB = path.join(acpB, "conversations");
+      const brainA = path.join(acpA, "brain", "conv-1");
+      const sharedConversations = path.join(sharedSessionsDirectory, "conversations");
+      const sharedBrain = path.join(sharedSessionsDirectory, "brain", "conv-1");
+
+      // Conflicting .pb + unique .pb + SQLite DB group
+      yield* fs.makeDirectory(conversationsA, { recursive: true });
+      yield* fs.writeFileString(path.join(conversationsA, "conv-1.pb"), "from-a");
+      yield* fs.writeFileString(path.join(conversationsA, "conv-db.db"), "db-from-a");
+      yield* fs.writeFileString(path.join(conversationsA, "conv-db.db-wal"), "wal-from-a");
+      yield* fs.makeDirectory(sharedConversations, { recursive: true });
+      yield* fs.writeFileString(path.join(sharedConversations, "conv-1.pb"), "shared-wins");
+      yield* fs.writeFileString(path.join(sharedConversations, "conv-db.db"), "db-shared");
+      yield* fs.makeDirectory(conversationsB, { recursive: true });
+      yield* fs.writeFileString(path.join(conversationsB, "conv-2.pb"), "from-b");
+      yield* fs.writeFileString(path.join(conversationsB, "new-db.db"), "new-db-from-b");
+      yield* fs.writeFileString(path.join(conversationsB, "new-db.db-wal"), "new-wal-from-b");
+
+      // Nested brain directory with one conflicting file and one unique file
+      yield* fs.makeDirectory(brainA, { recursive: true });
+      yield* fs.writeFileString(path.join(brainA, "report.md"), "report-from-a");
+      yield* fs.writeFileString(path.join(brainA, "planning.md"), "planning-from-a");
+      yield* fs.makeDirectory(sharedBrain, { recursive: true });
+      yield* fs.writeFileString(path.join(sharedBrain, "report.md"), "report-shared");
+
+      // Isolated OAuth tokens must never be linked or overwritten
+      yield* fs.writeFileString(path.join(acpA, "antigravity-oauth-token"), "token-a");
+      yield* fs.writeFileString(path.join(acpB, "antigravity-oauth-token"), "token-b");
+
+      // Run both profiles concurrently to exercise the migration lock.
+      yield* Effect.all(
+        [
+          prepareAntigravityProfile({ profileDirectory: profileA, sharedSessionsDirectory }),
+          prepareAntigravityProfile({ profileDirectory: profileB, sharedSessionsDirectory }),
+        ],
+        { concurrency: 2 },
+      );
+
+      // Both profiles see shared non-conflicting files.
+      // Profile B has no unresolved DB conflict, so it links cleanly and migrates new-db atomically.
+      expect(yield* fs.readFileString(path.join(sharedConversations, "conv-1.pb"))).toBe(
+        "shared-wins",
+      );
+      expect(yield* fs.readFileString(path.join(sharedConversations, "conv-2.pb"))).toBe("from-b");
+      expect(yield* fs.readFileString(path.join(conversationsB, "conv-1.pb"))).toBe("shared-wins");
+      expect(yield* fs.readFileString(path.join(conversationsB, "conv-2.pb"))).toBe("from-b");
+
+      // SQLite group conflict leaves shared DB untouched, never mixes in WAL from A,
+      // AND keeps Profile A's conversations directory intact (not replaced by a junction).
+      expect(yield* fs.readFileString(path.join(sharedConversations, "conv-db.db"))).toBe(
+        "db-shared",
+      );
+      expect(yield* fs.exists(path.join(sharedConversations, "conv-db.db-wal"))).toBe(false);
+      expect(yield* fs.readFileString(path.join(conversationsA, "conv-db.db"))).toBe("db-from-a");
+      // Non-conflicting SQLite group from B is migrated atomically via staging.
+      expect(yield* fs.readFileString(path.join(sharedConversations, "new-db.db"))).toBe(
+        "new-db-from-b",
+      );
+      expect(yield* fs.readFileString(path.join(sharedConversations, "new-db.db-wal"))).toBe(
+        "new-wal-from-b",
+      );
+
+      // Because Profile A aborted on conversations/ DB conflict (all-or-nothing),
+      // its brain/ directory was NOT touched or partially leaked into shared storage.
+      expect(yield* fs.readFileString(path.join(sharedBrain, "report.md"))).toBe("report-shared");
+      expect(yield* fs.exists(path.join(sharedBrain, "planning.md"))).toBe(false);
+      expect(yield* fs.readFileString(path.join(brainA, "planning.md"))).toBe("planning-from-a");
+
+      // OAuth tokens stay strictly isolated per profile.
+      expect(yield* fs.readFileString(path.join(acpA, "antigravity-oauth-token"))).toBe("token-a");
+      expect(yield* fs.readFileString(path.join(acpB, "antigravity-oauth-token"))).toBe("token-b");
+
+      // All-or-nothing: unresolved DB in conversations/ keeps all three dirs isolated on Profile A.
+      const entriesA = yield* fs.readDirectory(acpA);
+      expect(entriesA.some((name) => name.startsWith("conversations.backup-"))).toBe(false);
+      expect(entriesA.some((name) => name.startsWith("brain.backup-"))).toBe(false);
+
+      // antigravityManagedPath accepts verified shared junctions on Profile B.
+      const rootB = yield* Effect.promise(() => antigravityProfileRoot(profileB));
+      expect(rootB).toBeDefined();
+      const managedConv = yield* Effect.promise(() =>
+        antigravityManagedPath(rootB!, ["antigravity-acp", "conversations", "conv-1.pb"], "file"),
+      );
+      expect(managedConv).toBeDefined();
+      // Profile A's brain/ was NOT linked because conversations/ had an unresolved DB conflict.
+      const brainAInfo = yield* Effect.promise(() =>
+        import("node:fs/promises").then((m) => m.lstat(path.join(acpA, "brain"))),
+      );
+      expect(brainAInfo.isSymbolicLink()).toBe(false);
+
+      // Re-running prepare on B is idempotent.
+      yield* prepareAntigravityProfile({
+        profileDirectory: profileB,
+        sharedSessionsDirectory,
+      });
+      expect(yield* fs.readFileString(path.join(conversationsB, "conv-2.pb"))).toBe("from-b");
+    }),
+  );
+
+  it.effect(
+    "blocks orphan SQLite WAL mixing, recovers stale lock, and rejects symlinked shared root",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const NodeFSP = yield* Effect.promise(() => import("node:fs/promises"));
+        const { linkAntigravitySharedSessions } = yield* Effect.promise(
+          () => import("./antigravityAuthSupport.ts"),
+        );
+        const { antigravityManagedPath, antigravityProfileRoot } = yield* Effect.promise(
+          () => import("./acp/AntigravityProfilePaths.ts"),
+        );
+
+        const temp = yield* fs.makeTempDirectoryScoped();
+        const sharedRoot = path.join(temp, "_shared-sessions");
+        const profileA = path.join(temp, "profile-a");
+        const convA = path.join(profileA, "antigravity-acp", "conversations");
+        const sharedConv = path.join(sharedRoot, "conversations");
+
+        // Source has DB only; target has orphan WAL/SHM. Must NOT copy DB next to orphan WAL.
+        yield* fs.makeDirectory(convA, { recursive: true });
+        yield* fs.makeDirectory(sharedConv, { recursive: true });
+        yield* fs.writeFileString(path.join(convA, "orphan-target.db"), "db-a");
+        yield* fs.writeFileString(path.join(sharedConv, "orphan-target.db-wal"), "orphan-wal");
+        // Source has orphan WAL without main DB. Must NOT migrate it into shared.
+        yield* fs.writeFileString(path.join(convA, "orphan-src.db-wal"), "orphan-src-wal");
+
+        // Stale lock left behind by a crashed process (dead PID).
+        yield* fs.writeFileString(
+          path.join(sharedRoot, ".migrate.lock"),
+          JSON.stringify({ pid: 99999999, createdAtMs: 1_700_000_000_000 }),
+        );
+
+        const ok = yield* linkAntigravitySharedSessions({
+          profileDirectory: profileA,
+          sharedSessionsDirectory: sharedRoot,
+          platform,
+        });
+        // Unresolved SQLite DB conflict keeps profileA/conversations intact, returns false,
+        // AND proves the dead-PID stale lock was actually reclaimed and removed.
+        expect(ok).toBe(false);
+        expect(yield* fs.exists(path.join(sharedRoot, ".migrate.lock"))).toBe(false);
+        expect(yield* fs.readFileString(path.join(convA, "orphan-target.db"))).toBe("db-a");
+        expect(yield* fs.exists(path.join(sharedConv, "orphan-target.db"))).toBe(false);
+        expect(yield* fs.exists(path.join(sharedConv, "orphan-src.db-wal"))).toBe(false);
+
+        // Idempotent retry: identical DB + WAL already present at shared allows linking.
+        const profileC = path.join(temp, "profile-c");
+        const convC = path.join(profileC, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(convC, { recursive: true });
+        yield* fs.writeFileString(path.join(convC, "same.db"), "same-db-bytes");
+        yield* fs.writeFileString(path.join(convC, "same.db-wal"), "same-wal-bytes");
+        yield* fs.writeFileString(path.join(sharedConv, "same.db"), "same-db-bytes");
+        yield* fs.writeFileString(path.join(sharedConv, "same.db-wal"), "same-wal-bytes");
+        const retryOk = yield* linkAntigravitySharedSessions({
+          profileDirectory: profileC,
+          sharedSessionsDirectory: sharedRoot,
+          platform,
+        });
+        expect(retryOk).toBe(true);
+
+        // M01-R5: If brain fails after conversations linked, conversations must be rolled back.
+        const profileD = path.join(temp, "profile-d");
+        const convD = path.join(profileD, "antigravity-acp", "conversations");
+        const sharedD = path.join(temp, "shared-d");
+        yield* fs.makeDirectory(convD, { recursive: true });
+        yield* fs.writeFileString(path.join(convD, "conv-d.pb"), "keep-me-d");
+        yield* fs.makeDirectory(sharedD, { recursive: true });
+        // Put a file where _shared-sessions/brain directory should be so brain fails.
+        yield* fs.writeFileString(path.join(sharedD, "brain"), "not-a-dir");
+        const rollbackOk = yield* linkAntigravitySharedSessions({
+          profileDirectory: profileD,
+          sharedSessionsDirectory: sharedD,
+          platform,
+        });
+        expect(rollbackOk).toBe(false);
+        const convDInfo = yield* Effect.promise(() => NodeFSP.lstat(convD));
+        expect(convDInfo.isSymbolicLink()).toBe(false);
+        expect(yield* fs.readFileString(path.join(convD, "conv-d.pb"))).toBe("keep-me-d");
+
+        // M02-R5: An empty/corrupt .migrate.lock.reclaim older than 60s is cleared safely.
+        const reclaimPath = path.join(sharedD, ".migrate.lock.reclaim");
+        const staleMainLock = path.join(sharedD, ".migrate.lock");
+        yield* fs.writeFileString(reclaimPath, "");
+        yield* fs.writeFileString(
+          staleMainLock,
+          JSON.stringify({ pid: 99999999, ownerToken: "dead", createdAtMs: 1_700_000_000_000 }),
+        );
+        yield* Effect.promise(() => NodeFSP.utimes(reclaimPath, 1_700_000_000, 1_700_000_000));
+        yield* fs.remove(path.join(sharedD, "brain"));
+        const afterReclaimOk = yield* linkAntigravitySharedSessions({
+          profileDirectory: profileD,
+          sharedSessionsDirectory: sharedD,
+          platform,
+        });
+        expect(afterReclaimOk).toBe(true);
+        expect(yield* fs.exists(staleMainLock)).toBe(false);
+        expect(yield* fs.exists(reclaimPath)).toBe(false);
+
+        // H01-R5 regression: if shared DB is a symlink pointing back to source DB, refuse migration.
+        const profileE = path.join(temp, "profile-e");
+        const convE = path.join(profileE, "antigravity-acp", "conversations");
+        const sharedE = path.join(temp, "shared-e");
+        const sharedConvE = path.join(sharedE, "conversations");
+        yield* fs.makeDirectory(convE, { recursive: true });
+        yield* fs.makeDirectory(sharedConvE, { recursive: true });
+        const srcDbE = path.join(convE, "linked.db");
+        const dstDbE = path.join(sharedConvE, "linked.db");
+        yield* fs.writeFileString(srcDbE, "real-db-e");
+        const symlinkCreated = yield* Effect.promise(() =>
+          NodeFSP.symlink(srcDbE, dstDbE, "file")
+            .then(() => true)
+            .catch(() => false),
+        );
+        if (symlinkCreated) {
+          const linkedOk = yield* linkAntigravitySharedSessions({
+            profileDirectory: profileE,
+            sharedSessionsDirectory: sharedE,
+            platform,
+          });
+          expect(linkedOk).toBe(false);
+          expect(yield* fs.readFileString(srcDbE)).toBe("real-db-e");
+        }
+
+        // A lock older than 60s held by a LIVE PID must NOT be stolen or deleted.
+        const liveLockPath = path.join(sharedRoot, ".migrate.lock");
+        yield* fs.writeFileString(
+          liveLockPath,
+          JSON.stringify({
+            pid: process.pid,
+            ownerToken: "live-owner",
+            createdAtMs: 1_700_000_000_000,
+          }),
+        );
+        const lockedAttempt = yield* linkAntigravitySharedSessions({
+          profileDirectory: profileA,
+          sharedSessionsDirectory: sharedRoot,
+          platform,
+        });
+        expect(lockedAttempt).toBe(false);
+        const stillThere = yield* fs.readFileString(liveLockPath);
+        expect(stillThere).toContain("live-owner");
+        yield* fs.remove(liveLockPath);
+
+        // If _shared-sessions itself is a symlink pointing elsewhere, both checks must reject it.
+        const evilShared = path.join(temp, "evil-shared");
+        const profileB = path.join(temp, "profile-b");
+        const fakeSharedRoot = path.join(temp, "fake-root", "_shared-sessions");
+        yield* fs.makeDirectory(evilShared, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(fakeSharedRoot), { recursive: true });
+        yield* Effect.promise(() =>
+          NodeFSP.symlink(evilShared, fakeSharedRoot, platform === "win32" ? "junction" : "dir"),
+        );
+        const badOk = yield* linkAntigravitySharedSessions({
+          profileDirectory: profileB,
+          sharedSessionsDirectory: fakeSharedRoot,
+          platform,
+        });
+        expect(badOk).toBe(false);
+
+        const rootB = path.join(temp, "fake-root", "profile-b");
+        const badConv = path.join(rootB, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(path.dirname(badConv), { recursive: true });
+        yield* fs.makeDirectory(path.join(evilShared, "conversations"), { recursive: true });
+        yield* Effect.promise(() =>
+          NodeFSP.symlink(
+            path.join(evilShared, "conversations"),
+            badConv,
+            platform === "win32" ? "junction" : "dir",
+          ),
+        );
+        const resolvedRootB = yield* Effect.promise(() => antigravityProfileRoot(rootB));
+        expect(resolvedRootB).toBeDefined();
+        const rejected = yield* Effect.promise(() =>
+          antigravityManagedPath(resolvedRootB!, ["antigravity-acp", "conversations"], "directory"),
+        );
+        expect(rejected).toBeUndefined();
+
+        // requireSharedSessions: true fails loudly when shared storage cannot be verified.
+        const exit = yield* Effect.exit(
+          prepareAntigravityProfile({
+            profileDirectory: profileB,
+            sharedSessionsDirectory: fakeSharedRoot,
+            requireSharedSessions: true,
+          }),
+        );
+        expect(exit._tag).toBe("Failure");
+      }),
+  );
 });

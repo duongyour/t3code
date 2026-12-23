@@ -1,3 +1,6 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Runs synchronously in the process "exit" event, where nothing async completes.
+import * as NodeChildProcess from "node:child_process";
+
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -14,6 +17,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { stopChildProcessesBeforeExit, stopZygotesBeforeExit } from "./DesktopExitChildren.ts";
+import { getActiveBackendPids } from "../backend/DesktopBackendManager.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -71,6 +75,21 @@ export class DesktopLifecycle extends Context.Service<
 
 const { logInfo: logLifecycleInfo, logError: logLifecycleError } =
   makeComponentLogger("desktop-lifecycle");
+
+function stopWindowsBackendProcessesBeforeExit(pids: ReadonlyArray<number>): ReadonlyArray<number> {
+  const killed: Array<number> = [];
+  for (const pid of pids) {
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    try {
+      NodeChildProcess.spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killed.push(pid);
+    } catch {}
+  }
+  return killed;
+}
 
 function addScopedListener<Args extends ReadonlyArray<unknown>>(
   target: unknown,
@@ -337,9 +356,15 @@ export const make = DesktopLifecycle.of({
                 "desktop main process exiting before shutdown completed",
                 attributes,
               );
-              if (environment.platform !== "linux") return;
-              const killed = stopChildProcessesBeforeExit(process.pid);
-              yield* Effect.annotateCurrentSpan({ killedChildPids: killed });
+              if (environment.platform === "linux") {
+                const killed = stopChildProcessesBeforeExit(process.pid);
+                yield* Effect.annotateCurrentSpan({ killedChildPids: killed });
+                return;
+              }
+              if (environment.platform === "win32") {
+                const killed = stopWindowsBackendProcessesBeforeExit(getActiveBackendPids());
+                yield* Effect.annotateCurrentSpan({ killedChildPids: killed });
+              }
             }).pipe(Effect.withSpan("desktop.lifecycle.exit", { attributes }));
           }),
         );

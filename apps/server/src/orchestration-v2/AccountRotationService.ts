@@ -366,6 +366,14 @@ function orderRoundRobin(
   return includePivotLast ? [...tail, ...head, pool[pivotIndex]!] : [...tail, ...head];
 }
 
+export function sharesSessionStore(source: ServerProvider | undefined, target: ServerProvider) {
+  return (
+    source?.continuation !== undefined &&
+    source.driver === target.driver &&
+    source.continuation.groupKey === target.continuation?.groupKey
+  );
+}
+
 function orderForPostResetWake(
   pool: ReadonlyArray<ServerProvider>,
   preferredInstanceId: ProviderInstanceId | null | undefined,
@@ -609,7 +617,10 @@ export class AccountRotationService extends Context.Service<
           providers: input.providers,
         });
         const isWake = input.isPostResetWake === true;
-        if (pool.length < 2 && !(isWake && pool.length === 1)) {
+        if (
+          pool.length === 0 ||
+          (!isWake && pool.every((p) => p.instanceId === input.failedRun.providerInstanceId))
+        ) {
           return {
             managed: false,
             poolInstanceIds: pool.map((provider) => provider.instanceId),
@@ -627,11 +638,11 @@ export class AccountRotationService extends Context.Service<
           sourceProvider?.models,
         );
         const boundaryParentRunId = state.cycleAnchorsByThread.get(input.threadId);
-        const { chainRuns, attemptedInstanceIds } = isWake
-          ? { chainRuns: [], attemptedInstanceIds: [] }
+        const { attemptedInstanceIds } = isWake
+          ? { attemptedInstanceIds: [] }
           : extractRotationChain(input.runs, input.failedRun, boundaryParentRunId);
         const attemptedSet = new Set(attemptedInstanceIds);
-        const chainLimitReached = !isWake && chainRuns.length >= pool.length;
+        const chainLimitReached = pool.every((p) => attemptedSet.has(p.instanceId));
 
         const searchOrder = isWake
           ? orderForPostResetWake(
@@ -671,6 +682,7 @@ export class AccountRotationService extends Context.Service<
 
         if (!chainLimitReached) {
           let bestScore = -1;
+          let bestShared = false;
           for (const candidate of searchOrder) {
             if (!isWake && attemptedSet.has(candidate.instanceId)) continue;
             const compatibleModel = isHealthyCandidate(candidate);
@@ -688,7 +700,13 @@ export class AccountRotationService extends Context.Service<
                 : (providerPct ?? apiPct);
             // Prefer candidates with higher known remaining quota; unknown stays neutral (50) and round-robin breaks ties.
             const score = remaining ?? 50;
-            if (nextInstanceId === null || score > bestScore) {
+            const shared = sharesSessionStore(sourceProvider, candidate);
+            if (
+              nextInstanceId === null ||
+              (shared && !bestShared) ||
+              (shared === bestShared && !isWake && score > bestScore)
+            ) {
+              bestShared = shared;
               bestScore = score;
               nextInstanceId = candidate.instanceId;
               nextModelSelection = {
@@ -699,7 +717,7 @@ export class AccountRotationService extends Context.Service<
                   : { options: input.failedRun.modelSelection.options }),
               };
             }
-            if (isWake) break;
+            if (isWake && shared) break;
           }
         }
 
@@ -791,10 +809,24 @@ export class AccountRotationService extends Context.Service<
               return statuses;
             });
 
+      const pruneExpiredCooldowns = (nowMs: number) =>
+        Ref.modify(stateRef, (state) => {
+          let changed = false;
+          const nextCooldowns: RotationState["cooldowns"] = new Map();
+          for (const [key, records] of state.cooldowns) {
+            const active = records.filter((record) => record.untilMs > nowMs);
+            if (active.length !== records.length) changed = true;
+            if (active.length > 0) nextCooldowns.set(key, active);
+          }
+          if (!changed) return [state, state] as const;
+          const nextState = { ...state, cooldowns: nextCooldowns };
+          return [nextState, nextState] as const;
+        });
+
       const planRotation = Effect.fn("AccountRotationService.planRotation")(function* (
         input: PlanRotationInput,
       ) {
-        const state = yield* Ref.get(stateRef);
+        const state = yield* pruneExpiredCooldowns(input.nowMs);
         const apiQuotaStatuses = yield* loadApiQuotaStatuses(
           input.providers,
           input.failedRun.modelSelection.model,
@@ -899,10 +931,10 @@ export class AccountRotationService extends Context.Service<
             ...(input.threadWorktreePath !== undefined ? { cwd: input.threadWorktreePath } : {}),
             providers,
           });
-          if (pool.length < 2) return null;
+          if (!pool.some((p) => p.instanceId !== input.modelSelection.instanceId)) return null;
 
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-          const state = yield* Ref.get(stateRef);
+          const state = yield* pruneExpiredCooldowns(nowMs);
           const poolKey = resolvePoolKey(
             sourceDriver,
             input.modelSelection.model,
@@ -959,8 +991,7 @@ export class AccountRotationService extends Context.Service<
             ? isBlocked(currentProvider, input.modelSelection.model)
             : false;
           const currentActive = activeCounts.get(input.modelSelection.instanceId) ?? 0;
-          const currentIneligible =
-            currentProvider === undefined && pool.length >= 2 && policy.allowlist === null;
+          const currentIneligible = currentProvider === undefined;
           const needsQuotaSwitch =
             currentIneligible ||
             currentBlocked ||
@@ -972,6 +1003,7 @@ export class AccountRotationService extends Context.Service<
           const searchOrder = orderRoundRobin(pool, input.modelSelection.instanceId, false);
           let bestSelection: ModelSelection | null = null;
           let bestScore = -Infinity;
+          let bestShared = false;
           for (const candidate of searchOrder) {
             if (candidate.instanceId === input.modelSelection.instanceId) continue;
             const compatibleModel = resolveCompatibleModel(
@@ -992,7 +1024,11 @@ export class AccountRotationService extends Context.Service<
               continue;
             }
             const score = (remaining ?? 50) - active * 20;
-            if (score > bestScore) {
+            const shared = sharesSessionStore(sourceProvider, candidate);
+            // Do not sacrifice a known native session just for load balancing.
+            if (!needsQuotaSwitch && sourceProvider?.continuation && !shared) continue;
+            if ((shared && !bestShared) || (shared === bestShared && score > bestScore)) {
+              bestShared = shared;
               bestScore = score;
               bestSelection = {
                 instanceId: candidate.instanceId,

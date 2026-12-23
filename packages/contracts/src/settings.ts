@@ -1439,7 +1439,7 @@ export const StorageCleanupSettings = Schema.Struct({
   browserArtifactsAfterDays: StorageRetentionDays.pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
-  logsAfterDays: StorageRetentionDays.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  logsAfterDays: StorageRetentionDays.pipe(Schema.withDecodingDefault(Effect.succeed(30))),
 });
 export type StorageCleanupSettings = typeof StorageCleanupSettings.Type;
 
@@ -1644,6 +1644,10 @@ export const ServerSettings = Schema.Struct({
   accountRotationByThread: Schema.Record(Schema.String, AccountRotationThreadPreference).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  reportModeByThread: Schema.Record(
+    Schema.String,
+    Schema.Literals(["group", "immediate", "smart"]),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Per-thread flag to notify the last calling thread when a turn finishes. */
   notifySenderOnDoneByThread: Schema.Record(Schema.String, Schema.Boolean).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
@@ -2501,6 +2505,9 @@ export const ServerSettingsPatch = Schema.Struct({
   accountRotationGroups: Schema.optionalKey(Schema.Array(AccountRotationGroup)),
   accountRotationByThread: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.NullOr(AccountRotationThreadPreference)),
+  ),
+  reportModeByThread: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(Schema.Literals(["group", "immediate", "smart"]))),
   ),
   notifySenderOnDoneByThread: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.NullOr(Schema.Boolean)),

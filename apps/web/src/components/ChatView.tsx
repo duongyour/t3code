@@ -415,6 +415,7 @@ import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
 import {
+  currentContextProvider,
   deriveLatestContextWindowSnapshot,
   hasDismissedResumeCompaction,
   keptProviderTurns,
@@ -723,9 +724,9 @@ export default function ChatView(props: ChatViewProps) {
   const threadDetailLoading = threadSyncPhase === "loading";
   // Held back briefly, so a quick sync does not flash a status line at the end of the timeline.
   const delayedThreadSyncPhase = useDelayedStatus(routeThreadKey, threadSyncPhase);
-  const activeProviderThread = serverProjection?.providerThreads.find(
-    (thread) => thread.id === serverProjection.thread.activeProviderThreadId,
-  );
+  const activeProviderThread = serverProjection
+    ? currentContextProvider(serverProjection)
+    : undefined;
   const activeThreadLiveTokenUsage = latestProviderTurnTokenUsage(
     serverProjection ? keptProviderTurns(serverProjection) : [],
     serverProjection,
@@ -1855,7 +1856,7 @@ export default function ChatView(props: ChatViewProps) {
     runlessWorkStartedAt,
   });
   const activeContextWindow = deriveLatestContextWindowSnapshot(
-    serverVisibleTurnItems ?? [],
+    activeProviderThread ? (serverVisibleTurnItems ?? []) : [],
     activeThreadLiveTokenUsage,
     activeProviderThread,
   );
@@ -3852,7 +3853,33 @@ export default function ChatView(props: ChatViewProps) {
 
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
   const hasThreadNow = attentionNow !== null || workNow !== null || goalNow !== null;
-  const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
+  const queuedUserRuns = serverProjection ? getUserQueuedThreadRuns(serverProjection) : [];
+  const queuedRunCount = queuedUserRuns.length;
+  const pendingReports = queuedUserRuns.flatMap((run) => {
+    if (!run.userMessageId?.startsWith("notify-done:")) return [];
+    const message = serverProjection?.messages.find((item) => item.id === run.userMessageId);
+    if (!message) return [];
+    const priority = /^(?:### .*?, failed\)|\s*\[(?:urgent|critical|p0)\])/i.test(message.text)
+      ? "urgent"
+      : /^(?:### .*?, (?:cancelled|interrupted)\)|\s*\[(?:blocked|decision|p1)\])/i.test(
+            message.text,
+          )
+        ? "decision"
+        : "normal";
+    return [{ id: run.id, text: message.text, priority }];
+  });
+  const lastNativeAttempt = serverProjection?.attempts.findLast((a) => a.nativeThreadId);
+  const priorNativeAttempt =
+    lastNativeAttempt &&
+    serverProjection?.attempts.findLast(
+      (a) => a.nativeThreadId && a.runId !== lastNativeAttempt.runId,
+    );
+  const rotatedSessionChanged =
+    lastNativeAttempt &&
+    priorNativeAttempt &&
+    lastNativeAttempt.providerInstanceId !== priorNativeAttempt.providerInstanceId &&
+    lastNativeAttempt.nativeThreadId !== priorNativeAttempt.nativeThreadId;
+
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
   const hasQueuedTurns =
@@ -4408,14 +4435,67 @@ export default function ChatView(props: ChatViewProps) {
                             ) : null}
                             {composerMounted && routeKind === "server" ? (
                               <ComposerPlanCard
-                                key={threadId}
+                                key={`plan:${threadId}`}
                                 environmentId={environmentId}
                                 threadId={threadId}
                                 turnItems={serverProjection?.turnItems ?? EMPTY_TURN_ITEMS}
                               />
                             ) : null}
+                            {composerMounted && routeKind === "server" && rotatedSessionChanged ? (
+                              <div
+                                role="status"
+                                className="px-3 py-1 text-xs text-warning"
+                              >{gt`Account changed. The provider opened a different session.`}</div>
+                            ) : null}
+                            {composerMounted &&
+                            routeKind === "server" &&
+                            pendingReports.length > 0 ? (
+                              <details
+                                key={`reports:${threadId}`}
+                                className="min-w-0 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                              >
+                                <summary className="cursor-pointer text-foreground">
+                                  {gt`Report inbox`} · {gt`Pending`} ({pendingReports.length})
+                                  {pendingReports.some((r) => r.priority === "urgent") ? (
+                                    <span className="ml-2 text-destructive">{gt`Urgent`}</span>
+                                  ) : null}
+                                  {pendingReports.some((r) => r.priority === "decision") ? (
+                                    <span className="ml-2 text-warning">{gt`Needs a decision`}</span>
+                                  ) : null}
+                                </summary>
+                                <div className="max-h-36 overflow-y-auto">
+                                  {pendingReports.map((report) => (
+                                    <div
+                                      key={report.id}
+                                      className="mt-2 border-t border-border/60 pt-2"
+                                    >
+                                      <strong
+                                        className={
+                                          report.priority === "urgent"
+                                            ? "text-destructive"
+                                            : report.priority === "decision"
+                                              ? "text-warning"
+                                              : "text-muted-foreground"
+                                        }
+                                      >
+                                        {report.priority === "urgent"
+                                          ? gt`Urgent`
+                                          : report.priority === "decision"
+                                            ? gt`Needs a decision`
+                                            : gt`Report`}
+                                      </strong>
+                                      <div className="whitespace-pre-wrap break-words">
+                                        {report.text}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </details>
+                            ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
+                                contextUsedTokens={activeContextWindow?.usedTokens ?? null}
+                                contextMaxTokens={activeContextWindow?.maxTokens ?? null}
                                 sendAutoReview={sendAutoReview}
                                 todoListSteps={(() => {
                                   const items = serverProjection?.turnItems ?? EMPTY_TURN_ITEMS;

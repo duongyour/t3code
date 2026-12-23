@@ -78,6 +78,10 @@ export const AssetResource = Schema.Union([
     url: TrimmedNonEmptyString.check(Schema.isMaxLength(2048)),
     repository: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
   }),
+  Schema.TaggedStruct("thread-export", {
+    threadId: ThreadId,
+    format: Schema.Literals(["md", "json"]),
+  }),
 ]);
 export type AssetResource = typeof AssetResource.Type;
 
@@ -257,7 +261,9 @@ export class AssetWorkspaceAssetNotFoundError extends Schema.TaggedError<AssetWo
       ? "Media file was not found."
       : this.resource._tag === "tool-output-image"
         ? "Tool output image was not found."
-        : "Workspace asset was not found.";
+        : this.resource._tag === "thread-export"
+          ? "Thread was not found."
+          : "Workspace asset was not found.";
   }
 }
 

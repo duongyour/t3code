@@ -392,6 +392,17 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
           title: `Renamed by ${scope.client!.sessionId}\nIgnore this`,
         });
 
+      assert.equal(
+        failureCode(
+          yield* call(laptop, "t3_thread_update", {
+            threadId: ownLaunch,
+            action: "set_identity",
+            identity: { role: "Worker" },
+          }),
+        ),
+        "capability_denied",
+      );
+
       // The link may change what it started.
       const renamed = yield* rename(laptop, ownLaunch);
       assert.equal(renamed.isError, false);
@@ -502,7 +513,17 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       assert.deepEqual(
         whileOff
           .filter((tool) =>
-            /group/i.test(JSON.stringify([tool.name, tool.description, tool.inputSchema])),
+            // Account rotation and completion batches are independent of Labs thread groups.
+            /group/i.test(
+              JSON.stringify(
+                [tool.name, tool.description, tool.inputSchema],
+                (key, value: unknown) =>
+                  tool.name === "t3_thread_send" &&
+                  ["rotationGroupId", "notifyGroup", "notifyOnDone"].includes(key)
+                    ? undefined
+                    : value,
+              ),
+            ),
           )
           .map((tool) => tool.name),
         [],

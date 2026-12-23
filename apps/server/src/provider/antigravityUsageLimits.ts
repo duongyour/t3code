@@ -16,7 +16,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -30,6 +30,7 @@ import {
   antigravityUsageEnvironment,
   resolveAntigravityCaBundle,
 } from "./antigravityAuthSupport.ts";
+import { windowsKillJob } from "../process/windowsJob.ts";
 import type { AntigravityInstallationError } from "./AntigravityInstallation.ts";
 
 /** The first release with `agy usage`. */
@@ -146,10 +147,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const digest = yield* Digest.Digest;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const caBundlePath = yield* resolveAntigravityCaBundle(
-    yield* HostProcess.Platform,
-    input.environment,
-  );
+  const hostPlatform = yield* HostProcess.Platform;
+  const caBundlePath = yield* resolveAntigravityCaBundle(hostPlatform, input.environment);
   const profile = path.join(input.profileDirectory, "antigravity-acp");
   const legacy = "antigravity-oauth-token";
   const unified = `${legacy}-unified`;
@@ -244,8 +243,20 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         extendEnv: false,
         shell: resolved.shell,
         stdin: "ignore",
+        forceKillAfter: "2 seconds",
       }),
     );
+    if (hostPlatform === "win32") {
+      const job = windowsKillJob(Number(child.pid));
+      if (job !== undefined) {
+        yield* Scope.addFinalizer(
+          yield* Effect.scope,
+          Effect.sync(() => {
+            job.stop();
+          }),
+        );
+      }
+    }
     const [stdout, stderr, exitCode] = yield* Effect.all(
       [
         collectUint8StreamText({ stream: child.stdout, maxBytes: 256 * 1024 }),

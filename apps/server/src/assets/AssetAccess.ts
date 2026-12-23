@@ -208,6 +208,13 @@ const AssetClaimsSchema = Schema.Union([
     repository: Schema.optionalKey(Schema.String),
     expiresAt: Schema.Number,
   }),
+  Schema.Struct({
+    version: Schema.Literal(1),
+    kind: Schema.Literal("thread-export"),
+    threadId: ThreadId,
+    format: Schema.Literals(["md", "json"]),
+    expiresAt: Schema.Number,
+  }),
 ]);
 type AssetClaims = typeof AssetClaimsSchema.Type;
 
@@ -237,6 +244,11 @@ export type ResolvedAsset =
       readonly cwd: string;
       readonly repository?: string;
       readonly expiresAt: number;
+    }
+  | {
+      readonly kind: "thread-export";
+      readonly threadId: ThreadId;
+      readonly format: "md" | "json";
     };
 
 function decodeClaims(encodedPayload: string): AssetClaims | null {
@@ -629,6 +641,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
   readonly projectFaviconPath?: string;
   /** Where a cloned project's checkout stands, while the clone tracker still knows it. */
   readonly projectCheckout?: "pending" | "cloned";
+  readonly exportFileName?: string;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -924,6 +937,17 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       imageDimensions = readImageDimensions(image.bytes);
       break;
     }
+    case "thread-export": {
+      claims = {
+        version: 1,
+        kind: "thread-export",
+        threadId: input.resource.threadId,
+        format: input.resource.format,
+        expiresAt,
+      };
+      fileName = input.exportFileName ?? `${input.resource.threadId}.${input.resource.format}`;
+      break;
+    }
     case "environment-theme-background": {
       // Published themes go to every client, so any client may read their backgrounds.
       claims = {
@@ -1101,6 +1125,14 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       Effect.orElseSucceed(() => null),
     );
     return image ? ({ kind: "bytes", ...image } satisfies ResolvedAsset) : null;
+  }
+
+  if (claims.kind === "thread-export") {
+    return {
+      kind: "thread-export",
+      threadId: claims.threadId,
+      format: claims.format,
+    } satisfies ResolvedAsset;
   }
 
   if (claims.kind === "environment-theme-background") {

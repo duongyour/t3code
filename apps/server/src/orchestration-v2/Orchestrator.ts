@@ -8241,6 +8241,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(restartSessionTransition === null
             ? {}
             : { sessionTransition: restartSessionTransition }),
+          ...(restartSessionTransition?.type === "replace" &&
+          providerThread.nativeThreadRef !== null &&
+          providerThread.providerSessionId === providerSessionId
+            ? { handoffProviderThread: providerThread }
+            : {}),
         },
       } satisfies PendingOrchestrationEffectV2,
     ]);
@@ -13879,7 +13884,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Unlike Send now, a scheduled task's promotion never skips, stops, reorders or restarts.
     if (
       command.unattended === true &&
-      (parsedGoalCommand !== null ||
+      ((command.commandId.startsWith("smart-report:") &&
+        (!queuedMessage.id.startsWith("notify-done:smart:") ||
+          projection.runs.some(
+            (other) =>
+              other.status === "queued" &&
+              other.id !== queuedRun.id &&
+              ((other.queuePosition ?? Infinity) < (queuedRun.queuePosition ?? Infinity) ||
+                ((other.queuePosition ?? Infinity) === (queuedRun.queuePosition ?? Infinity) &&
+                  other.ordinal < queuedRun.ordinal)),
+          ))) ||
+        parsedGoalCommand !== null ||
         isSlashCommand(queuedMessage) ||
         !unattendedSteerAllowed(
           projection,

@@ -1,3 +1,4 @@
+import { MAX_OVERDUE_ARM_MS } from "./usageLimitRecovery.ts";
 import {
   CommandId,
   MessageId,
@@ -122,7 +123,7 @@ export class AccountRotationWorker extends Context.Service<
 
       const evaluateThreadUnsafe = Effect.fn("AccountRotationWorker.evaluateThread")(function* (
         threadId: ThreadId,
-        options?: { readonly isPostResetWake?: boolean },
+        options?: { readonly isPostResetWake?: boolean; readonly scan?: boolean },
       ) {
         const now = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(now);
@@ -209,10 +210,17 @@ export class AccountRotationWorker extends Context.Service<
 
         const runCompletedAtMs =
           latestRun.completedAt !== null ? DateTime.toEpochMillis(latestRun.completedAt) : nowMs;
+        const resetMs = Date.parse(failure.resetAt ?? "");
+        const resetPassed = resetMs > runCompletedAtMs && resetMs <= nowMs;
         const isFreshNullReset =
           failure.resetAt != null ||
           nowMs - runCompletedAtMs <= AccountRotationService.DEFAULT_USAGE_LIMIT_COOLDOWN_MS;
-        if (driver !== undefined && isFreshNullReset && markRunRecorded(latestRun.id)) {
+        if (
+          driver !== undefined &&
+          !resetPassed &&
+          isFreshNullReset &&
+          markRunRecorded(latestRun.id)
+        ) {
           yield* rotationService.recordUsageLimitFailure({
             instanceId: latestRun.providerInstanceId,
             driver,
@@ -224,11 +232,19 @@ export class AccountRotationWorker extends Context.Service<
         }
 
         const existingWait = (yield* Ref.get(waitingRef)).get(threadId);
-        const isPostResetWake =
+        const dueWait =
           options?.isPostResetWake === true &&
           existingWait?.kind === "reset-wake" &&
           existingWait.failedRunId === latestRun.id &&
           existingWait.wakeAtMs <= nowMs;
+        // A restart clears waitingRef. Reconstruct only a real, recent reset for this failed run.
+        const isPostResetWake =
+          dueWait ||
+          (options?.scan === true &&
+            existingWait === undefined &&
+            settings.autoResumeLimitedThreads &&
+            resetPassed &&
+            nowMs - resetMs <= MAX_OVERDUE_ARM_MS);
         const isDispatchRetry =
           existingWait?.kind === "retry-dispatch" && existingWait.failedRunId === latestRun.id;
 
@@ -244,7 +260,7 @@ export class AccountRotationWorker extends Context.Service<
           ...(driver !== undefined ? { fallbackDriver: driver } : {}),
           nowMs,
           isPostResetWake,
-          preferredInstanceId: isPostResetWake ? existingWait.targetInstanceId : null,
+          preferredInstanceId: dueWait ? existingWait.targetInstanceId : null,
         });
 
         if (!plan.managed) {
@@ -254,11 +270,6 @@ export class AccountRotationWorker extends Context.Service<
 
         if (plan.nextModelSelection !== null && plan.nextInstanceId !== null) {
           yield* deleteWaitingEntry(threadId);
-          // Start a fresh chain budget on a post-reset wake so consecutive attempts after sleep
-          // don't immediately trip over pre-sleep chain entries.
-          if (isPostResetWake) {
-            yield* rotationService.setCycleAnchor(threadId, latestRun.id);
-          }
           const targetInstanceId = plan.nextInstanceId;
           let dispatchFailed = false;
           yield* threads
@@ -289,6 +300,10 @@ export class AccountRotationWorker extends Context.Service<
                 },
               ),
             );
+          // Start a fresh chain budget on a post-reset wake only after dispatch succeeds.
+          if (isPostResetWake && !dispatchFailed) {
+            yield* rotationService.setCycleAnchor(threadId, latestRun.id);
+          }
           if (dispatchFailed && !isDispatchRetry) {
             yield* Ref.update(waitingRef, (map) => {
               const next = new Map(map);
@@ -357,7 +372,7 @@ export class AccountRotationWorker extends Context.Service<
                   includeRotationCandidates: true,
                 });
                 for (const candidate of candidates) {
-                  yield* evaluateThreadUnsafe(candidate.id);
+                  yield* evaluateThreadUnsafe(candidate.id, { scan: true });
                 }
               }
 
@@ -423,6 +438,11 @@ export class AccountRotationWorker extends Context.Service<
             return;
           case "thread.archived":
           case "thread.deleted":
+            yield* rotationService.clearCycleAnchor(event.threadId);
+            if (yield* deleteWaitingEntry(event.threadId)) {
+              yield* due.invalidate;
+            }
+            return;
           case "thread.settled":
           case "thread.snoozed":
             if (yield* deleteWaitingEntry(event.threadId)) {

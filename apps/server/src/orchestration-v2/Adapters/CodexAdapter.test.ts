@@ -3337,22 +3337,31 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
 
   it.effect("reports a thread another Codex client is writing to as in use", () =>
     Effect.gen(function* () {
+      let resumeAttempts = 0;
       const { thread, nativeThreadId } = yield* openCodexHarness({
         scenario: "codex-resume-active-writer",
         client: {
           onRequest: (method, params, _ctrl, fallback) =>
             method === "thread/resume"
-              ? Effect.fail(
-                  codexRpcError(
-                    method,
-                    -32600,
-                    `thread ${(params as { readonly threadId: string }).threadId} already has an active writer`,
-                  ),
-                )
+              ? Effect.suspend(() => {
+                  resumeAttempts += 1;
+                  return Effect.fail(
+                    codexRpcError(
+                      method,
+                      -32600,
+                      `thread ${(params as { readonly threadId: string }).threadId} already has an active writer`,
+                    ),
+                  );
+                })
               : fallback(),
         },
       });
-      const error = yield* Effect.flip(thread.resume());
+      const fiber = yield* Effect.forkChild(Effect.flip(thread.resume()));
+      for (const delay of ["250 millis", "500 millis", "1000 millis"] as const) {
+        yield* TestClock.adjust(delay);
+      }
+      const error = yield* Fiber.join(fiber);
+      assert.equal(resumeAttempts, 4);
       assert.equal(error._tag, "ProviderAdapterThreadInUseError");
       assert.include(error.message, "open in another Codex client");
       assert.nestedPropertyVal(

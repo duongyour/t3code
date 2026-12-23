@@ -14,7 +14,12 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { compactBeforeSendTokens } from "./contextWindow.ts";
+import { summarizeThreadContext } from "@t3tools/shared/threadContextUsage";
+import {
+  currentContextProvider,
+  latestProviderTurnTokenUsage,
+  compactBeforeSendTokens,
+} from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -202,5 +207,76 @@ describe("compactBeforeSendTokens", () => {
     expect(compactBeforeSendTokens(sendInput(overrides as Parameters<typeof sendInput>[0]))).toBe(
       expected ? 293_611 : null,
     );
+  });
+});
+
+it("does not leak earlier provider turns while the selected account is loading", () => {
+  const id = ProviderThreadId.make("old");
+  const turn = {
+    providerThreadId: id,
+    tokenUsage: { usedTokens: 1500, maxTokens: 1800, updatedAt: lastTurnAt },
+  };
+  const projection = {
+    ...v2Projection,
+    thread: { ...v2Projection.thread, activeProviderThreadId: ProviderThreadId.make("new") },
+  };
+  expect(latestProviderTurnTokenUsage([turn], projection)).toBeNull();
+  expect(latestProviderTurnTokenUsage([turn], null, null)).toBeNull();
+  expect(latestProviderTurnTokenUsage([turn], projection, { id, contextUsage: null })).toBeNull();
+});
+it("reports occupancy and the latest completed compaction without manufacturing a window", () => {
+  const report = {
+    usedTokens: 149,
+    maxTokens: 200,
+    reportedAt: lastTurnAt,
+    compactedAt: null,
+    afterTokenCount: null,
+    autoCompactThreshold: 170,
+  };
+  expect(summarizeThreadContext(report)).toEqual({
+    usedTokens: 149,
+    maxTokens: 200,
+    percent: 75,
+    autoCompactThreshold: 170,
+  });
+  expect(summarizeThreadContext({ ...report, usedTokens: 300 })?.percent).toBe(100);
+  expect(summarizeThreadContext({ ...report, autoCompactThreshold: null, maxTokens: 0 })).toEqual({
+    usedTokens: 149,
+  });
+  const compact = { ...report, compactedAt: "2026-10-30T15:00:00Z" };
+  expect(summarizeThreadContext(compact)).toBeNull();
+  expect(summarizeThreadContext({ ...compact, afterTokenCount: 0 })).toEqual({
+    usedTokens: 0,
+    maxTokens: 200,
+    percent: 0,
+  });
+  expect(summarizeThreadContext({ ...compact, compactedAt: lastTurnAt })?.usedTokens).toBe(149);
+});
+
+it("retains occupancy but drops the old model window and threshold after a model change", () => {
+  const { projection } = sendInput({});
+  const usage = { usedTokens: 1800, maxTokens: 3000, autoCompactThreshold: 2500 };
+  const activeId = projection.thread.activeProviderThreadId!;
+  const changed = {
+    ...projection,
+    thread: {
+      ...projection.thread,
+      modelSelection: { ...projection.thread.modelSelection, model: "new-model" },
+    },
+    runs: projection.runs.map((run) => ({ ...run, providerThreadId: activeId })),
+    providerThreads: projection.providerThreads.map((provider) => ({
+      ...provider,
+      contextUsage: usage,
+    })),
+  };
+  const active = currentContextProvider(changed);
+  expect(active?.contextUsage).toEqual({ usedTokens: 1800 });
+  const turns = projection.providerTurns.map((turn) => ({
+    ...turn,
+    tokenUsage: { ...usage, updatedAt: lastTurnAt },
+  }));
+  expect(latestProviderTurnTokenUsage(turns, changed, active)).toEqual({
+    usedTokens: 1800,
+    updatedAt: lastTurnAt,
   });
 });

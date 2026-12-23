@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./threadContextUsage": "./src/threadContextUsage.ts",
+    "./threadIdentity": "./src/threadIdentity.ts",
     "./directoryEntries": "./src/directoryEntries.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./formatBytes": {

@@ -507,6 +507,8 @@ export interface ChatComposerProps {
     React.SetStateAction<ReadonlyArray<ModelSelection> | null>
   >;
 
+  contextUsedTokens?: number | null;
+  contextMaxTokens?: number | null;
   activeThreadId: ThreadId | null;
   activeThread: Thread | undefined;
   activeThreadRuns: ReadonlyArray<OrchestrationV2Run>;
@@ -3235,7 +3237,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     return parts.join("\n").slice(0, 1500);
   })();
-  const latestRunId = activeThreadRuns.at(-1)?.id ?? "";
+  const latestRun = activeThreadRuns.at(-1);
+  const latestRunId = latestRun?.id ?? "";
+  const latestRunStatus = latestRun?.status;
   const lastApiSuggestKeyByThreadRef = useRef<Map<string, string>>(new Map());
   const autoTabEnabled = useEnvironmentSettings(
     environmentId,
@@ -3461,7 +3465,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }, 1000);
       return () => window.clearTimeout(timer);
     }
-    if (assistantAutoSend && latestRunId.length > 0 && canAutoSubmit) {
+    if (
+      assistantAutoSend &&
+      latestRunId.length > 0 &&
+      latestRunStatus === "completed" &&
+      canAutoSubmit
+    ) {
       const apiKey = `${threadId}:${latestRunId}`;
       if (lastApiSuggestKeyByThreadRef.current.get(threadId) !== apiKey) {
         const rounds = autoTabRoundsRef.current.get(threadId) ?? 0;
@@ -3803,6 +3812,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerControls = (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
       <ComposerControlsBar
+        contextUsedTokens={props.contextUsedTokens ?? null}
+        contextMaxTokens={props.contextMaxTokens ?? null}
         environmentId={environmentId}
         workspaceCwd={gitCwd}
         routeKind={typeof composerDraftTarget === "string" ? "draft" : routeKind}

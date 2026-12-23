@@ -2445,6 +2445,7 @@ const make = Effect.gen(function* () {
     now: number,
     rotatedLogs: boolean,
     removed: { files: number; bytes: number },
+    matchName?: (name: string) => boolean,
   ) {
     if (days === null || !(yield* fs.exists(root))) return removed;
     const deletedThreadLogs = rotatedLogs ? yield* deletedThreadProviderLogs(root) : new Set();
@@ -2459,9 +2460,14 @@ const make = Effect.gen(function* () {
         const target = path.join(directory, name);
         if (!inside(realRoot, target)) continue;
         const eligibleFile =
-          !rotatedLogs ||
-          /\.(?:log|ndjson)\.\d+$/.test(name) ||
-          deletedThreadLogs.has(path.relative(realRoot, target));
+          matchName !== undefined
+            ? matchName(name)
+            : !rotatedLogs ||
+              /\.(?:log|ndjson)\.\d+$/.test(name) ||
+              /\.heapsnapshot$/i.test(name) ||
+              /\.rotating/i.test(name) ||
+              /^server-child-.*\.log$/i.test(name) ||
+              deletedThreadLogs.has(path.relative(realRoot, target));
         if (type === "SymbolicLink" || (type === "File" && !eligibleFile)) continue;
         const stat = yield* fs.lstat(target);
         if (stat.type === "SymbolicLink") continue;
@@ -2758,7 +2764,22 @@ const make = Effect.gen(function* () {
     ]) {
       if (category.days === null) continue;
       const removed = { files: 0, bytes: 0 };
-      yield* cleanFiles(category.root, category.days, now, category.kind === "logs", removed).pipe(
+      const runClean =
+        category.kind === "logs"
+          ? cleanFiles(category.root, category.days, now, true, removed).pipe(
+              Effect.andThen(
+                cleanFiles(
+                  path.join(config.stateDir, "debug"),
+                  category.days,
+                  now,
+                  false,
+                  removed,
+                  (name) => /^history-reads\.ndjson/i.test(name),
+                ),
+              ),
+            )
+          : cleanFiles(category.root, category.days, now, false, removed);
+      yield* runClean.pipe(
         Effect.map(({ files, bytes }) =>
           entries.push({
             kind: category.kind,

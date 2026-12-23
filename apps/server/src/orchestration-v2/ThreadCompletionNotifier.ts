@@ -1,3 +1,7 @@
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import type * as SqlClient from "effect/sql/SqlClient";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 
 export type CompletionTerminalStatus = "completed" | "failed" | "interrupted" | "cancelled";
@@ -89,6 +93,38 @@ const MAX_REPORT_BODY_CHARS = 4_000;
 const MAX_MERGED_QUEUED_REPORT_CHARS = 24_000;
 
 const batches = new Map<string, CompletionNotifyBatch>();
+// Finalization removes the batch index before the dispatcher has an accepted receipt.
+const delivering = new Map<string, { threadIds: Set<ThreadId>; createdAtMs: number }>();
+
+export const hasPendingCompletion = Effect.fn("hasPendingCompletion")(function* (
+  sql: SqlClient.SqlClient,
+  threadId: ThreadId,
+) {
+  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+  const cutoffMs = nowMs - BATCH_TTL_MS;
+  const pending = yield* sql`
+    SELECT 1 FROM thread_completion_batches b
+    WHERE MAX(b.updated_at_ms, b.created_at_ms) > ${cutoffMs}
+      AND MAX(b.updated_at_ms, b.created_at_ms) > 0
+      AND (b.sender_thread_id = ${threadId} OR EXISTS (
+        SELECT 1 FROM json_each(b.entries_json) e
+        WHERE json_extract(e.value,'$.targetThreadId') = ${threadId}
+      ))
+    LIMIT 1
+  `.pipe(NodeSqliteClient.readOnly);
+  if (pending.length) return true;
+  const isFresh = (createdAtMs: number) =>
+    createdAtMs <= 0 || nowMs <= 0 || nowMs - createdAtMs < BATCH_TTL_MS;
+  for (const batch of batches.values()) {
+    if (!isFresh(batch.createdAtMs)) continue;
+    if (batch.senderThreadId === threadId) return true;
+    for (const entry of batch.entries.values()) if (entry.targetThreadId === threadId) return true;
+  }
+  for (const batch of delivering.values()) {
+    if (isFresh(batch.createdAtMs) && batch.threadIds.has(threadId)) return true;
+  }
+  return false;
+});
 const targetToBatchKeys = new Map<ThreadId, Set<string>>();
 let batchSequence = 0;
 let registeredPersistence: CompletionNotifyPersistence | null = null;
@@ -161,10 +197,14 @@ export function restoreCompletionNotifyBatches(
 ): ReadonlyArray<CompletionNotifyBatch> {
   const restored: CompletionNotifyBatch[] = [];
   for (const raw of persistedBatches) {
-    if (nowMs > 0 && raw.createdAtMs > 0 && nowMs - raw.createdAtMs >= BATCH_TTL_MS) {
+    if (
+      (nowMs > 0 && raw.createdAtMs > 0 && nowMs - raw.createdAtMs >= BATCH_TTL_MS) ||
+      (raw.createdAtMs <= 0 && nowMs <= 0)
+    ) {
       persistBatchRemove(raw.batchId);
       continue;
     }
+    const createdAtMs = raw.createdAtMs > 0 ? raw.createdAtMs : nowMs;
     if (raw.entries.length === 0) {
       persistBatchRemove(raw.batchId);
       continue;
@@ -194,9 +234,12 @@ export function restoreCompletionNotifyBatches(
       batchKey: raw.batchKey,
       senderThreadId: raw.senderThreadId,
       senderProjectId: raw.senderProjectId,
-      createdAtMs: raw.createdAtMs,
+      createdAtMs,
       entries,
     };
+    if (raw.createdAtMs <= 0 && createdAtMs > 0) {
+      persistBatchUpsert(batch, createdAtMs);
+    }
     batches.set(batch.batchKey, batch);
     for (const entry of batch.entries.values()) {
       if (!entry.done) {
@@ -214,8 +257,14 @@ export function restoreCompletionNotifyBatches(
 }
 
 function evictExpiredBatches(nowMs: number): void {
+  if (nowMs <= 0) return;
+  for (const [id, batch] of delivering) {
+    if (batch.createdAtMs > 0 && nowMs - batch.createdAtMs >= BATCH_TTL_MS) {
+      delivering.delete(id);
+    }
+  }
   for (const [batchKey, batch] of batches) {
-    if (nowMs - batch.createdAtMs < BATCH_TTL_MS) continue;
+    if (batch.createdAtMs <= 0 || nowMs - batch.createdAtMs < BATCH_TTL_MS) continue;
     for (const entry of batch.entries.values()) {
       removeTargetBatchKey(entry.targetThreadId, batchKey);
     }
@@ -235,6 +284,13 @@ function finalizeBatchIfReady(
   for (const entry of batch.entries.values()) {
     removeTargetBatchKey(entry.targetThreadId, batch.batchKey);
   }
+  delivering.set(batch.batchId, {
+    threadIds: new Set([
+      batch.senderThreadId,
+      ...Array.from(batch.entries.values(), (entry) => entry.targetThreadId),
+    ]),
+    createdAtMs: batch.createdAtMs,
+  });
   // Keep persisted until the dispatcher confirms delivery so restarts replay undelivered batches.
   persistBatchUpsert(batch, updatedAtMs);
   return {
@@ -274,6 +330,7 @@ export function hasCompletionNotifyEntry(input: {
 }
 
 export function markBatchDelivered(batchId: string): void {
+  delivering.delete(batchId);
   persistBatchRemove(batchId);
 }
 

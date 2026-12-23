@@ -67,7 +67,7 @@ function failureMessage(result: Parameters<typeof squashAtomCommandFailure>[0], 
  * Resolves when the clone finishes, or null once it is removed. A failed or
  * cancelled clone keeps waiting, since the composer offers a retry.
  */
-function waitForClone(
+export function waitForClone(
   environmentId: EnvironmentId,
   projectId: ProjectId,
   stopOnFailure: boolean,

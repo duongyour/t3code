@@ -153,8 +153,9 @@ it.live.each([
             assert.equal(effective.config.homePath, sharedHome);
             assert.equal(runtime.homeLayout.mode, "direct");
           } else {
-            assert.include(effective.config.homePath, instanceId);
-            assert.include(effective.config.homePath, "userdata/providers/codex");
+            assert.notInclude(effective.config.homePath, instanceId);
+            assert.include(effective.config.homePath, path.join("userdata", "providers", "codex"));
+            assert.match(effective.config.homePath, /[\\/][0-9a-f]{32}[\\/]shadow$/u);
             assert.equal(runtime.homeLayout.mode, "authOverlay");
             assert.equal(
               yield* fs.readLink(path.join(effective.config.homePath, "sessions")),

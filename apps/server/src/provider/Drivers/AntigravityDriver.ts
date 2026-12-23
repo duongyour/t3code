@@ -51,6 +51,7 @@ import {
 } from "@t3tools/provider-core/server/lazyAdapter";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { windowsKillJob } from "../../process/windowsJob.ts";
 import {
   antigravityExpandsSkillsConfigHome,
   antigravityModelOptions,
@@ -72,6 +73,7 @@ import {
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
+  linkAntigravitySharedSessions,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
@@ -480,17 +482,39 @@ export const AntigravityDriver: ProviderDriver<
       );
       yield* Effect.forkScoped(removeRetired);
     }
-    const continuationIdentity = defaultProviderContinuationIdentity({
+    const sharedSessionsDirectory = path.join(
+      host.paths.stateDir,
+      "providers",
+      "antigravity",
+      "_shared-sessions",
+    );
+    let sharedSessionsReady = yield* linkAntigravitySharedSessions({
+      profileDirectory,
+      sharedSessionsDirectory,
+      platform: hostPlatform,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    const defaultContinuation = defaultProviderContinuationIdentity({
       driverKind: DRIVER,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
-      instanceId,
-      driverKind: DRIVER,
-      displayName,
-      accentColor,
-      continuationGroupKey: continuationIdentity.continuationKey,
-    });
+    const getContinuationIdentity = () =>
+      sharedSessionsReady
+        ? {
+            driverKind: DRIVER,
+            continuationKey: `${DRIVER}:shared:${sharedSessionsDirectory}`,
+          }
+        : defaultContinuation;
+    const stampIdentity: ReturnType<typeof withInstanceIdentity> = (draft) =>
+      withInstanceIdentity({
+        instanceId,
+        driverKind: DRIVER,
+        displayName,
+        accentColor,
+        continuationGroupKey: getContinuationIdentity().continuationKey,
+      })(draft);
     // A custom executable path takes precedence over the managed runtime.
     const managedRuntimeState = installation.state.pipe(
       Effect.map((state) => (settings.binaryPath.trim() === "" ? state : undefined)),
@@ -645,6 +669,8 @@ export const AntigravityDriver: ProviderDriver<
       );
       const profile = yield* prepareAntigravityProfile({
         profileDirectory,
+        sharedSessionsDirectory,
+        requireSharedSessions: sharedSessionsReady,
         baseEnv: processEnvironment,
         auth,
         userHome,
@@ -663,6 +689,9 @@ export const AntigravityDriver: ProviderDriver<
             : cause,
         ),
       );
+      if (!sharedSessionsReady && profile.sharedSessionsReady === true) {
+        sharedSessionsReady = true;
+      }
       // Read after the profile is prepared: on Windows that copies the user's current mcp_config.json.
       const { readAntigravityProfileMcpNames } = yield* loadAcpSupport;
       const profileMcpNames = yield* readAntigravityProfileMcpNames(profileDirectory).pipe(
@@ -887,9 +916,21 @@ export const AntigravityDriver: ProviderDriver<
             env,
             extendEnv: false,
             shell: resolvedLogin.shell,
+            forceKillAfter: "2 seconds",
           }),
         )
         .pipe(Effect.mapError((cause) => failed("Could not start Antigravity sign-in.", cause)));
+      if (hostPlatform === "win32") {
+        const job = windowsKillJob(Number(child.pid));
+        if (job !== undefined) {
+          yield* Scope.addFinalizer(
+            yield* Effect.scope,
+            Effect.sync(() => {
+              job.stop();
+            }),
+          );
+        }
+      }
       const code = yield* Deferred.make<string>();
       yield* Stream.fromEffect(Deferred.await(code)).pipe(
         Stream.map((response) => `${response}\n`),
@@ -1321,7 +1362,7 @@ export const AntigravityDriver: ProviderDriver<
     return {
       instanceId,
       driverKind: DRIVER,
-      continuationIdentity,
+      continuationIdentity: getContinuationIdentity(),
       displayName,
       accentColor,
       enabled,

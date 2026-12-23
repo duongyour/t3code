@@ -66,6 +66,12 @@ const STARTUP_FAILURE_OUTPUT_CHARS = 4_000;
 const { logWarning: logBackendProcessWarning } =
   DesktopObservability.makeComponentLogger("desktop-backend-process");
 
+const activeSpawnedBackendPids = new Set<number>();
+
+export function getActiveBackendPids(): ReadonlyArray<number> {
+  return [...activeSpawnedBackendPids];
+}
+
 type BackendProcessLayerServices =
   | ChildProcessSpawner.ChildProcessSpawner
   | HttpClient.HttpClient
@@ -543,6 +549,15 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
           cause,
         }),
     ),
+  );
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      activeSpawnedBackendPids.add(handle.pid);
+    }),
+    () =>
+      Effect.sync(() => {
+        activeSpawnedBackendPids.delete(handle.pid);
+      }),
   );
   // The child has a deadline for reading fd 3. Keep recovery bookkeeping off its startup path.
   const tracking = options.trackProcess

@@ -72,7 +72,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     config,
     environment: yield* mergeProviderInstanceEnvironment(input.environment),
   });
-  const continuationIdentity = codexContinuationIdentity(runtime.homeLayout);
+  const continuationIdentity = codexContinuationIdentity(runtime.homeLayout, "managed");
   const stamp = withInstanceIdentity({
     instanceId,
     driverKind: DRIVER,

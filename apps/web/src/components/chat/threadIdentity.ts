@@ -44,20 +44,4 @@ export function describeThreadIdentityRole(role: string, resolve: MessageResolve
   return role;
 }
 
-export function normalizeIdentityToken(value: string): string {
-  return value
-    .trim()
-    .replace(/\s+/g, "-")
-    .replace(/[^\p{L}\p{N}_.-]/gu, "");
-}
-
-export function resolveThreadIdentityTag(
-  identity: ThreadIdentityEntry,
-  threadTitle: string,
-): string {
-  const explicit = identity.tag?.trim();
-  if (explicit && explicit.length > 0) return normalizeIdentityToken(explicit);
-  const fromTitle = normalizeIdentityToken(threadTitle);
-  if (fromTitle.length > 0) return fromTitle;
-  return normalizeIdentityToken(identity.role);
-}
+export { normalizeIdentityToken, resolveThreadIdentityTag } from "@t3tools/shared/threadIdentity";

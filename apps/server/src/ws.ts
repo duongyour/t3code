@@ -263,6 +263,7 @@ import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
 import * as PreviewManager from "./preview/Manager.ts";
+import { threadExportFileName } from "./threadExport/ThreadExportService.ts";
 import { issueAssetUrl } from "./assets/AssetAccess.ts";
 import {
   attachmentRelativePath,
@@ -4717,6 +4718,32 @@ const layerWsRpc = (
             /* Request instrumentation already owns the span; keep this helper in that context. */
             Effect.fnUntraced(function* (input) {
               const path = yield* Path.Path;
+              if (input.resource._tag === "thread-export") {
+                const threadShell = yield* threadManagement
+                  .getThreadShell(input.resource.threadId)
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new AssetWorkspaceContextResolutionError({
+                          resource: input.resource,
+                          cause,
+                        }),
+                    ),
+                  );
+                if (!threadShell || threadShell.deletedAt !== null) {
+                  return yield* new AssetWorkspaceContextNotFoundError({
+                    resource: input.resource,
+                  });
+                }
+                return yield* issueAssetUrl({
+                  resource: input.resource,
+                  exportFileName: threadExportFileName(
+                    threadShell.title,
+                    threadShell.id,
+                    input.resource.format,
+                  ),
+                });
+              }
               if (
                 input.resource._tag === "attachment" ||
                 input.resource._tag === "native-app-icon" ||

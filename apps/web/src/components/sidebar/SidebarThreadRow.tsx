@@ -86,8 +86,10 @@ import { useUiStateStore } from "../../uiStateStore";
 import { useThreadSelectionStore } from "../../threadSelectionStore";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { vcsEnvironment, vcsBranchRevalidation } from "../../state/vcs";
+import { useEnvironmentProviders } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { threadEnvironment } from "../../state/threads";
+import { AccountCompactQuotaBar } from "../usage/AccountQuotaDisplay";
 import {
   readEnvironmentScope,
   useEnvironmentScope,
@@ -343,6 +345,29 @@ function formatProjectFolderNames(
   return names.join(", ");
 }
 
+function SidebarThreadQuotaLine({
+  environmentId,
+  instanceId,
+  activeModel,
+}: {
+  environmentId: EnvironmentId;
+  instanceId: string;
+  activeModel: string;
+}) {
+  const providersByEnvironment = useEnvironmentProviders();
+  const provider = providersByEnvironment
+    .get(environmentId)
+    ?.find((entry) => entry.instanceId === instanceId);
+  return (
+    <AccountCompactQuotaBar
+      provider={provider}
+      activeModel={activeModel}
+      interactiveTooltips={false}
+      className="max-w-none px-0 pl-5 text-2xs"
+    />
+  );
+}
+
 function SidebarThreadTooltip({
   thread,
   project,
@@ -455,25 +480,32 @@ function SidebarThreadTooltip({
           </div>
         ) : null}
         {driverKind ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <ProviderInstanceIcon
-              driverKind={driverKind}
-              displayName={
-                providerEntry?.displayName ?? thread.runtime?.providerName ?? modelInstanceId
-              }
-              accentColor={providerEntry?.accentColor}
-              acpRegistryAgentId={providerEntry?.acpRegistryAgentId}
-              acpRegistryIconUrl={providerEntry?.acpRegistryIconUrl}
-              showBadge={showInstanceBadge && providerEntry?.accentColor !== undefined}
-              badgeContent="none"
-              badgeClassName="h-2 min-w-2 px-0"
-              iconClassName="size-3 shrink-0 opacity-60"
-            />
-            <div className="min-w-0 truncate text-foreground/75">
-              {showInstanceBadge && providerEntry
-                ? `${modelLabel} · ${providerEntry.displayName}`
-                : modelLabel}
+          <div className="grid min-w-0 gap-1">
+            <div className="flex min-w-0 items-center gap-2">
+              <ProviderInstanceIcon
+                driverKind={driverKind}
+                displayName={
+                  providerEntry?.displayName ?? thread.runtime?.providerName ?? modelInstanceId
+                }
+                accentColor={providerEntry?.accentColor}
+                acpRegistryAgentId={providerEntry?.acpRegistryAgentId}
+                acpRegistryIconUrl={providerEntry?.acpRegistryIconUrl}
+                showBadge={showInstanceBadge && providerEntry?.accentColor !== undefined}
+                badgeContent="none"
+                badgeClassName="h-2 min-w-2 px-0"
+                iconClassName="size-3 shrink-0 opacity-60"
+              />
+              <div className="min-w-0 truncate text-foreground/75">
+                {showInstanceBadge && providerEntry
+                  ? `${modelLabel} · ${providerEntry.displayName}`
+                  : modelLabel}
+              </div>
             </div>
+            <SidebarThreadQuotaLine
+              environmentId={thread.environmentId}
+              instanceId={modelInstanceId}
+              activeModel={thread.modelSelection.model}
+            />
           </div>
         ) : null}
         {previousProviderNames.length > 0 ? (

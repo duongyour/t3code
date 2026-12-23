@@ -1,3 +1,4 @@
+import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -12,6 +13,7 @@ import {
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadReadResult,
+  OrchestratorMcpCreateThreadsResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -73,6 +75,7 @@ const delegatedResult = "Delegated API boundary inspected.";
 const cancellationPrompt = "Remain active until the parent cancels this delegated task.";
 const queuedFollowupPrompt = "Complete the queued follow-up and return the final result.";
 const queuedFollowupResult = "Queued delegated follow-up completed.";
+const decodeCreatedThreads = Schema.decodeUnknownEffect(OrchestratorMcpCreateThreadsResult);
 const decodeThreadRead = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadResult);
 const longFollowupResult = "Long delegated follow-up line. ".repeat(1_500);
 
@@ -304,6 +307,59 @@ describe("orchestrator MCP toolkit", () => {
               Effect.provideService(McpSchema.McpServerClient, client),
             );
 
+        // Seed the replay's in-memory projection. Occupancy must be independent of the read page.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE orchestration_v2_projection_provider_turns
+          SET payload_json=json_set(payload_json,'$.tokenUsage',json_object(
+            'usedTokens',320000,'maxTokens',400000,'inputTokens',310000,
+            'updatedAt','2026-01-02T00:00:00Z'))
+          WHERE thread_id=${parentThreadId}`;
+        const usage = { usedTokens: 320000, maxTokens: 400000, percent: 80 };
+        const listed = yield* invoke("t3_thread_list", { allProjects: true });
+        expect(listed.structuredContent).toMatchObject({
+          threads: expect.arrayContaining([
+            expect.objectContaining({ threadId: parentThreadId, contextUsage: usage }),
+          ]),
+        });
+        const parentRead = yield* invoke("t3_thread_read", {
+          threadId: parentThreadId,
+          afterPosition: -1,
+        });
+        const detail = yield* decodeThreadRead(parentRead.structuredContent).pipe(Effect.orDie);
+        expect(detail.thread.contextUsage).toEqual(usage);
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          threadIdentityByThread: { [parentThreadId]: { role: "MAIN" } },
+        });
+        const identity = { role: "Worker", tag: "worker-check" };
+        const created = yield* invoke("create_threads", {
+          threads: [{ title: "Worker check", identity }],
+          clientRequestId: "new-worker",
+        });
+        const worker = (yield* decodeCreatedThreads(created.structuredContent).pipe(Effect.orDie))
+          .threads[0]!;
+        expect(worker.identity).toEqual(identity);
+        expect(worker.status).toBe("idle");
+        const renamed = yield* invoke("t3_thread_update", {
+          threadId: worker.threadId,
+          action: "set_identity",
+          identity: { ...identity, role: "Audit" },
+        });
+        expect(renamed.structuredContent).toMatchObject({
+          identity: { role: "Audit", tag: "worker-check" },
+        });
+        const readWorker = yield* invoke("t3_thread_read", { threadId: worker.threadId });
+        expect(readWorker.structuredContent).toMatchObject({
+          thread: { contextUsage: null, identity: { role: "Audit" } },
+        });
+        const cleared = yield* invoke("t3_thread_update", {
+          threadId: worker.threadId,
+          action: "clear_identity",
+        });
+        expect(cleared.structuredContent).toMatchObject({ identity: null });
+        expect((yield* settings.getSettings).threadIdentityByThread).not.toHaveProperty(
+          worker.threadId,
+        );
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
         const delegatedCall = yield* invoke("delegate_task", {
           task: delegatedPrompt,

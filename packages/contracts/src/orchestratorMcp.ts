@@ -1,3 +1,4 @@
+import { ThreadIdentity } from "./settings.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -331,6 +332,7 @@ export const OrchestratorMcpTaskCancelResult = Schema.Struct({
 export type OrchestratorMcpTaskCancelResult = typeof OrchestratorMcpTaskCancelResult.Type;
 
 export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
+  identity: Schema.optional(ThreadIdentity),
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),
   target: Schema.optional(OrchestratorMcpTarget),
@@ -357,6 +359,8 @@ export const OrchestratorMcpCreatedThreadStatus = Schema.Union([
 export type OrchestratorMcpCreatedThreadStatus = typeof OrchestratorMcpCreatedThreadStatus.Type;
 
 export const OrchestratorMcpCreatedThread = Schema.Struct({
+  identity: Schema.optional(ThreadIdentity),
+  identityWarning: Schema.optional(Schema.String),
   threadId: ThreadId,
   link: Schema.optional(Schema.String),
   runId: Schema.NullOr(RunId),
@@ -452,6 +456,14 @@ export const OrchestratorMcpThreadBackgroundTask = Schema.Struct({
 });
 export type OrchestratorMcpThreadBackgroundTask = typeof OrchestratorMcpThreadBackgroundTask.Type;
 
+export const OrchestratorMcpContextUsage = Schema.Struct({
+  usedTokens: NonNegativeInt,
+  maxTokens: Schema.optional(PositiveInt),
+  percent: Schema.optional(NonNegativeInt.check(Schema.isLessThanOrEqualTo(100))),
+  autoCompactThreshold: Schema.optional(PositiveInt),
+});
+export type OrchestratorMcpContextUsage = typeof OrchestratorMcpContextUsage.Type;
+
 export const OrchestratorMcpThreadListItem = Schema.Struct({
   threadId: ThreadId,
   projectId: ProjectId,
@@ -477,6 +489,7 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   /** Absent from linked environments that predate it. */
   pinned: Schema.optional(Schema.Boolean),
   group: Schema.optional(ThreadGroup),
+  contextUsage: Schema.optional(Schema.NullOr(OrchestratorMcpContextUsage)),
   /** User-assigned thread identity (role and optional tag) for @mention resolution. */
   identity: Schema.optional(
     Schema.Struct({
@@ -571,6 +584,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   /** Absent from linked environments that predate it. */
   pinned: Schema.optional(Schema.Boolean),
   group: Schema.optional(ThreadGroup),
+  contextUsage: Schema.optional(Schema.NullOr(OrchestratorMcpContextUsage)),
   /** User-assigned thread identity (role and optional tag) for @mention resolution. */
   identity: Schema.optional(
     Schema.Struct({
@@ -659,7 +673,7 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
   notifyGroup: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description:
-        'Optional completion-report mode per thread (implies notifyOnDone: true when notifyOnDone is omitted). Pass "immediate" to report this thread as soon as it finishes without waiting for others. Pass any group name (e.g. "bc", "phase-1") to batch together threads sharing that name within the current turn (each new turn creates a fresh group). Omit to use the default same-turn batch.',
+        'Optional completion-report mode per thread (implies notifyOnDone: true when notifyOnDone is omitted). MAIN defaults to `smart` mode. Pass "immediate" to report this thread as soon as it finishes without waiting for others or smart promotion. Pass any group name (e.g. "bc", "phase-1") to batch together threads sharing that name within the current turn while keeping `smart` mode enabled for MAIN. Omit to use the default mode.',
     }),
   ),
   freshContext: Schema.optional(

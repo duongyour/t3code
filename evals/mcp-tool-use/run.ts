@@ -1075,7 +1075,10 @@ type Sample = {
   readonly codeStore: Record<string, unknown>;
   nextTask: number;
   /** Threads the agent launched in this sample, by id, so reading one shows its own brief. */
-  readonly threads: Map<string, { readonly title: string; readonly brief: string }>;
+  readonly threads: Map<
+    string,
+    { readonly title: string; readonly brief: string; identity?: unknown }
+  >;
   /** Files T3's request_secret saved in this sample, in call order. */
   readonly secretFiles: Array<string>;
   /** Files request_secret saved for `secret: false` fields, with their labels. */
@@ -1511,9 +1514,11 @@ export const t3Default = (
     const title =
       isRecord(request) && typeof request.title === "string" ? request.title : "New thread";
     const text = typeof brief === "string" ? brief.trim() : "";
-    sample.threads.set(uuid(n), { title, brief: text });
+    const identity = isRecord(request) ? request.identity : undefined;
+    sample.threads.set(uuid(n), { title, brief: text, identity });
     return {
       threadId: uuid(n),
+      ...(identity ? { identity } : {}),
       title,
       ...(text ? { runId: `run-${n}`, status: "starting" } : { status: "idle" }),
     };
@@ -1863,6 +1868,14 @@ export const t3Default = (
         nextCursor: end < matching.length ? String(end) : null,
       };
     }
+    case "t3_thread_update": {
+      if (input.action !== "set_identity" && input.action !== "clear_identity") return { ok: true };
+      const threadId = valueText(input.threadId);
+      const thread = sample.threads.get(threadId);
+      const identity = input.action === "set_identity" ? input.identity : null;
+      if (thread) thread.identity = identity;
+      return { threadId, action: input.action, identity };
+    }
     case "t3_thread_read": {
       const threadId = valueText(input.threadId);
       const asking = sample.testCase.setup.world?.pendingQuestions?.[threadId];
@@ -1900,6 +1913,7 @@ export const t3Default = (
         const thread = {
           threadId,
           title: launched.title,
+          ...(launched.identity ? { identity: launched.identity } : {}),
           createdBy: "agent",
           creationSource: "mcp",
           status: launched.brief ? "running" : "idle",

@@ -36,6 +36,9 @@ export type ThreadActionMenuId =
   | "copy-branch"
   | "copy-thread"
   | "copy-thread-id"
+  | "export"
+  | "export-md"
+  | "export-json"
   | "archive"
   | "delete";
 
@@ -190,6 +193,9 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "copy-branch",
     "copy-thread",
     "copy-thread-id",
+    "export",
+    "export-md",
+    "export-json",
   ].includes(action);
 }
 
@@ -583,6 +589,14 @@ export function buildSidebarThreadMenuItems(
         id: "copy",
         label: resolve(msg({ context: "submenu of other things to copy" })`Copy other`),
         children: copyChildren(state.branch, resolve).map(({ icon: _icon, ...child }) => child),
+      },
+      {
+        id: "export",
+        label: resolve(msg({ context: "submenu to download the thread" })`Download thread`),
+        children: [
+          { id: "export-md", label: resolve(msg("Markdown (.md)")) },
+          { id: "export-json", label: resolve(msg("JSON (.json)")) },
+        ],
       },
     ],
     [

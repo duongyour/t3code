@@ -16,7 +16,9 @@ import { T, useGT, useMessages } from "gt-react";
 import { use, useState } from "react";
 import { type ChatMessage } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
-import { GitForkIcon, LayoutGridIcon, ReplyIcon } from "lucide-react";
+import { formatThreadMessageLink } from "@t3tools/shared/threadLinks";
+import { DownloadIcon, GitForkIcon, LayoutGridIcon, Link2Icon, ReplyIcon } from "lucide-react";
+import { downloadTextFile, sanitizeDownloadBaseName } from "~/lib/downloadTextFile";
 import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
 import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
@@ -273,6 +275,7 @@ function AssistantMessageMeta({
 }) {
   const ctx = use(TimelineRowCtx);
   const m = useMessages();
+  const gt = useGT();
 
   return (
     <div
@@ -292,6 +295,19 @@ function AssistantMessageMeta({
         showCopyButton={showCopyButton}
         streaming={copyStreaming}
       />
+      <AssistantDownloadButton
+        message={message}
+        showCopyButton={showCopyButton}
+        streaming={copyStreaming}
+      />
+      {!message.streaming && projectedItem && ctx.threadRef ? (
+        <MessageCopyButton
+          text={formatThreadMessageLink(ctx.threadRef, projectedItem.sourceItemId)}
+          label={gt`Copy message link`}
+          icon={Link2Icon}
+          variant="ghost"
+        />
+      ) : null}
       {projectedItem?.item.type === "assistant_message" ? (
         <AssistantForkButton projectedItem={projectedItem} />
       ) : null}
@@ -390,6 +406,52 @@ function AssistantCopyButton({
   }
 
   return <MessageCopyButton text={assistantCopyState.text ?? ""} variant="ghost" />;
+}
+
+function AssistantDownloadButton({
+  message,
+  showCopyButton,
+  streaming,
+}: {
+  message: ChatMessage;
+  showCopyButton: boolean;
+  streaming: boolean;
+}) {
+  const gt = useGT();
+  const assistantCopyState = resolveAssistantMessageCopyState({
+    text: message.text,
+    showCopyButton,
+    streaming,
+  });
+
+  if (!assistantCopyState.visible) {
+    return null;
+  }
+
+  const label = gt`Download message (.md)`;
+  const handleDownload = () => {
+    const stamp = message.updatedAt.slice(0, 16).replace(/[:T]/g, "-");
+    const fileName = `${sanitizeDownloadBaseName(`message-${stamp}`)}.md`;
+    const body = (assistantCopyState.text ?? "").trim();
+    downloadTextFile(body.length > 0 ? `${body}\n` : "", fileName);
+  };
+
+  return (
+    <SharedTooltipTrigger
+      render={
+        <Button
+          aria-label={label}
+          onClick={handleDownload}
+          type="button"
+          size="xs"
+          variant="ghost-muted"
+        />
+      }
+      label={<p>{label}</p>}
+    >
+      <DownloadIcon className="size-3" />
+    </SharedTooltipTrigger>
+  );
 }
 
 export function ProposedPlanTimelineRow({

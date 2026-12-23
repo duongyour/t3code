@@ -140,6 +140,19 @@ export function ThreadAccountRotationControl({
   readonly threadId: ThreadId;
 }) {
   const gt = useGT();
+  const reportMode = useEnvironmentSettings(
+    environmentId,
+    (settings) =>
+      settings.reportModeByThread?.[threadId] ??
+      (settings.threadIdentityByThread[threadId]?.role.trim().toLowerCase() === "main"
+        ? "smart"
+        : "group"),
+  );
+  const reportLabels = {
+    smart: gt`Smart reports`,
+    group: gt`Grouped reports`,
+    immediate: gt`Immediate reports`,
+  };
   const notifySenderOnDone = useEnvironmentSettings(
     environmentId,
     (settings) => settings.notifySenderOnDoneByThread[threadId] === true,
@@ -217,6 +230,22 @@ export function ThreadAccountRotationControl({
 
   return (
     <div className="flex flex-wrap items-center justify-end gap-3 border-t border-border/70 px-3 py-2 text-xs">
+      <Select
+        value={reportMode}
+        onValueChange={(value) => {
+          if (value === "smart" || value === "immediate" || value === "group")
+            updateSettings({ reportModeByThread: { [threadId]: value } });
+        }}
+      >
+        <SelectTrigger size="compact" aria-label={gt`Incoming reports`} className="w-auto max-w-48">
+          <SelectValue>{reportLabels[reportMode]}</SelectValue>
+        </SelectTrigger>
+        <SelectPopup align="end" {...composerFloatingLayerProps}>
+          <SelectItem value="smart">{reportLabels.smart}</SelectItem>
+          <SelectItem value="group">{reportLabels.group}</SelectItem>
+          <SelectItem value="immediate">{reportLabels.immediate}</SelectItem>
+        </SelectPopup>
+      </Select>
       <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-foreground">
         <Checkbox
           checked={notifySenderOnDone}

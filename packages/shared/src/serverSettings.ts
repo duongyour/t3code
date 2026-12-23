@@ -437,6 +437,7 @@ export function applyServerSettingsPatch(
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
     accountRotationByThread: accountRotationByThreadPatch,
+    reportModeByThread: reportModePatch,
     notifySenderOnDoneByThread: notifySenderOnDoneByThreadPatch,
     disableSubagentsByThread: disableSubagentsByThreadPatch,
     autoPlanByThread: autoPlanByThreadPatch,
@@ -743,6 +744,9 @@ export function applyServerSettingsPatch(
             accountRotationByThreadPatch,
           ),
         }
+      : {}),
+    ...(reportModePatch !== undefined
+      ? { reportModeByThread: mergeSettingsEntries(current.reportModeByThread, reportModePatch) }
       : {}),
     ...(notifySenderOnDoneByThreadPatch !== undefined
       ? {

@@ -36,6 +36,7 @@ const MAX_RECENT_MESSAGES = 6;
 const MAX_TOTAL_CONTEXT_CHARS = 7_500;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const TRANSIENT_OVERLOAD_COOLDOWN_MS = 30_000;
+const SUGGEST_TIMEOUT = "60 seconds";
 
 const ReplyPayload = Schema.Struct({
   action: Schema.Literals(["reply", "pause_for_user", "done"]),
@@ -44,10 +45,22 @@ const ReplyPayload = Schema.Struct({
 });
 const decodeReplyPayload = Schema.decodeUnknownOption(ReplyPayload);
 
-interface TurnItemRow {
-  readonly type: string;
+interface ThreadContextRow {
+  readonly project_id: string;
   readonly payload_json: string;
+  readonly deleted_at: string | null;
+  readonly workspace_root: string | null;
 }
+
+const extractThreadWorktreePath = (payloadJson: string): string | null => {
+  try {
+    const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
+    const raw = parsed.worktreePath;
+    return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+};
 
 const isGoogleBaseUrl = (baseUrl: string): boolean => {
   try {
@@ -75,7 +88,7 @@ const extractMessageText = (type: string, payloadJson: string): string => {
   }
 };
 
-const parseAssistantReply = (
+export const parseAssistantReply = (
   rawText: string,
   outputMode: "json" | "text_marker",
 ): {
@@ -132,10 +145,20 @@ const parseAssistantReply = (
   if (pauseMatch) {
     return { action: "pause_for_user", reply: "", reason: (pauseMatch[1] ?? "").trim() };
   }
+  const replyMatch = /^REPLY\s*:\s*(.+)$/is.exec(cleaned);
+  if (replyMatch) {
+    const reply = (replyMatch[1] ?? "").trim();
+    if (reply.length > 0) {
+      return { action: "reply", reply: reply.slice(0, 1200), reason: "" };
+    }
+  }
   return {
-    action: cleaned.length > 0 ? "reply" : "pause_for_user",
-    reply: cleaned.slice(0, 1200),
-    reason: "",
+    action: "pause_for_user",
+    reply: "",
+    reason:
+      cleaned.length > 0
+        ? "Assistant output did not match the expected REPLY:/PAUSE:/DONE: marker format."
+        : "Assistant returned an empty reply.",
   };
 };
 
@@ -154,7 +177,7 @@ const buildPrompt = (input: {
     "",
     input.outputMode === "json"
       ? 'Return ONLY valid JSON without markdown fences: {"action":"reply"|"pause_for_user"|"done","reply":"...","reason":"..."}'
-      : 'Output format: start with "DONE: <reason>" if the goal is complete, "PAUSE: <reason>" if a human decision is required, or output ONLY the short reply text directly (no quotes or markdown fences).',
+      : 'Output format: start with "DONE: <reason>" if the goal is complete, "PAUSE: <reason>" if a human decision is required, or "REPLY: <short reply text>" to reply directly (no quotes or markdown fences).',
   ];
   if (input.workersRunning) {
     lines.push("", "STATUS: One or more sibling Worker threads are currently RUNNING.");
@@ -225,16 +248,47 @@ const make = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
 
+  const loadThreadContext = Effect.fn("MainReplyAssistantService.loadThreadContext")(function* (
+    threadId: string,
+  ) {
+    const rows = yield* sql<ThreadContextRow>`
+      SELECT t.project_id, t.payload_json, t.deleted_at, p.workspace_root
+      FROM orchestration_v2_projection_threads t
+      LEFT JOIN projection_projects p
+        ON p.project_id = t.project_id AND p.deleted_at IS NULL
+      WHERE t.thread_id = ${threadId}
+      LIMIT 1
+    `.pipe(
+      Effect.mapError(
+        (cause) => new ApiQuotaError({ message: "Failed to read thread context.", cause }),
+      ),
+    );
+    const row = rows[0];
+    if (!row || row.deleted_at !== null) {
+      return yield* new ApiQuotaError({ message: "Thread not found." });
+    }
+    return {
+      cwd:
+        extractThreadWorktreePath(row.payload_json) ??
+        (row.workspace_root && row.workspace_root.trim().length > 0
+          ? row.workspace_root.trim()
+          : process.cwd()),
+    };
+  });
+
   const loadRecentMessages = Effect.fn("MainReplyAssistantService.loadRecentMessages")(function* (
     threadId: string,
   ) {
-    const rows = yield* sql<TurnItemRow>`
-      SELECT type, payload_json
-      FROM orchestration_v2_projection_turn_items
-      WHERE thread_id = ${threadId}
-        AND type IN ('user_message', 'assistant_message')
-        AND status = 'completed'
-      ORDER BY rowid DESC
+    const rows = yield* sql<{ readonly type: string; readonly payload_json: string }>`
+      SELECT i.type, i.payload_json
+      FROM orchestration_v2_projection_turn_items i
+      LEFT JOIN orchestration_v2_projection_runs r
+        ON r.run_id = i.run_id AND r.thread_id = i.thread_id
+      WHERE i.thread_id = ${threadId}
+        AND i.type IN ('user_message', 'assistant_message')
+        AND i.status = 'completed'
+        AND (r.status IS NULL OR r.status != 'rolled_back')
+      ORDER BY i.ordinal DESC, i.turn_item_id DESC
       LIMIT ${MAX_RECENT_MESSAGES}
     `.pipe(
       Effect.mapError(
@@ -420,6 +474,7 @@ const make = Effect.gen(function* () {
         (cause) => new ApiQuotaError({ message: "Failed to read server settings.", cause }),
       ),
     );
+    const threadContext = yield* loadThreadContext(input.threadId);
     const messages = yield* loadRecentMessages(input.threadId);
     if (messages.length === 0) {
       return {
@@ -584,9 +639,6 @@ const make = Effect.gen(function* () {
                 score: (status.remainingPercent ?? 50) + (rotationEnabled ? 2 : 100),
               });
             }
-          }
-          if (rotationEnabled) {
-            yield* addGeminiRotationPeers(selectedId, DEFAULT_GEMINI_MODELS[0]);
           }
         }
       } else {
@@ -764,47 +816,59 @@ const make = Effect.gen(function* () {
     directCandidates.sort((left, right) => right.score - left.score);
     providerCandidates.sort((left, right) => right.score - left.score);
 
-    let lastError = "Failed to generate reply suggestion.";
-    if (directCandidates.length > 0) {
-      const jsonPrompt = buildPrompt({
-        instructions,
-        messages,
-        todoSummary: input.todoSummary,
-        workersRunning: input.workersRunning,
-        outputMode: "json",
-      });
-      for (const candidate of directCandidates.slice(0, 8)) {
-        const outcome = yield* runDirectApiCandidate(candidate, jsonPrompt);
-        if (outcome._tag === "Success") return outcome.result;
-        lastError = outcome.detail;
-        if ("secretError" in outcome && outcome.secretError && !rotationEnabled) {
-          return yield* new ApiQuotaError({ message: lastError });
+    const runCandidates = Effect.gen(function* () {
+      let lastError = "Failed to generate reply suggestion.";
+      if (directCandidates.length > 0) {
+        const jsonPrompt = buildPrompt({
+          instructions,
+          messages,
+          todoSummary: input.todoSummary,
+          workersRunning: input.workersRunning,
+          outputMode: "json",
+        });
+        for (const candidate of directCandidates.slice(0, 8)) {
+          const outcome = yield* runDirectApiCandidate(candidate, jsonPrompt);
+          if (outcome._tag === "Success") return outcome.result;
+          lastError = outcome.detail;
+          if ("secretError" in outcome && outcome.secretError && !rotationEnabled) {
+            return yield* new ApiQuotaError({ message: lastError });
+          }
         }
       }
-    }
-    if (providerCandidates.length > 0) {
-      const markerPrompt = buildPrompt({
-        instructions,
-        messages,
-        todoSummary: input.todoSummary,
-        workersRunning: input.workersRunning,
-        outputMode: "text_marker",
-      });
-      const cwd = input.cwd?.trim() || process.cwd();
-      for (const candidate of providerCandidates.slice(0, 4)) {
-        const latestStatus = yield* apiQuota.getRotationStatus({
-          instanceId: candidate.instanceId,
-          model: candidate.selection.model,
-          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+      if (providerCandidates.length > 0) {
+        const markerPrompt = buildPrompt({
+          instructions,
+          messages,
+          todoSummary: input.todoSummary,
+          workersRunning: input.workersRunning,
+          outputMode: "text_marker",
         });
-        if (latestStatus.managed && latestStatus.exhausted) continue;
-        const outcome = yield* runProviderCandidate(candidate, cwd, markerPrompt);
-        if (outcome._tag === "Success") return outcome.result;
-        lastError = outcome.detail;
+        const cwd = threadContext.cwd;
+        for (const candidate of providerCandidates.slice(0, 4)) {
+          const latestStatus = yield* apiQuota.getRotationStatus({
+            instanceId: candidate.instanceId,
+            model: candidate.selection.model,
+            nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+          });
+          if (latestStatus.managed && latestStatus.exhausted) continue;
+          const outcome = yield* runProviderCandidate(candidate, cwd, markerPrompt);
+          if (outcome._tag === "Success") return outcome.result;
+          lastError = outcome.detail;
+        }
       }
-    }
 
-    return yield* new ApiQuotaError({ message: lastError });
+      return yield* new ApiQuotaError({ message: lastError });
+    });
+
+    return yield* runCandidates.pipe(
+      Effect.timeoutOrElse({
+        duration: SUGGEST_TIMEOUT,
+        orElse: () =>
+          Effect.fail(
+            new ApiQuotaError({ message: "Reply assistant timed out after 60 seconds." }),
+          ),
+      }),
+    );
   });
 
   return MainReplyAssistantService.of({ suggest });

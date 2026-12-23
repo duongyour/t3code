@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, type OrchestratorMcpCreateThreadsInput } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
 
@@ -25,6 +25,14 @@ const UNMATCHED_WAIT_CODES = {
   finished: "task_not_found_finished",
   never_listed: "task_not_found_never_listed",
 } as const;
+
+const createThreads = Effect.fn("OrchestratorToolkit.createThreads")(function* (
+  input: OrchestratorMcpCreateThreadsInput,
+) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+  return yield* service.createThreads(scope, input);
+});
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
@@ -176,12 +184,10 @@ const handlers = {
       return yield* service.requestSecret(scope, input);
     }),
   ),
-  create_threads: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.createThreads(scope, input);
-    }),
+  create_threads: McpToolAccess.either(
+    (input) => input.threads.some((thread) => thread.identity !== undefined),
+    McpToolAccess.writesEnvironment(createThreads),
+    McpToolAccess.actsAsCaller(createThreads),
   ),
   t3_thread_list: McpToolAccess.afterForwarding(
     McpToolAccess.readsHistory((input) =>
@@ -209,14 +215,39 @@ const handlers = {
         hidden ? { ...read, thread: withoutGroup(read.thread) } : read,
       ),
   ),
-  t3_thread_update: McpToolAccess.writesThreads(
-    (input) => [input.threadId],
-    (input) =>
+  t3_thread_update: McpToolAccess.either(
+    (input) => input.action === "set_identity" || input.action === "clear_identity",
+    McpToolAccess.writesEnvironment((input) =>
       Effect.gen(function* () {
+        if (
+          !input.threadId ||
+          (input.action !== "set_identity" && input.action !== "clear_identity") ||
+          (input.action === "set_identity" && !input.identity)
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Specify a thread and identity action.",
+          });
+        }
         const scope = yield* McpInvocationContext.McpInvocationContext;
-        const service = yield* ThreadMetadataMcpService.ThreadMetadataMcpService;
-        return yield* service.update(scope, input);
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.updateIdentity(scope, input.threadId, input.identity ?? null);
       }),
+    ),
+    McpToolAccess.writesThreads(
+      (input) => [input.threadId],
+      (input) =>
+        Effect.gen(function* () {
+          if (input.action !== "rename" && input.action !== "regenerate_title")
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Expected a title action.",
+            });
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const service = yield* ThreadMetadataMcpService.ThreadMetadataMcpService;
+          return yield* service.update(scope, { ...input, action: input.action });
+        }),
+    ),
   ),
   t3_thread_send: McpToolAccess.afterForwarding(
     McpToolAccess.writesThreads(

@@ -71,6 +71,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   type ContextMenuSource,
   type ScopedThreadRef,
   type ThreadGroup,
@@ -171,8 +172,13 @@ import { threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
+import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+import { resolveAssetUrl } from "../assets/assetUrls";
+import { sanitizeDownloadBaseName } from "../lib/downloadTextFile";
+import { assetEnvironment } from "../state/assets";
 import {
   readEnvironmentScope,
+  readPreparedConnection,
   useEnvironmentScope,
   useEnvironmentsWithScope,
 } from "../state/session";
@@ -1049,6 +1055,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     reportFailure: false,
   });
   const addProjectFolder = useAddProjectFolder();
+  const createAssetUrl = useAtomQueryRunner(assetEnvironment.createUrl, {
+    reportFailure: false,
+    refresh: true,
+  });
   const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
     onError: (error) => {
       toastManager.add(
@@ -3520,6 +3530,70 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           case "copy-thread-id":
             copyThreadIdToClipboard(thread.id, { threadId: thread.id });
             return;
+          case "export-md":
+          case "export-json": {
+            if (!readEnvironmentScope(threadRef.environmentId, AuthOrchestrationReadScope)) {
+              return;
+            }
+            const format = clicked.value === "export-md" ? ("md" as const) : ("json" as const);
+            const httpBaseUrl = readPreparedConnection(threadRef.environmentId)?.httpBaseUrl;
+            if (!httpBaseUrl) {
+              toastManager.add(
+                stackedThreadToast({
+                  type: "error",
+                  title: gt`Could not download thread`,
+                  description: gt`Reconnect to the environment and try again.`,
+                }),
+              );
+              return;
+            }
+            const result = await createAssetUrl({
+              environmentId: threadRef.environmentId,
+              input: {
+                resource: {
+                  _tag: "thread-export" as const,
+                  threadId: thread.id,
+                  format,
+                },
+              },
+            });
+            if (result._tag === "Failure") {
+              if (!isAtomCommandInterrupted(result)) {
+                const error = squashAtomCommandFailure(result);
+                toastManager.add(
+                  stackedThreadToast({
+                    type: "error",
+                    title: gt`Could not download thread`,
+                    description:
+                      error instanceof Error && error.message
+                        ? error.message
+                        : gt`Please try again.`,
+                  }),
+                );
+              }
+              return;
+            }
+            const url = resolveAssetUrl(httpBaseUrl, result.value.relativeUrl);
+            if (!url) {
+              toastManager.add(
+                stackedThreadToast({
+                  type: "error",
+                  title: gt`Could not download thread`,
+                  description: gt`Please try again.`,
+                }),
+              );
+              return;
+            }
+            const fileName = `${sanitizeDownloadBaseName(thread.title, thread.id)}.${format}`;
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = fileName;
+            link.rel = "noreferrer";
+            document.body.append(link);
+            link.click();
+            link.remove();
+            return;
+          }
           case "archive": {
             if (confirmThreadArchive) {
               const confirmed = await settlePromise(() =>

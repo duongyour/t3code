@@ -2,6 +2,8 @@ import * as Schema from "effect/Schema";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 
+const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+
 export const ApiQuotaTier = Schema.Literals(["free", "paid"]);
 export type ApiQuotaTier = typeof ApiQuotaTier.Type;
 
@@ -24,12 +26,12 @@ export const ApiQuotaLimitRule = Schema.Struct({
   displayName: TrimmedNonEmptyString,
   category: ApiQuotaCategory,
   /** null means unlimited (∞) or not applicable (shown as "-"). */
-  rpmLimit: Schema.NullOr(Schema.Number),
-  tpmLimit: Schema.NullOr(Schema.Number),
-  rpdLimit: Schema.NullOr(Schema.Number),
+  rpmLimit: Schema.NullOr(NonNegativeFinite),
+  tpmLimit: Schema.NullOr(NonNegativeFinite),
+  rpdLimit: Schema.NullOr(NonNegativeFinite),
   isToolLimit: Schema.Boolean,
-  inputPricePerMillionUsd: Schema.NullOr(Schema.Number),
-  outputPricePerMillionUsd: Schema.NullOr(Schema.Number),
+  inputPricePerMillionUsd: Schema.NullOr(NonNegativeFinite),
+  outputPricePerMillionUsd: Schema.NullOr(NonNegativeFinite),
   sortOrder: Schema.Int,
 });
 export type ApiQuotaLimitRule = typeof ApiQuotaLimitRule.Type;
@@ -40,13 +42,13 @@ export const ApiQuotaUsageRow = Schema.Struct({
   provider: Schema.optional(TrimmedNonEmptyString),
   modelKey: TrimmedNonEmptyString,
   dayBucket: TrimmedNonEmptyString,
-  requestsToday: Schema.Number,
-  inputTokensToday: Schema.Number,
-  outputTokensToday: Schema.Number,
-  tokensToday: Schema.Number,
-  rpmUsed: Schema.Number,
-  tpmUsed: Schema.Number,
-  cooldownUntilMs: Schema.NullOr(Schema.Number),
+  requestsToday: NonNegativeFinite,
+  inputTokensToday: NonNegativeFinite,
+  outputTokensToday: NonNegativeFinite,
+  tokensToday: NonNegativeFinite,
+  rpmUsed: NonNegativeFinite,
+  tpmUsed: NonNegativeFinite,
+  cooldownUntilMs: Schema.NullOr(NonNegativeFinite),
 });
 export type ApiQuotaUsageRow = typeof ApiQuotaUsageRow.Type;
 
@@ -92,8 +94,8 @@ export const ApiQuotaUpdateUsageInput = Schema.Union([
     tier: Schema.optional(ApiQuotaTier),
     provider: Schema.optional(TrimmedNonEmptyString),
     modelKey: TrimmedNonEmptyString,
-    requestsToday: Schema.optional(Schema.Number),
-    tokensToday: Schema.optional(Schema.Number),
+    requestsToday: Schema.optional(NonNegativeFinite),
+    tokensToday: Schema.optional(NonNegativeFinite),
   }),
   Schema.Struct({
     action: Schema.Literal("reset"),

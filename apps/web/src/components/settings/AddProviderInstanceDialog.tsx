@@ -60,12 +60,26 @@ import { AddProviderInstanceWizardSteps } from "./AddProviderInstanceWizardSteps
 import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearchStep";
 import { ProviderWizardAuthenticationStep } from "./ProviderWizardAuthenticationStep";
 import { resolveOfficialAcpRegistryIconUrl } from "./AcpRegistryIcon";
-import { AddManagedCodexAccountDialog } from "./CodexSetupSection";
 import { MultipleAccountsNote } from "./MultipleAccountsNote";
 import { ProviderEnvironmentSection } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 
 const INSTANCE_ID_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
+function nextAccountInstanceId(driver: string, existingIds: ReadonlySet<string>): string {
+  const prefix = `${driver}_`;
+  let highest = existingIds.has(driver) ? 1 : 0;
+  for (const id of existingIds) {
+    if (!id.startsWith(prefix)) continue;
+    const suffix = id.slice(prefix.length);
+    if (!/^[1-9][0-9]*$/.test(suffix)) continue;
+    const number = Number(suffix);
+    if (Number.isSafeInteger(number) && number < Number.MAX_SAFE_INTEGER) {
+      highest = Math.max(highest, number);
+    }
+  }
+  return highest === 0 ? driver : `${prefix}${highest + 1}`;
+}
+
 const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
 const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const DEFAULT_DRIVER_OPTION = providerClients.definitions[0]!;
@@ -87,8 +101,19 @@ function validateInstanceId(
       msg("Instance ID must start with a letter and use only letters, digits, '-', or '_'."),
     );
   }
-  if (existing.has(id)) return resolve(msg`An instance named '${{ id }}' already exists.`);
+  const existingLower = new Set(Array.from(existing, (entry) => entry.toLowerCase()));
+  if (existingLower.has(id.toLowerCase())) {
+    return resolve(msg`An instance named '${{ id }}' already exists.`);
+  }
   return null;
+}
+
+function normalizeCodexHomeForCompare(value: string): string {
+  return value
+    .trim()
+    .replace(/[\\/]+$/, "")
+    .replace(/\\/g, "/")
+    .toLowerCase();
 }
 
 function ProviderOptionGrid({
@@ -173,7 +198,7 @@ export function AddProviderInstanceDialog({
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
 
   const [wizardStep, setWizardStep] = useState(0);
-  const [addingChatGptAccount, setAddingChatGptAccount] = useState(false);
+  const [manualCodex, setManualCodex] = useState(false);
   // Drivers the administrator's policy leaves out are not offered at all.
   const managedPolicy = useManagedPolicy(environmentId);
   const featuredDriverOptions = FEATURED_DRIVER_OPTIONS.filter((option) =>
@@ -213,10 +238,7 @@ export function AddProviderInstanceDialog({
   const driverOption = providerClients.get(driver) ?? DEFAULT_DRIVER_OPTION;
   const isAcpRegistry = driver === ACP_REGISTRY_DRIVER_KIND;
   const showRegistrySearch =
-    !createdInstanceId &&
-    !addingChatGptAccount &&
-    wizardStep === 0 &&
-    !(isAcpRegistry && isManualAcpConfiguration);
+    !createdInstanceId && wizardStep === 0 && !(isAcpRegistry && isManualAcpConfiguration);
   // Searches while Show more is closed, so the fold opens on results.
   const registry = useAcpRegistrySearch(environmentId, showRegistrySearch);
   const isPreparingRegistryAgent = registry.preparingId !== null;
@@ -228,15 +250,17 @@ export function AddProviderInstanceDialog({
   const { label, accentColor, instanceIdOverride } = identityByDriver[driver] ?? defaultIdentity;
   const instanceId =
     instanceIdOverride ??
-    deriveAvailableInstanceId(
-      (candidateLabel) => {
-        const fallback = isAcpRegistry ? `${driver}_custom` : driver;
-        if (candidateLabel === driverOption.label) return fallback;
-        return deriveInstanceId(driver, candidateLabel) || fallback;
-      },
-      label,
-      existingIds,
-    );
+    (driver === "codex" || driver === "antigravity"
+      ? nextAccountInstanceId(driver, existingIds)
+      : deriveAvailableInstanceId(
+          (candidateLabel) => {
+            const fallback = isAcpRegistry ? `${driver}_custom` : driver;
+            if (candidateLabel === driverOption.label) return fallback;
+            return deriveInstanceId(driver, candidateLabel) || fallback;
+          },
+          label,
+          existingIds,
+        ));
   const driverSettingsFields = deriveProviderSettingsFields(driverOption, undefined, m);
   const instanceIdError = validateInstanceId(instanceId, existingIds, m);
   const showInstanceIdError = hasAttemptedSubmit && instanceIdError !== null;
@@ -382,9 +406,44 @@ export function AddProviderInstanceDialog({
 
   // A policy that owns this driver's launch settings also rules out ChatGPT's own runtime.
   const driverLocks = managedInstanceLocks(managedPolicy, driver, m);
+  const useManagedCodex =
+    offerChatGptAccount &&
+    driver === "codex" &&
+    !manualCodex &&
+    !driverLocks?.configKeys.has("setupMode");
+  const configuredCodexHomes = new Set([
+    normalizeCodexHomeForCompare("~/.codex"),
+    normalizeCodexHomeForCompare("$HOME/.codex"),
+  ]);
+  for (const [id, instance] of Object.entries(settings.providerInstances ?? {})) {
+    if (instance.driver !== "codex") continue;
+    const rawConfig = instance.config;
+    const rawHome =
+      rawConfig !== undefined &&
+      rawConfig !== null &&
+      typeof rawConfig === "object" &&
+      "homePath" in rawConfig &&
+      typeof rawConfig.homePath === "string"
+        ? rawConfig.homePath.trim()
+        : "";
+    if (rawHome.length > 0) {
+      configuredCodexHomes.add(normalizeCodexHomeForCompare(rawHome));
+    } else if (id === "codex") {
+      configuredCodexHomes.add(normalizeCodexHomeForCompare("~/.codex"));
+    }
+  }
+  const manualHomePath =
+    typeof configDraft.homePath === "string" ? configDraft.homePath.trim() : "";
+  const manualShadowHomePath =
+    typeof configDraft.shadowHomePath === "string" ? configDraft.shadowHomePath.trim() : "";
+  const codexSharedHomeWarning =
+    driver === "codex" &&
+    !useManagedCodex &&
+    manualHomePath.length > 0 &&
+    manualShadowHomePath.length === 0 &&
+    configuredCodexHomes.has(normalizeCodexHomeForCompare(manualHomePath));
 
-  // `signIn` moves on to the new instance's sign-in instead of closing, as Sign in to Codex does.
-  const handleSave = async ({ signIn = false } = {}) => {
+  const handleSave = async () => {
     if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
     if (isSaving || createdInstanceId) return;
     setHasAttemptedSubmit(true);
@@ -392,7 +451,9 @@ export function AddProviderInstanceDialog({
 
     const config =
       driver === "codex"
-        ? { ...configByDriver[driver], setupMode: "existing" }
+        ? useManagedCodex
+          ? { setupMode: "managed" }
+          : { ...configByDriver[driver], setupMode: "existing" }
         : (configByDriver[driver] ?? {});
     const hasConfig = Object.keys(config).length > 0;
     const normalizedAccentColor = normalizeProviderAccentColor(accentColor);
@@ -426,7 +487,7 @@ export function AddProviderInstanceDialog({
       return;
     }
     onCreated?.(brandedId, driver);
-    if (signIn || (isAcpRegistry && !isLocalAcp)) {
+    if (isAcpRegistry && !isLocalAcp) {
       setCreatedInstanceId(brandedId);
       setIsSaving(false);
       setWizardStep(2);
@@ -446,16 +507,6 @@ export function AddProviderInstanceDialog({
     if (isAcpRegistry) void handleSave();
     else navigateToStep(wizardStep + 1);
   };
-
-  if (addingChatGptAccount) {
-    return (
-      <AddManagedCodexAccountDialog
-        environmentId={environmentId}
-        onClose={() => onOpenChange(false)}
-        onAccountCreated={(instanceId) => onCreated?.(instanceId, ProviderDriverKind.make("codex"))}
-      />
-    );
-  }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -512,18 +563,6 @@ export function AddProviderInstanceDialog({
                   aria-labelledby="add-instance-driver-label"
                 />
                 <MultipleAccountsNote environmentId={environmentId} driver={driver} />
-                {offerChatGptAccount &&
-                driver === "codex" &&
-                !driverLocks?.configKeys.has("setupMode") ? (
-                  <Button
-                    variant="ghost-muted"
-                    size="xs"
-                    className="w-fit"
-                    onClick={() => setAddingChatGptAccount(true)}
-                  >
-                    <T>Connect a ChatGPT account instead</T>
-                  </Button>
-                ) : null}
               </div>
 
               {wizardStep === 0 && (moreDriverOptions.length > 0 || acpRegistryAllowed) ? (
@@ -748,7 +787,7 @@ export function AddProviderInstanceDialog({
                 />
               </SettingsGroup>
 
-              {!isAcpRegistry && driverSettingsFields.length > 0 ? (
+              {!isAcpRegistry && !useManagedCodex && driverSettingsFields.length > 0 ? (
                 <SettingsGroup variant="plain" className={cn(wizardStep !== 2 && "hidden")}>
                   <ProviderSettingsForm
                     definition={driverOption}
@@ -761,11 +800,26 @@ export function AddProviderInstanceDialog({
                     }
                     environmentId={environmentId}
                   />
+                  {codexSharedHomeWarning ? (
+                    <p role="alert" className="mt-2 text-xs text-warning">
+                      <T>
+                        This home path matches the default or another Codex instance without a
+                        separate shadow home path. Saving it uses direct mode and can overwrite the
+                        other account&apos;s auth tokens.
+                      </T>
+                    </p>
+                  ) : null}
                 </SettingsGroup>
               ) : !isAcpRegistry && wizardStep === 2 ? (
                 <div className="grid gap-2">
                   <p className="text-sm text-muted-foreground">
-                    <T>This driver has no required configuration. You can add the instance now.</T>
+                    {useManagedCodex ? (
+                      <T>Sign in from provider settings after creating the instance.</T>
+                    ) : (
+                      <T>
+                        This driver has no required configuration. You can add the instance now.
+                      </T>
+                    )}
                   </p>
                 </div>
               ) : null}
@@ -786,24 +840,26 @@ export function AddProviderInstanceDialog({
               >
                 {wizardStep === 0 ? gt`Cancel` : gt`Back`}
               </Button>
-              {wizardStep === 0 && driver === "codex" ? (
-                <>
-                  <Button variant="outline" size="sm" onClick={() => navigateToStep(1)}>
-                    <T>Configure manually</T>
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={isSaving || !canManageProviders || instanceIdError !== null}
-                    onClick={() => void handleSave({ signIn: true })}
-                  >
-                    {isSaving ? gt`Adding...` : gt`Sign in to Codex`}
-                  </Button>
-                </>
-              ) : wizardStep < (isAcpRegistry ? 1 : 2) ? (
+              {wizardStep === 0 && driver === "codex" && offerChatGptAccount ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setManualCodex(true);
+                    navigateToStep(1);
+                  }}
+                >
+                  <T>Configure manually</T>
+                </Button>
+              ) : null}
+              {wizardStep < (isAcpRegistry ? 1 : 2) ? (
                 <Button
                   size="sm"
                   disabled={isPreparingRegistryAgent}
-                  onClick={() => navigateToStep(wizardStep + 1)}
+                  onClick={() => {
+                    if (wizardStep === 0 && driver === "codex") setManualCodex(false);
+                    navigateToStep(wizardStep + 1);
+                  }}
                 >
                   <T>Next</T>
                 </Button>
@@ -817,7 +873,9 @@ export function AddProviderInstanceDialog({
                     ? gt`Adding...`
                     : isAcpRegistry && !isLocalAcp
                       ? gt`Continue to sign-in`
-                      : gt`Add instance`}
+                      : useManagedCodex
+                        ? gt`Create provider`
+                        : gt`Add instance`}
                 </Button>
               )}
             </WizardFooter>

@@ -432,7 +432,8 @@ function ManagedCodexSetup({
   const setup = async (methodId = "chatgpt") => {
     if (unavailable || busy) return;
     const signal = beginOperation();
-    if (installed && !updateAvailable) {
+    // Signing in only needs the installed runtime. Updates have their own action.
+    if (installed) {
       await signIn(methodId, signal);
       return;
     }

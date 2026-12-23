@@ -1,3 +1,10 @@
+import * as SqlClient from "effect/sql/SqlClient";
+import {
+  registerCompletionNotify,
+  markTargetCompleted,
+  markBatchDelivered,
+  unregisterCompletionNotify,
+} from "../orchestration-v2/ThreadCompletionNotifier.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -27,6 +34,7 @@ import {
   type ScheduledTask,
   type ScheduledTaskUpsertInput,
   ScheduledTaskId,
+  ServerSettingsError,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -43,6 +51,7 @@ import {
 } from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -104,6 +113,103 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
 
 const EPOCH = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+
+it("promotes only a smart report at the front of a released queue", () => {
+  const report = {
+    status: "queued" as const,
+    ordinal: 1,
+    queuePosition: 2,
+    userMessageId: MessageId.make("notify-done:smart:a"),
+  };
+  const user = { ...report, ordinal: 2, queuePosition: 1, userMessageId: MessageId.make("user") };
+  assert.equal(OrchestratorMcpService.smartReportHead([report]), report);
+  assert.isUndefined(OrchestratorMcpService.smartReportHead([report, user]));
+  assert.isUndefined(OrchestratorMcpService.smartReportHead([{ ...report, queueHeld: true }]));
+  assert.isUndefined(
+    OrchestratorMcpService.smartReportHead([
+      { ...report, userMessageId: MessageId.make("notify-done:group:smart:1") },
+    ]),
+  );
+});
+
+it("handles urgent cooldown bypass, expired snooze, sliding batch cap, and smart notifyGroup", () => {
+  // Urgent bypasses the 30s non-urgent cooldown.
+  assert.deepEqual(
+    OrchestratorMcpService.computeReportPromotionDue({
+      nowMs: 10_000,
+      urgent: true,
+      pending: { firstAt: 9_000, due: 40_000 },
+      cooldownUntil: 40_000,
+    }),
+    { firstAt: 9_000, due: 10_000, replace: true },
+  );
+
+  // Sliding debounce extends by 5s per non-urgent report, capped at 15s from firstAt.
+  const first = OrchestratorMcpService.computeReportPromotionDue({
+    nowMs: 1_000,
+    urgent: false,
+    pending: undefined,
+    cooldownUntil: 0,
+  });
+  assert.deepEqual(first, { firstAt: 1_000, due: 6_000, replace: true });
+  const second = OrchestratorMcpService.computeReportPromotionDue({
+    nowMs: 5_000,
+    urgent: false,
+    pending: first,
+    cooldownUntil: 0,
+  });
+  assert.deepEqual(second, { firstAt: 1_000, due: 10_000, replace: true });
+  const capped = OrchestratorMcpService.computeReportPromotionDue({
+    nowMs: 14_000,
+    urgent: false,
+    pending: second,
+    cooldownUntil: 0,
+  });
+  assert.deepEqual(capped, { firstAt: 1_000, due: 16_000, replace: true });
+  const afterCap = OrchestratorMcpService.computeReportPromotionDue({
+    nowMs: 15_500,
+    urgent: false,
+    pending: capped,
+    cooldownUntil: 0,
+  });
+  assert.deepEqual(afterCap, { firstAt: 1_000, due: 16_000, replace: false });
+
+  // Expired snoozedUntil does not block smart promotion; future snoozedUntil does.
+  const nowMs = DateTime.toEpochMillis(DateTime.makeUnsafe("2026-06-01T12:00:00.000Z"));
+  assert.isFalse(
+    OrchestratorMcpService.isThreadSnoozed(DateTime.makeUnsafe("2026-06-01T11:59:59.000Z"), nowMs),
+  );
+  assert.isTrue(
+    OrchestratorMcpService.isThreadSnoozed(DateTime.makeUnsafe("2026-06-01T12:00:01.000Z"), nowMs),
+  );
+  assert.isFalse(OrchestratorMcpService.isThreadSnoozed(null, nowMs));
+
+  // MAIN keeps smart mode when passing a named notifyGroup; "immediate" disables smart.
+  const senderThreadId = ThreadId.make("main-1");
+  const targetRunId = RunId.make("run-1");
+  assert.deepEqual(
+    OrchestratorMcpService.resolveCompletionBatchKey({
+      senderThreadId,
+      senderTurnKey: "turn-1",
+      targetRunId,
+      configuredMode: undefined,
+      senderRole: "MAIN",
+      notifyGroup: "wave-1",
+    }),
+    { smart: true, batchKey: "smart:main-1:turn-1:group:wave-1" },
+  );
+  assert.deepEqual(
+    OrchestratorMcpService.resolveCompletionBatchKey({
+      senderThreadId,
+      senderTurnKey: "turn-1",
+      targetRunId,
+      configuredMode: undefined,
+      senderRole: "MAIN",
+      notifyGroup: "immediate",
+    }),
+    { smart: false, batchKey: "main-1:turn-1:immediate:run-1" },
+  );
+});
 
 it.effect("recovers completion delivery after rejection, lost acknowledgement and restart", () =>
   Effect.gen(function* () {
@@ -553,6 +659,9 @@ const layerOrchestratorMcp = (
 };
 
 const layerIsolatedMcpEnvironment = (options: {
+  readonly wrapSettings?: (
+    settings: ServerSettings.ServerSettingsService["Service"],
+  ) => ServerSettings.ServerSettingsService["Service"];
   readonly name: string;
   readonly runtimePolicyOverride?: { readonly cwd?: string };
   readonly settings?: TestServerSettingsInput;
@@ -570,7 +679,13 @@ const layerIsolatedMcpEnvironment = (options: {
     prefix: `t3-${options.name}-`,
   }).pipe(Layer.provide(NodeServices.layer));
   const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
-  const layerSettings = ServerSettings.layerTest(options.settings ?? {});
+  const baseSettings = ServerSettings.layerTest(options.settings ?? {});
+  const layerSettings = options.wrapSettings
+    ? Layer.effect(
+        ServerSettings.ServerSettingsService,
+        Effect.map(ServerSettings.ServerSettingsService, options.wrapSettings),
+      ).pipe(Layer.provide(baseSettings))
+    : baseSettings;
   const layerAdapters = ProviderAdapterRegistry.layerFromAdapters(options.adapters);
   const layerStores = Layer.mergeAll(
     EventStore.layer,
@@ -3088,6 +3203,192 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             }),
           ),
         );
+      }),
+  );
+
+  it.effect(
+    "assigns a worker before dispatch, guards retirement and never overwrites a manual identity on replay",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("identity-worker");
+        const driver = ProviderDriverKind.make("codex");
+        const env = layerIsolatedMcpEnvironment({
+          name: "identity-worker",
+          runtimePolicyOverride: { cwd },
+          providers: [providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" })],
+          adapters: [makeStubAdapter(codexInstanceId, driver)],
+          wrapSettings: (settings) => ({
+            ...settings,
+            updateSettings: (patch, guard) =>
+              Object.values(patch.threadIdentityByThread ?? {}).some((v) => v?.tag === "fail-write")
+                ? Effect.fail(
+                    new ServerSettingsError({ settingsPath: "test", operation: "write-file" }),
+                  )
+                : settings.updateSettings(patch, guard),
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("identity-main"),
+            threadId: parentThreadId,
+            projectId,
+            title: "MAIN",
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("identity-start"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("identity-main-msg"),
+            text: "Start",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          const identity = { role: "Worker", tag: "W-1" };
+          const request = {
+            clientRequestId: "worker-identity",
+            threads: [{ identity, title: "First" }],
+          };
+          assert.equal(
+            (yield* service.createThreads(scope, request).pipe(Effect.flip)).code,
+            "capability_denied",
+          );
+          yield* settings.updateSettings({
+            threadIdentityByThread: { [parentThreadId]: { role: "MAIN" } },
+          });
+          assert.equal(
+            (yield* service
+              .createThreads(scope, {
+                threads: [{ identity, target: { environmentId: EnvironmentId.make("other") } }],
+              })
+              .pipe(Effect.flip)).code,
+            "invalid_request",
+          );
+          const worker = (yield* service.createThreads(scope, request)).threads[0]!;
+          assert.deepEqual(worker.identity, identity);
+          const id = worker.threadId;
+          assert.equal(
+            (yield* service.updateIdentity(scope, parentThreadId, null).pipe(Effect.flip)).code,
+            "invalid_request",
+          );
+          assert.equal(
+            (yield* service.updateIdentity(scope, id, { role: "MAIN" }).pipe(Effect.flip)).code,
+            "invalid_request",
+          );
+          assert.equal(
+            (yield* service
+              .createThreads(scope, { threads: [{ identity: { role: "Audit", tag: "w 1" } }] })
+              .pipe(Effect.flip)).code,
+            "invalid_request",
+          );
+          yield* settings.updateSettings({
+            disableSubagentsByThread: { [id]: true },
+            notifySenderOnDoneByThread: { [id]: true },
+            accountRotationByThread: { [id]: { enabled: true, groupId: "GPT" } },
+          });
+          yield* service.updateIdentity(scope, id, { ...identity, role: "Review" });
+          const retry = (yield* service.createThreads(scope, request)).threads[0]!;
+          assert.equal(retry.threadId, id);
+          assert.equal(retry.identity?.role, "Review");
+          assert.isDefined(retry.identityWarning);
+          const batch = {
+            batchKey: "pending-identity",
+            senderThreadId: parentThreadId,
+            senderProjectId: projectId,
+            targetThreadId: id,
+            targetTitle: "First",
+          };
+          registerCompletionNotify(batch);
+          try {
+            assert.equal(
+              (yield* service.updateIdentity(scope, id, null).pipe(Effect.flip)).code,
+              "invalid_request",
+            );
+            const ready = markTargetCompleted({ targetThreadId: id, finalMessage: "Prepared" });
+            assert.isNotNull(ready);
+            try {
+              assert.equal(
+                (yield* service.updateIdentity(scope, id, null).pipe(Effect.flip)).code,
+                "invalid_request",
+              );
+            } finally {
+              markBatchDelivered(ready!.batchId);
+            }
+          } finally {
+            unregisterCompletionNotify(batch);
+          }
+          const sql = yield* SqlClient.SqlClient;
+          const freshNowMs = yield* Clock.currentTimeMillis;
+          yield* sql`INSERT INTO thread_completion_batches(batch_id,batch_key,sender_thread_id,sender_project_id,created_at_ms,updated_at_ms,entries_json)
+      VALUES ('stored','stored',${parentThreadId},${projectId},${freshNowMs},${freshNowMs},json_array(json_object('targetThreadId',${id})))`;
+          assert.equal(
+            (yield* service.updateIdentity(scope, id, null).pipe(Effect.flip)).code,
+            "invalid_request",
+          );
+          yield* sql`DELETE FROM thread_completion_batches WHERE batch_id='stored'`;
+          yield* service.updateIdentity(scope, id, null);
+          const saved = yield* settings.getSettings;
+          assert.isFalse(Object.hasOwn(saved.threadIdentityByThread, id));
+          assert.isTrue(saved.disableSubagentsByThread[id]);
+          assert.isTrue(saved.notifySenderOnDoneByThread[id]);
+          assert.equal(saved.accountRotationByThread[id]?.groupId, "GPT");
+          assert.isDefined(
+            (yield* service.createThreads(scope, request)).threads[0]!.identityWarning,
+          );
+          const writeFailed = (yield* service.createThreads(scope, {
+            threads: [
+              {
+                title: "Blocked",
+                identity: { role: "Worker", tag: "fail-write" },
+                prompt: "Do not run",
+              },
+            ],
+          })).threads[0]!;
+          assert.isDefined(writeFailed.identityWarning);
+          assert.equal(writeFailed.status, "idle");
+          assert.lengthOf(
+            (yield* orchestrator.getThreadProjection(writeFailed.threadId)).messages,
+            0,
+          );
+          const competing = yield* Effect.forEach(
+            [id, writeFailed.threadId],
+            (threadId) =>
+              service
+                .updateIdentity(scope, threadId, { role: "Worker", tag: "contested" })
+                .pipe(Effect.result),
+            { concurrency: 2 },
+          );
+          assert.equal(competing.filter(Result.isSuccess).length, 1);
+          assert.equal(competing.filter(Result.isFailure).length, 1);
+
+          const started = {
+            clientRequestId: "started-worker",
+            threads: [{ identity, title: "Replacement", prompt: "Proceed" }],
+          };
+          const replacement = (yield* service.createThreads(scope, started)).threads[0]!;
+          assert.isNotNull(replacement.runId);
+          assert.equal(
+            (yield* service.createThreads(scope, started)).threads[0]!.runId,
+            replacement.runId,
+          );
+          assert.equal(
+            (yield* service.updateIdentity(scope, replacement.threadId, null).pipe(Effect.flip))
+              .code,
+            "invalid_request",
+          );
+        }).pipe(Effect.provide(env));
       }),
   );
 

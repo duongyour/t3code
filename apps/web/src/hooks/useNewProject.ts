@@ -76,7 +76,10 @@ export function useNewProject() {
       readonly name: string;
       readonly publishTo: NewProjectPublishTarget | null;
     },
-    openProject: (projectRef: ScopedProjectRef, project: EnvironmentProject) => Promise<void>,
+    openProject: (
+      projectRef: ScopedProjectRef,
+      project: EnvironmentProject | null,
+    ) => Promise<void>,
   ): Promise<boolean> => {
     const result = await createNew({
       environmentId: input.environmentId,
@@ -135,7 +138,6 @@ export function useNewProject() {
       );
       return null;
     });
-    if (project === null) return true;
     await openProject(projectRef, project).catch((error: unknown) => {
       toastManager.add(
         stackedThreadToast({

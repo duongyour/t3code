@@ -282,7 +282,7 @@ export const CodexDriver: ProviderDriver<
     };
     const homeLayout = yield* resolveCodexHomeLayout(config, layoutOptions);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
-    const continuationIdentity = codexContinuationIdentity(homeLayout);
+    const continuationIdentity = codexContinuationIdentity(homeLayout, "existing");
     const stampInstance = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,

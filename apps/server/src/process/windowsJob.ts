@@ -11,6 +11,11 @@ const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const TH32CS_SNAPPROCESS = 0x2;
 // PROCESSENTRY32W on 64-bit Windows: th32ProcessID at 8, th32ParentProcessID at 32.
 const PROCESS_ENTRY_SIZE = 568;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+// JOBOBJECT_EXTENDED_LIMIT_INFORMATION: LimitFlags is UINT32 LE at offset 16.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Synchronous FFI struct size depends on host pointer width.
+const EXTENDED_LIMIT_INFO_SIZE = process.arch === "ia32" ? 112 : 144;
 
 let ffi: typeof import("ffi-rs") | undefined;
 
@@ -95,6 +100,21 @@ const parentByPid = () => {
 const assign = (job: bigint, process: bigint) =>
   call("AssignProcessToJobObject", [job, process], false) !== 0;
 
+const enableKillOnJobClose = (job: bigint) => {
+  const { DataType, load } = loadFfi();
+  const info = Buffer.alloc(EXTENDED_LIMIT_INFO_SIZE);
+  info.writeUInt32LE(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 16);
+  return (
+    load({
+      library: KERNEL32,
+      funcName: "SetInformationJobObject",
+      retType: DataType.I32,
+      paramsType: [DataType.BigInt, DataType.U32, DataType.U8Array, DataType.U32],
+      paramsValue: [job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, info, info.length],
+    }) !== 0
+  );
+};
+
 // JobObjectBasicProcessIdList has two DWORD counts followed by pointer-sized process IDs.
 const jobPids = (job: bigint) => {
   const { DataType, load } = loadFfi();
@@ -162,6 +182,10 @@ export function windowsKillJob(pid: number): WindowsKillJob | undefined {
   try {
     const job = call("CreateJobObjectW", [0n, 0n], true) as bigint;
     if (job === 0n) return undefined;
+    if (!enableKillOnJobClose(job)) {
+      call("CloseHandle", [job], false);
+      return undefined;
+    }
     const target = openProcess(pid);
     const assigned = target !== 0n && assign(job, target);
     const created = assigned ? creationTime(target) : undefined;

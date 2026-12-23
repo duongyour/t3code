@@ -38,7 +38,8 @@ import {
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
-  ThreadMetadataMcpUpdateInput,
+  ThreadMcpUpdateInput,
+  ThreadIdentityMcpUpdateResult,
   ThreadMetadataMcpUpdateResult,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
@@ -72,6 +73,7 @@ const linkingDependencies = [
 /** A send there may record a follow-up to a remote task. */
 const sendDependencies = [...dependencies, RemoteDelegation.RemoteDelegation];
 const threadMetadataDependencies = [
+  OrchestratorMcpService.OrchestratorMcpService,
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
   ThreadMetadataMcpService.ThreadMetadataMcpService,
@@ -230,7 +232,7 @@ const RequestSecretTool = Tool.make("request_secret", {
 
 const CreateThreadsTool = Tool.make("create_threads", {
   description:
-    "Create new top-level threads in this checkout. Not delegation. One thread or its own worktree: `t3_thread_launch`. Project, branch, and worktree inherit.",
+    "Create local top-level threads in this checkout. Project, branch and worktree inherit. MAIN can assign identity {role, tag?} before the prompt. Check identityWarning. For remote work use t3_thread_launch.",
   parameters: OrchestratorMcpCreateThreadsInput,
   success: OrchestratorMcpCreateThreadsResult,
   failure: OrchestratorMcpFailure,
@@ -244,7 +246,7 @@ const CreateThreadsTool = Tool.make("create_threads", {
 
 const ThreadListTool = Tool.make("t3_thread_list", {
   description:
-    "List threads newest first, in one project or with `allProjects`. Page with `cursor`.",
+    "List threads newest first, in one project or with `allProjects`. Page with `cursor`. Includes `identity`, `contextUsage` (measured occupancy when available), `pendingBackgroundTasks`, and `blockedOnThreadWait`.",
   parameters: OrchestratorMcpThreadListInput,
   success: OrchestratorMcpThreadListResult,
   failure: OrchestratorMcpFailure,
@@ -258,7 +260,7 @@ const ThreadListTool = Tool.make("t3_thread_list", {
 
 const ThreadReadTool = Tool.make("t3_thread_read", {
   description:
-    "Read any thread by id. View `messages` (default) or `activity` (all items). Newest first; older: `beforePosition=earlierPosition`; from the start: `afterPosition=-1`, then `nextPosition`. Cut-off text: `itemId`, `textOffset=nextTextOffset`. Reading a child's final result marks it delivered. In your reply, name it as its `link` verbatim.",
+    "Read any thread by id. View `messages` (default) or `activity` (all items). Newest first; older: `beforePosition=earlierPosition`; from the start: `afterPosition=-1`, then `nextPosition`. Cut-off text: `itemId`, `textOffset=nextTextOffset`. A link `t3-thread://v2/<envId>/<threadId>?item=<itemId>` maps to `environmentId`, `threadId`, and `itemId`. Reading a child's final result marks it delivered. In your reply, name it as its `link` verbatim.",
   parameters: OrchestratorMcpThreadReadInput,
   success: OrchestratorMcpThreadReadResult,
   failure: OrchestratorMcpFailure,
@@ -273,13 +275,13 @@ const ThreadReadTool = Tool.make("t3_thread_read", {
 
 const ThreadUpdateTool = Tool.make("t3_thread_update", {
   description:
-    "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here.",
+    "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread when renaming. MAIN may set_identity with identity {role, tag?} or clear_identity on an idle local worker by explicit threadId.",
   // Keeps the input's action/field check, which rebuilding the struct would drop.
-  parameters: ThreadMetadataMcpUpdateInput.mapFields(
+  parameters: ThreadMcpUpdateInput.mapFields(
     Struct.assign({ environmentId: OrchestratorMcpEnvironmentTarget }),
     { unsafePreserveChecks: true },
   ),
-  success: ThreadMetadataMcpUpdateResult,
+  success: Schema.Union([ThreadMetadataMcpUpdateResult, ThreadIdentityMcpUpdateResult]),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: threadMetadataDependencies,
@@ -290,7 +292,7 @@ const ThreadUpdateTool = Tool.make("t3_thread_update", {
 
 const ThreadSendTool = Tool.make("t3_thread_send", {
   description:
-    "Message a thread whose modes are within yours; if `readOnly`, message its parent. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: read between tool calls. `restart`: interrupt, restart. A send to a finished child thread starts a new task; returns its `taskId`. In your reply, name it as its `link` verbatim. When the user mentions an existing thread to assign work to it, call this tool instead of spawning a new subagent.",
+    "Message a thread whose modes are within yours; if `readOnly`, message its parent. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: read between tool calls. `restart`: interrupt, restart. Supports `notifyOnDone`, `notifyGroup` (`\"immediate\"` or a batch name; MAIN defaults to `smart`), and `rotationGroupId`. A send to a finished child thread starts a new task; returns its `taskId`. In your reply, name it as its `link` verbatim. When the user mentions an existing thread to assign work to it, call this tool instead of spawning a new subagent.",
   parameters: OrchestratorMcpThreadSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,

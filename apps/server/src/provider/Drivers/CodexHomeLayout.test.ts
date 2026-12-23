@@ -11,6 +11,7 @@ import { PORTABLE_DIR_ENV, PORTABLE_PROVIDER_HOME_ENV } from "@t3tools/shared/po
 import {
   CodexShadowHomeEntryConflictError,
   CodexShadowHomePathConflictError,
+  codexContinuationIdentity,
   materializeCodexShadowHome,
   resolveCodexEnvironmentHome,
   resolveCodexHomeLayout,
@@ -367,6 +368,36 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             `Cannot create Codex shadow home entry 'config.toml' because '${path.join(shadowHome, "config.toml")}' already exists and is not a symlink.`,
           );
         }),
+    );
+
+    it.effect("separates continuationKey between managed and existing Codex instances", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const sharedHome = path.resolve("/tmp/codex-shared-home");
+        const existingLayout = yield* resolveCodexHomeLayout(
+          decodeCodexSettings({
+            setupMode: "existing",
+            homePath: sharedHome,
+          }),
+        );
+        const managedLayout = yield* resolveCodexHomeLayout(
+          decodeCodexSettings({
+            setupMode: "managed",
+            homePath: sharedHome,
+            shadowHomePath: "/tmp/codex-shadow-home",
+          }),
+        );
+
+        expect(existingLayout.continuationKey).toBe(`codex:home:${sharedHome}`);
+        expect(managedLayout.continuationKey).toBe(`codex:managed-home:${sharedHome}`);
+        expect(managedLayout.continuationKey).not.toBe(existingLayout.continuationKey);
+        expect(codexContinuationIdentity(existingLayout, "existing").continuationKey).toBe(
+          `codex:home:${sharedHome}`,
+        );
+        expect(codexContinuationIdentity(managedLayout, "managed").continuationKey).toBe(
+          `codex:managed-home:${sharedHome}`,
+        );
+      }),
     );
   });
 });

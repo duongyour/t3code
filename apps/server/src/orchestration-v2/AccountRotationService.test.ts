@@ -188,6 +188,7 @@ function descriptorOf(environmentId: string, label: string): ExecutionEnvironmen
 }
 
 function makeMultiInstanceAdapter(options: {
+  readonly sharedNative: boolean;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly model: string;
@@ -231,7 +232,13 @@ function makeMultiInstanceAdapter(options: {
               providerSessionId: input.providerSessionId,
               appThreadId: threadId,
               ownerNodeId: null,
-              nativeThreadRef: null,
+              nativeThreadRef: options.sharedNative
+                ? {
+                    driver: options.driver,
+                    nativeId: "native:" + options.instanceId,
+                    strength: "strong" as const,
+                  }
+                : null,
               nativeConversationHeadRef: null,
               status: "idle",
               firstRunOrdinal: null,
@@ -357,6 +364,21 @@ describe("AccountRotationService unit behavior", () => {
       });
       assert.equal(plan1.nextInstanceId, PRO_2);
       assert.deepEqual(plan1.attemptedInstanceIds, [PRO_1]);
+      const shared = { groupKey: "shared" };
+      const sameStore = yield* rotation.planRotation({
+        threadId,
+        failedRun: run1,
+        failure: { class: "usage_limit", resetAt: null },
+        runs: [run1],
+        providers: [
+          makeProvider(PRO_1, { continuation: shared }),
+          makeProvider(PRO_2, { continuation: { groupKey: "other" } }),
+          makeProvider(PRO_3, { continuation: shared }),
+        ],
+        settings,
+        nowMs: BASE_MS,
+      });
+      assert.equal(sameStore.nextInstanceId, PRO_3);
 
       const run2 = makeRun({
         id: "run:2",
@@ -383,6 +405,19 @@ describe("AccountRotationService unit behavior", () => {
       });
       assert.equal(plan2.nextInstanceId, PRO_3);
       assert.deepEqual(plan2.attemptedInstanceIds, [PRO_2, PRO_1]);
+      for (const available of [[makeProvider(PRO_2), makeProvider(PRO_3)], [makeProvider(PRO_3)]]) {
+        const shrunk = yield* rotation.planRotation({
+          threadId,
+          failedRun: run2,
+          failure: { class: "usage_limit", resetAt: null },
+          runs: [run1, run2],
+          providers: available,
+          settings,
+          nowMs: BASE_MS + 1000,
+          fallbackDriver: ANTIGRAVITY_DRIVER,
+        });
+        assert.equal(shrunk.nextInstanceId, PRO_3);
+      }
 
       // On the exhausted Claude pool (Pro 1 & Pro 2 cooled down), Pro 3 cannot rotate;
       // on the isolated Gemini pool, Pro 3 wraps around cleanly to Pro 1.
@@ -721,10 +756,12 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
     readonly turns: Array<McpToolkitSupport.ScriptedStartedTurn>;
     readonly sweeps: Map<string, Effect.Effect<void>>;
     readonly codexModel?: string;
+    readonly sharedNative?: boolean;
   }) => {
     const driver = input.codexModel ? ProviderDriverKind.make("codex") : ANTIGRAVITY_DRIVER;
     const adapters = [PRO_1, PRO_2, PRO_3].map((instanceId) =>
       makeMultiInstanceAdapter({
+        sharedNative: !!input.codexModel || input.sharedNative === true,
         instanceId,
         driver,
         model: input.codexModel ?? CLAUDE_MODEL,
@@ -741,8 +778,11 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
       adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(adapters, {
         continuationKeys: {
           [PRO_1]: `${driver}:instance:pro-1`,
-          [PRO_2]: `${driver}:instance:pro-2`,
-          [PRO_3]: `${driver}:instance:pro-3`,
+          [PRO_2]: input.sharedNative ? `${driver}:instance:pro-1` : `${driver}:instance:pro-2`,
+          [PRO_3]:
+            input.codexModel || input.sharedNative
+              ? `${driver}:instance:pro-1`
+              : `${driver}:instance:pro-3`,
         },
       }),
       providerRegistry: Layer.succeed(
@@ -988,6 +1028,11 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
           assert.lengthOf(turns, 4);
           const final = yield* read();
           assert.lengthOf(final.runs, 4);
+          assert.deepEqual(
+            final.attempts.map((attempt) => attempt.nativeThreadId),
+            Array(4).fill("native:" + PRO_1),
+          );
+          assert.isFalse(final.turnItems.some((item) => item.type === "handoff"));
           assert.equal(
             final.messages.find((message) => message.id === reports[0])?.text,
             mergedText,
@@ -1187,6 +1232,7 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
         const layer = buildIntegrationLayer({
           cwd,
           settings: { autoResumeLimitedThreads: true },
+          sharedNative: true,
           providersRef,
           turns,
           sweeps,
@@ -1339,6 +1385,10 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
           assert.equal(run4.providerInstanceId, PRO_2);
           assert.equal(run4.accountRotationOfRunId, run3.id);
           assert.equal(proj4.thread.providerInstanceId, PRO_2);
+          assert.deepEqual(
+            proj4.attempts.map((a) => a.nativeThreadId),
+            Array(4).fill("native:" + PRO_1),
+          );
           assert.lengthOf(turns, 4);
         }).pipe(Effect.provide(layer));
       }),

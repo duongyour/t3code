@@ -1,8 +1,8 @@
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { EnvironmentId, ProjectId, type ThreadId } from "@t3tools/contracts";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { act, render, stubGlobal } from "../../test/render";
@@ -14,6 +14,7 @@ import { primaryServerKeybindingsAtom } from "../state/server";
 import { filesystemEnvironment } from "../state/filesystem";
 import { projectEnvironment } from "../state/projects";
 import { sourceControlEnvironment } from "../state/sourceControl";
+import { threadEnvironment } from "../state/threads";
 
 const createdProject = {
   _tag: "Success",
@@ -31,6 +32,13 @@ const scopes = vi.hoisted(() => ({
   moveWorkspace: vi.fn().mockResolvedValue({ _tag: "Success" }),
   createNewProject: vi.fn<() => Promise<typeof createdProject>>(),
   openDraft: vi.fn<(projectRef?: ReturnType<typeof scopeProjectRef>) => Promise<void>>(),
+  createMainThread:
+    vi.fn<
+      (command?: {
+        readonly environmentId: EnvironmentId;
+        readonly input: { readonly projectId: ProjectId; readonly threadId: ThreadId };
+      }) => Promise<{ _tag: "Success" }>
+    >(),
   addProject:
     vi.fn<
       (command?: {
@@ -49,6 +57,7 @@ const setup = (deniedScope?: string, sourceControl?: unknown, isBrowsePending = 
   scopes.moveWorkspace.mockClear();
   scopes.createNewProject.mockReset().mockResolvedValue(createdProject);
   scopes.openDraft.mockReset().mockResolvedValue(undefined);
+  scopes.createMainThread.mockReset().mockResolvedValue({ _tag: "Success" });
   scopes.addProject.mockReset().mockResolvedValue({
     _tag: "Success",
     value: { id: ProjectId.make("project-cloned") },
@@ -97,9 +106,11 @@ vi.mock("../state/use-atom-command", () => ({
       ? scopes.createNewProject
       : command === projectEnvironment.create
         ? scopes.addProject
-        : command === projectEnvironment.moveThreadWorkspace
-          ? scopes.moveWorkspace
-          : async () => ({ _tag: "Success", value: { projectId: "project-cloned" } }),
+        : command === threadEnvironment.create
+          ? scopes.createMainThread
+          : command === projectEnvironment.moveThreadWorkspace
+            ? scopes.moveWorkspace
+            : async () => ({ _tag: "Success", value: { projectId: "project-cloned" } }),
 }));
 vi.mock("../state/use-atom-query-runner", () => ({
   // Doubles as the add-project folder scan, which finds nothing to track.
@@ -117,7 +128,7 @@ vi.mock("../state/environments", async (original) => ({
         entry: { target: { _tag: "PrimaryConnectionTarget" } },
         serverConfig: {
           environment: { platform: { os: "linux" }, capabilities: { projectCloneTracking: true } },
-          settings: { addProjectBaseDirectory: "/workspace/" },
+          settings: { ...DEFAULT_SERVER_SETTINGS, addProjectBaseDirectory: "/workspace/" },
           newProjectsRoot: "/workspace/",
         },
       },
@@ -258,7 +269,8 @@ it.each([
     await reply.promise;
     return { _tag: "Success", value: { id: command.input.projectId } };
   });
-  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await using screen = await render(<CommandPalette>{null}</CommandPalette>);
+  const navigateSpy = vi.spyOn(screen.router!, "navigate");
   const [first, ...rest] = row.submits;
   await submitProjectAdd("Local folder", `/workspace/${first}`);
   for (const name of rest) {
@@ -271,7 +283,9 @@ it.each([
       reply?.resolve();
       await reply?.promise;
     });
-    expect(scopes.openDraft).toHaveBeenCalledTimes(opens);
+    if (opens === 0) {
+      expect(navigateSpy).not.toHaveBeenCalled();
+    }
   }
   const creates = scopes.addProject.mock.calls.map(([command]) => command);
   expect(creates.map((command) => [command?.environmentId, command?.input.workspaceRoot])).toEqual([
@@ -281,7 +295,14 @@ it.each([
   const opened = creates.find(
     (command) => command?.input.workspaceRoot === `/workspace/${row.opens}`,
   );
-  expect(scopes.openDraft).toHaveBeenLastCalledWith(
-    expect.objectContaining({ environmentId, projectId: opened?.input.projectId }),
+  await vi.waitFor(() =>
+    expect(navigateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: "/$environmentId/$threadId",
+        params: { environmentId, threadId: `main:${opened?.input.projectId}` },
+      }),
+    ),
   );
+  expect(navigateSpy).toHaveBeenCalledTimes(1);
+  expect(scopes.openDraft).not.toHaveBeenCalled();
 });

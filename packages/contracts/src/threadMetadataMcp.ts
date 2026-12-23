@@ -1,3 +1,4 @@
+import { ThreadIdentity } from "./settings.ts";
 import * as Schema from "effect/Schema";
 
 import {
@@ -68,3 +69,28 @@ export const ThreadMetadataMcpUpdateResult = Schema.Struct({
   updatedAt: IsoDateTime,
 });
 export type ThreadMetadataMcpUpdateResult = typeof ThreadMetadataMcpUpdateResult.Type;
+
+// Keep the title command and its receipt result separate from a settings mutation.
+export const ThreadMcpUpdateInput = Schema.Struct({
+  ...ThreadMetadataMcpUpdateInput.fields,
+  action: Schema.Literals(["rename", "regenerate_title", "set_identity", "clear_identity"]),
+  identity: Schema.optional(ThreadIdentity),
+}).check(
+  Schema.makeFilter((input) => {
+    const identityAction = input.action === "set_identity" || input.action === "clear_identity";
+    if (identityAction && input.threadId === undefined) return "Identity changes require threadId.";
+    if ((input.action === "set_identity") !== (input.identity !== undefined))
+      return "Only set_identity takes and requires identity.";
+    return (
+      (input.action === "rename") === (input.title !== undefined) ||
+      "Only rename takes and requires title."
+    );
+  }),
+);
+
+export const ThreadIdentityMcpUpdateResult = Schema.Struct({
+  threadId: ThreadId,
+  action: Schema.Literals(["set_identity", "clear_identity"]),
+  identity: Schema.NullOr(ThreadIdentity),
+});
+export type ThreadIdentityMcpUpdateResult = typeof ThreadIdentityMcpUpdateResult.Type;

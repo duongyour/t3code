@@ -49,7 +49,7 @@ describe("storage cleanup settings", () => {
       worktreeUnchanged: false,
       worktreeKeepWhen: "uncommitted-changes",
       browserArtifactsAfterDays: null,
-      logsAfterDays: null,
+      logsAfterDays: 30,
     });
   });
 

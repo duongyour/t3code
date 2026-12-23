@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, TurnItemId, type ScopedThreadRef } from "@t3tools/contracts";
 import { mSource } from "gt-i18n";
 import type { Nodes } from "mdast";
 import remarkParse from "remark-parse";
@@ -8,6 +8,7 @@ import type { M } from "gt-i18n";
 
 import {
   formatThreadLink,
+  formatThreadMessageLink,
   guessThreadLinkRef,
   hostedThreadLink,
   parseThreadLinkHref,
@@ -62,6 +63,17 @@ describe("thread links", () => {
     expect(parseThreadLinkHref("t3-thread://v2/env-1/thread:a/b%3A1")).toEqual(
       ref("env-1", "thread:a/b%3A1"),
     );
+  });
+
+  it("round-trips a message link with ?item= and rejects empty item ids", () => {
+    const itemId = TurnItemId.make("turn-item:thread:1/msg:2");
+    const link = formatThreadMessageLink(ref("env-1", "thread-1"), itemId);
+    expect(link).toBe("t3-thread://v2/env-1/thread-1?item=turn-item%3Athread%3A1%2Fmsg%3A2");
+    expect(parseThreadLinkHref(link)).toEqual({
+      ...ref("env-1", "thread-1"),
+      itemId,
+    });
+    expect(parseThreadLinkHref("t3-thread://v2/env-1/thread-1?item=")).toBeNull();
   });
 
   it("rejects other links and an empty id", () => {

@@ -135,6 +135,47 @@ function setup() {
 }
 
 describe("AddProviderInstanceDialog environment routing", () => {
+  it("creates a managed Codex provider with a numbered ID and leaves sign-in for later", async () => {
+    setup();
+    settingsHooks.read.mockReturnValue({
+      providerInstances: { codex_2: { driver: "codex", enabled: true } },
+    });
+    await using _screen = await render(dialog());
+    await click("Next");
+    await type("#add-provider-label", "My GPT");
+    expect(input("#add-provider-instance-id").value).toBe("codex_3");
+    await click("Next");
+    await click("Create provider");
+    expect(settingsHooks.mutate).toHaveBeenCalledWith({
+      operation: "create",
+      instanceId: "codex_3",
+      instance: {
+        driver: "codex",
+        enabled: true,
+        displayName: "My GPT",
+        config: { setupMode: "managed" },
+      },
+    });
+    expect(signInStep()).toBeNull();
+    expect(actions.onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps the Antigravity ID when the label changes", async () => {
+    setup();
+    settingsHooks.read.mockReturnValue({
+      providerInstances: { antigravity_2: { driver: "antigravity", enabled: true } },
+    });
+    await using _screen = await render(dialog());
+    const option = [...document.querySelectorAll<HTMLElement>('[role="radio"]')].find(
+      (element) => element.textContent?.trim() === "Antigravity",
+    );
+    expect(option).toBeDefined();
+    await act(async () => option!.click());
+    await click("Next");
+    await type("#add-provider-label", "Gemini cá nhân");
+    expect(input("#add-provider-instance-id").value).toBe("antigravity_3");
+  });
+
   it("chooses an unused identity for another account without replacing configured instances", async () => {
     setup();
     settingsHooks.read.mockReturnValue({

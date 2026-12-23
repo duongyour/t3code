@@ -15,9 +15,12 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 const MINUTE_MS = 60_000;
+const USAGE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const PACIFIC_TZ = "America/Los_Angeles";
 
 const pacificFormatter = new Intl.DateTimeFormat("en-CA", {
@@ -28,7 +31,8 @@ const pacificFormatter = new Intl.DateTimeFormat("en-CA", {
 });
 
 export function apiQuotaDayBucket(nowMs: number): string {
-  const parts = pacificFormatter.formatToParts(nowMs);
+  const safeNowMs = Number.isFinite(nowMs) && nowMs >= 0 ? nowMs : 0;
+  const parts = pacificFormatter.formatToParts(safeNowMs);
   const year = parts.find((part) => part.type === "year")?.value ?? "1970";
   const month = parts.find((part) => part.type === "month")?.value ?? "01";
   const day = parts.find((part) => part.type === "day")?.value ?? "01";
@@ -203,7 +207,9 @@ const make = Effect.gen(function* () {
       cooldownUntilMs: number | null;
     }
   >();
+  const cacheSemaphore = yield* Semaphore.make(1);
   let seeded = false;
+  let lastPrunedAtMs = 0;
 
   const limitCacheKey = (tier: ApiQuotaTier, provider: string, modelKey: string) =>
     `${tier}\0${normalizeProvider(provider)}\0${modelKey}`;
@@ -364,7 +370,25 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const ensureInitialized = Effect.fn("ApiQuotaService.ensureInitialized")(
+  const pruneExpiredUsageRows = Effect.fn("ApiQuotaService.pruneExpiredUsageRows")(function* (
+    nowMs: number,
+  ) {
+    if (!Number.isFinite(nowMs) || nowMs - lastPrunedAtMs < PRUNE_INTERVAL_MS) return;
+    lastPrunedAtMs = nowMs;
+    const cutoffDayBucket = apiQuotaDayBucket(Math.max(0, nowMs - USAGE_RETENTION_MS));
+    yield* sql`
+      DELETE FROM api_quota_usage
+      WHERE day_bucket < ${cutoffDayBucket}
+        AND (cooldown_until_ms IS NULL OR cooldown_until_ms <= ${nowMs})
+    `.pipe(
+      Effect.asVoid,
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to prune expired API quota usage rows", { cause }),
+      ),
+    );
+  });
+
+  const ensureInitializedUnlocked = Effect.fn("ApiQuotaService.ensureInitialized")(
     function* (nowMs: number) {
       if (seeded) return;
       const existing = yield* sql<{ readonly count: number }>`
@@ -380,21 +404,25 @@ const make = Effect.gen(function* () {
         yield* insertPresetRules(DEFAULT_GEMINI_PAID_QUOTA_RULES, nowMs);
       }
       yield* reloadCaches(nowMs);
+      yield* pruneExpiredUsageRows(nowMs);
       seeded = true;
     },
     Effect.mapError((cause) => fail("Failed to initialize API quota tables.", cause)),
   );
 
   const startupNowMs = DateTime.toEpochMillis(yield* DateTime.now);
-  yield* ensureInitialized(startupNowMs).pipe(
-    Effect.catchCause((cause) =>
-      Effect.logWarning("Failed to initialize API quota service at startup", { cause }),
-    ),
-  );
+  yield* cacheSemaphore
+    .withPermits(1)(ensureInitializedUnlocked(startupNowMs))
+    .pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to initialize API quota service at startup", { cause }),
+      ),
+    );
 
-  const buildSnapshot = Effect.fn("ApiQuotaService.buildSnapshot")(function* () {
+  const buildSnapshotUnlocked = Effect.fn("ApiQuotaService.buildSnapshot")(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    yield* ensureInitialized(nowMs);
+    yield* ensureInitializedUnlocked(nowMs);
+    yield* pruneExpiredUsageRows(nowMs);
     yield* reloadCaches(nowMs).pipe(
       Effect.mapError((cause) => fail("Failed to load API quota snapshot.", cause)),
     );
@@ -476,14 +504,18 @@ const make = Effect.gen(function* () {
         return { tier, provider: resolveUsageProvider(tier, model, modelKey), modelKey };
       }),
     ),
-    getSnapshot: buildSnapshot,
+    getSnapshot: Effect.fn("ApiQuotaService.getSnapshot")(function* () {
+      return yield* cacheSemaphore.withPermits(1)(buildSnapshotUnlocked());
+    }),
     updateLimit: Effect.fn("ApiQuotaService.updateLimit")(function* (input) {
-      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-      yield* ensureInitialized(nowMs);
-      yield* Effect.gen(function* () {
-        if (input.action === "upsert") {
-          const rule = input.rule;
-          yield* sql`
+      return yield* cacheSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          yield* ensureInitializedUnlocked(nowMs);
+          yield* Effect.gen(function* () {
+            if (input.action === "upsert") {
+              const rule = input.rule;
+              yield* sql`
             INSERT INTO api_quota_limits (
               tier,
               provider,
@@ -525,77 +557,90 @@ const make = Effect.gen(function* () {
               sort_order = excluded.sort_order,
               updated_at_ms = excluded.updated_at_ms
           `;
-        } else if (input.action === "delete") {
-          const modelKey = normalizeApiQuotaModelKey(input.modelKey);
-          if (input.provider !== undefined && input.provider.trim().length > 0) {
-            const provider = normalizeProvider(input.provider);
-            yield* sql`
+            } else if (input.action === "delete") {
+              const modelKey = normalizeApiQuotaModelKey(input.modelKey);
+              if (input.provider !== undefined && input.provider.trim().length > 0) {
+                const provider = normalizeProvider(input.provider);
+                yield* sql`
               DELETE FROM api_quota_limits
               WHERE tier = ${input.tier} AND provider = ${provider} AND model_key = ${modelKey}
             `;
-          } else {
-            yield* sql`
+              } else {
+                yield* sql`
               DELETE FROM api_quota_limits
               WHERE tier = ${input.tier} AND model_key = ${modelKey}
             `;
-          }
-        } else if (input.action === "reset-defaults") {
-          yield* sql`DELETE FROM api_quota_limits WHERE tier = ${input.tier}`;
-          yield* insertPresetRules(
-            input.tier === "free"
-              ? DEFAULT_GEMINI_FREE_QUOTA_RULES
-              : DEFAULT_GEMINI_PAID_QUOTA_RULES,
-            nowMs,
-          );
-        } else if (input.action === "set-tier") {
-          yield* sql`
+              }
+            } else if (input.action === "reset-defaults") {
+              yield* sql`DELETE FROM api_quota_limits WHERE tier = ${input.tier}`;
+              yield* insertPresetRules(
+                input.tier === "free"
+                  ? DEFAULT_GEMINI_FREE_QUOTA_RULES
+                  : DEFAULT_GEMINI_PAID_QUOTA_RULES,
+                nowMs,
+              );
+            } else if (input.action === "set-tier") {
+              yield* sql`
             INSERT INTO api_quota_instance_tiers (instance_id, tier, updated_at_ms)
             VALUES (${input.instanceId}, ${input.tier}, ${nowMs})
             ON CONFLICT(instance_id) DO UPDATE SET
               tier = excluded.tier,
               updated_at_ms = excluded.updated_at_ms
           `;
-        }
-      }).pipe(Effect.mapError((cause) => fail("Failed to update API quota limit.", cause)));
-      return yield* buildSnapshot();
+            }
+          }).pipe(Effect.mapError((cause) => fail("Failed to update API quota limit.", cause)));
+          return yield* buildSnapshotUnlocked();
+        }),
+      );
     }),
     updateUsage: Effect.fn("ApiQuotaService.updateUsage")(function* (input) {
-      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-      const dayBucket = apiQuotaDayBucket(nowMs);
-      yield* ensureInitialized(nowMs);
-      yield* Effect.gen(function* () {
-        if (input.action === "set") {
-          const modelKey = normalizeApiQuotaModelKey(input.modelKey);
-          const tier = input.tier ?? tierCache.get(input.instanceId) ?? "free";
-          const provider = resolveUsageProvider(tier, input.modelKey, modelKey, input.provider);
-          const key = usageKey(input.instanceId, tier, provider, modelKey);
-          const existing = usageCache.get(key);
-          const existingRequests = existing?.dayBucket === dayBucket ? existing.requestsToday : 0;
-          const existingTotal =
-            existing?.dayBucket === dayBucket
-              ? existing.inputTokensToday + existing.outputTokensToday
-              : 0;
-          const hasRequests = input.requestsToday !== undefined;
-          const hasTokens = input.tokensToday !== undefined;
-          const requests = hasRequests
-            ? Math.max(0, Math.round(input.requestsToday!))
-            : existingRequests;
-          const tokens = hasTokens ? Math.max(0, Math.round(input.tokensToday!)) : existingTotal;
-          let nextInput = tokens;
-          let nextOutput = 0;
-          if (existing && existing.dayBucket === dayBucket && existingTotal > 0) {
-            if (!hasTokens || tokens === existingTotal) {
-              nextInput = existing.inputTokensToday;
-              nextOutput = existing.outputTokensToday;
-            } else {
-              nextOutput = Math.min(
-                tokens,
-                Math.round((existing.outputTokensToday / existingTotal) * tokens),
-              );
-              nextInput = tokens - nextOutput;
-            }
-          }
-          yield* sql`
+      return yield* cacheSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const dayBucket = apiQuotaDayBucket(nowMs);
+          yield* ensureInitializedUnlocked(nowMs);
+          yield* Effect.gen(function* () {
+            if (input.action === "set") {
+              const modelKey = normalizeApiQuotaModelKey(input.modelKey);
+              const tier = input.tier ?? tierCache.get(input.instanceId) ?? "free";
+              const provider = resolveUsageProvider(tier, input.modelKey, modelKey, input.provider);
+              const key = usageKey(input.instanceId, tier, provider, modelKey);
+              const existing = usageCache.get(key);
+              const existingRequests =
+                existing?.dayBucket === dayBucket ? existing.requestsToday : 0;
+              const existingTotal =
+                existing?.dayBucket === dayBucket
+                  ? existing.inputTokensToday + existing.outputTokensToday
+                  : 0;
+              const hasRequests = input.requestsToday !== undefined;
+              const hasTokens = input.tokensToday !== undefined;
+              const requests = hasRequests
+                ? Math.max(
+                    0,
+                    Math.round(Number.isFinite(input.requestsToday!) ? input.requestsToday! : 0),
+                  )
+                : existingRequests;
+              const tokens = hasTokens
+                ? Math.max(
+                    0,
+                    Math.round(Number.isFinite(input.tokensToday!) ? input.tokensToday! : 0),
+                  )
+                : existingTotal;
+              let nextInput = tokens;
+              let nextOutput = 0;
+              if (existing && existing.dayBucket === dayBucket && existingTotal > 0) {
+                if (!hasTokens || tokens === existingTotal) {
+                  nextInput = existing.inputTokensToday;
+                  nextOutput = existing.outputTokensToday;
+                } else {
+                  nextOutput = Math.min(
+                    tokens,
+                    Math.round((existing.outputTokensToday / existingTotal) * tokens),
+                  );
+                  nextInput = tokens - nextOutput;
+                }
+              }
+              yield* sql`
             INSERT INTO api_quota_usage (
               instance_id,
               tier,
@@ -625,19 +670,19 @@ const make = Effect.gen(function* () {
               output_tokens_today = CASE WHEN ${hasTokens ? 1 : 0} = 1 THEN excluded.output_tokens_today ELSE api_quota_usage.output_tokens_today END,
               updated_at_ms = excluded.updated_at_ms
           `;
-          if (hasRequests && hasTokens && requests === 0 && tokens === 0) {
-            minuteWindows.delete(key);
-          }
-        } else {
-          const filterInstanceId = input.instanceId ?? null;
-          const filterTier = input.tier ?? null;
-          const filterProvider =
-            input.provider !== undefined && input.provider.trim().length > 0
-              ? normalizeProvider(input.provider)
-              : null;
-          const filterModelKey =
-            input.modelKey !== undefined ? normalizeApiQuotaModelKey(input.modelKey) : null;
-          yield* sql`
+              if (hasRequests && hasTokens && requests === 0 && tokens === 0) {
+                minuteWindows.delete(key);
+              }
+            } else {
+              const filterInstanceId = input.instanceId ?? null;
+              const filterTier = input.tier ?? null;
+              const filterProvider =
+                input.provider !== undefined && input.provider.trim().length > 0
+                  ? normalizeProvider(input.provider)
+                  : null;
+              const filterModelKey =
+                input.modelKey !== undefined ? normalizeApiQuotaModelKey(input.modelKey) : null;
+              yield* sql`
             DELETE FROM api_quota_usage
             WHERE day_bucket = ${dayBucket}
               AND (${filterInstanceId} IS NULL OR instance_id = ${filterInstanceId})
@@ -645,7 +690,7 @@ const make = Effect.gen(function* () {
               AND (${filterProvider} IS NULL OR provider = ${filterProvider})
               AND (${filterModelKey} IS NULL OR model_key = ${filterModelKey})
           `;
-          yield* sql`
+              yield* sql`
             UPDATE api_quota_usage
             SET cooldown_until_ms = NULL
             WHERE cooldown_until_ms > ${nowMs}
@@ -654,63 +699,74 @@ const make = Effect.gen(function* () {
               AND (${filterProvider} IS NULL OR provider = ${filterProvider})
               AND (${filterModelKey} IS NULL OR model_key = ${filterModelKey})
           `;
-          for (const key of minuteWindows.keys()) {
-            const parsed = parseUsageKey(key);
-            if (parsed === null) continue;
-            if (filterInstanceId !== null && parsed.instanceId !== filterInstanceId) continue;
-            if (filterTier !== null && parsed.tier !== filterTier) continue;
-            if (filterProvider !== null && parsed.provider !== filterProvider) continue;
-            if (filterModelKey !== null && parsed.modelKey !== filterModelKey) continue;
-            minuteWindows.delete(key);
-          }
-        }
-      }).pipe(Effect.mapError((cause) => fail("Failed to update API quota usage.", cause)));
-      return yield* buildSnapshot();
+              for (const key of minuteWindows.keys()) {
+                const parsed = parseUsageKey(key);
+                if (parsed === null) continue;
+                if (filterInstanceId !== null && parsed.instanceId !== filterInstanceId) continue;
+                if (filterTier !== null && parsed.tier !== filterTier) continue;
+                if (filterProvider !== null && parsed.provider !== filterProvider) continue;
+                if (filterModelKey !== null && parsed.modelKey !== filterModelKey) continue;
+                minuteWindows.delete(key);
+              }
+            }
+          }).pipe(Effect.mapError((cause) => fail("Failed to update API quota usage.", cause)));
+          return yield* buildSnapshotUnlocked();
+        }),
+      );
     }),
     recordTurnUsage: Effect.fn("ApiQuotaService.recordTurnUsage")(function* (input) {
-      const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-      const dayBucket = apiQuotaDayBucket(nowMs);
-      const modelKey = normalizeApiQuotaModelKey(input.model);
-      if (modelKey.length === 0) return;
-      const requestCount = Math.max(1, Math.round(input.requestCount ?? 1));
-      const inTokens = Math.max(0, Math.round(input.inputTokens ?? 0));
-      const outTokens = Math.max(0, Math.round(input.outputTokens ?? 0));
-      const totalTokens = Math.max(inTokens + outTokens, Math.round(input.totalTokens ?? 0));
-      const recordedInput = inTokens === 0 && outTokens === 0 ? totalTokens : inTokens;
-      const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
-      const provider = resolveUsageProvider(tier, input.model, modelKey);
-      const key = usageKey(input.instanceId, tier, provider, modelKey);
+      return yield* cacheSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const nowMs =
+            input.nowMs !== undefined && Number.isFinite(input.nowMs) && input.nowMs >= 0
+              ? input.nowMs
+              : DateTime.toEpochMillis(yield* DateTime.now);
+          const dayBucket = apiQuotaDayBucket(nowMs);
+          const modelKey = normalizeApiQuotaModelKey(input.model);
+          if (modelKey.length === 0) return;
+          const rawRequestCount = Number.isFinite(input.requestCount) ? input.requestCount! : 1;
+          const rawIn = Number.isFinite(input.inputTokens) ? input.inputTokens! : 0;
+          const rawOut = Number.isFinite(input.outputTokens) ? input.outputTokens! : 0;
+          const rawTotal = Number.isFinite(input.totalTokens) ? input.totalTokens! : 0;
+          const requestCount = Math.max(1, Math.round(rawRequestCount));
+          const inTokens = Math.max(0, Math.round(rawIn));
+          const outTokens = Math.max(0, Math.round(rawOut));
+          const totalTokens = Math.max(inTokens + outTokens, Math.round(rawTotal));
+          const recordedInput = inTokens === 0 && outTokens === 0 ? totalTokens : inTokens;
+          const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
+          const provider = resolveUsageProvider(tier, input.model, modelKey);
+          const key = usageKey(input.instanceId, tier, provider, modelKey);
 
-      const recent = pruneMinuteWindow(key, nowMs);
-      recent.push({ atMs: nowMs, tokens: totalTokens, requests: requestCount });
-      minuteWindows.set(key, recent);
+          const recent = pruneMinuteWindow(key, nowMs);
+          recent.push({ atMs: nowMs, tokens: totalTokens, requests: requestCount });
+          minuteWindows.set(key, recent);
 
-      const prev = usageCache.get(key);
-      if (prev && prev.dayBucket === dayBucket) {
-        usageCache.set(key, {
-          ...prev,
-          requestsToday: prev.requestsToday + requestCount,
-          inputTokensToday: prev.inputTokensToday + recordedInput,
-          outputTokensToday: prev.outputTokensToday + outTokens,
-        });
-      } else {
-        const preservedCooldown =
-          prev?.cooldownUntilMs !== null &&
-          prev?.cooldownUntilMs !== undefined &&
-          prev.cooldownUntilMs > nowMs
-            ? prev.cooldownUntilMs
-            : null;
-        usageCache.set(key, {
-          dayBucket,
-          requestsToday: requestCount,
-          inputTokensToday: recordedInput,
-          outputTokensToday: outTokens,
-          cooldownUntilMs: preservedCooldown,
-        });
-      }
+          const prev = usageCache.get(key);
+          if (prev && prev.dayBucket === dayBucket) {
+            usageCache.set(key, {
+              ...prev,
+              requestsToday: prev.requestsToday + requestCount,
+              inputTokensToday: prev.inputTokensToday + recordedInput,
+              outputTokensToday: prev.outputTokensToday + outTokens,
+            });
+          } else {
+            const preservedCooldown =
+              prev?.cooldownUntilMs !== null &&
+              prev?.cooldownUntilMs !== undefined &&
+              prev.cooldownUntilMs > nowMs
+                ? prev.cooldownUntilMs
+                : null;
+            usageCache.set(key, {
+              dayBucket,
+              requestsToday: requestCount,
+              inputTokensToday: recordedInput,
+              outputTokensToday: outTokens,
+              cooldownUntilMs: preservedCooldown,
+            });
+          }
 
-      yield* ensureInitialized(nowMs).pipe(
-        Effect.andThen(sql`
+          yield* ensureInitializedUnlocked(nowMs).pipe(
+            Effect.andThen(sql`
           INSERT INTO api_quota_usage (
             instance_id,
             tier,
@@ -740,36 +796,44 @@ const make = Effect.gen(function* () {
             output_tokens_today = api_quota_usage.output_tokens_today + excluded.output_tokens_today,
             updated_at_ms = excluded.updated_at_ms
         `),
-        Effect.asVoid,
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Failed to persist API quota usage", {
-            instanceId: input.instanceId,
-            modelKey,
-            cause,
-          }),
-        ),
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to persist API quota usage", {
+                instanceId: input.instanceId,
+                modelKey,
+                cause,
+              }),
+            ),
+          );
+        }),
       );
     }),
     recordRateLimitCooldown: Effect.fn("ApiQuotaService.recordRateLimitCooldown")(
       function* (input) {
-        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-        const dayBucket = apiQuotaDayBucket(nowMs);
-        const modelKey = normalizeApiQuotaModelKey(input.model);
-        if (modelKey.length === 0) return;
-        const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
-        const provider = resolveUsageProvider(tier, input.model, modelKey);
-        const key = usageKey(input.instanceId, tier, provider, modelKey);
-        const prev = usageCache.get(key);
-        const nextCooldown = Math.max(prev?.cooldownUntilMs ?? 0, input.resetAtMs);
-        usageCache.set(key, {
-          dayBucket,
-          requestsToday: prev?.dayBucket === dayBucket ? prev.requestsToday : 0,
-          inputTokensToday: prev?.dayBucket === dayBucket ? prev.inputTokensToday : 0,
-          outputTokensToday: prev?.dayBucket === dayBucket ? prev.outputTokensToday : 0,
-          cooldownUntilMs: nextCooldown,
-        });
-        yield* ensureInitialized(nowMs).pipe(
-          Effect.andThen(sql`
+        return yield* cacheSemaphore.withPermits(1)(
+          Effect.gen(function* () {
+            const nowMs =
+              input.nowMs !== undefined && Number.isFinite(input.nowMs) && input.nowMs >= 0
+                ? input.nowMs
+                : DateTime.toEpochMillis(yield* DateTime.now);
+            if (!Number.isFinite(input.resetAtMs) || input.resetAtMs <= 0) return;
+            const dayBucket = apiQuotaDayBucket(nowMs);
+            const modelKey = normalizeApiQuotaModelKey(input.model);
+            if (modelKey.length === 0) return;
+            const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
+            const provider = resolveUsageProvider(tier, input.model, modelKey);
+            const key = usageKey(input.instanceId, tier, provider, modelKey);
+            const prev = usageCache.get(key);
+            const nextCooldown = Math.max(prev?.cooldownUntilMs ?? 0, input.resetAtMs);
+            usageCache.set(key, {
+              dayBucket,
+              requestsToday: prev?.dayBucket === dayBucket ? prev.requestsToday : 0,
+              inputTokensToday: prev?.dayBucket === dayBucket ? prev.inputTokensToday : 0,
+              outputTokensToday: prev?.dayBucket === dayBucket ? prev.outputTokensToday : 0,
+              cooldownUntilMs: nextCooldown,
+            });
+            yield* ensureInitializedUnlocked(nowMs).pipe(
+              Effect.andThen(sql`
           INSERT INTO api_quota_usage (
             instance_id,
             tier,
@@ -797,37 +861,43 @@ const make = Effect.gen(function* () {
             cooldown_until_ms = MAX(COALESCE(api_quota_usage.cooldown_until_ms, 0), excluded.cooldown_until_ms),
             updated_at_ms = excluded.updated_at_ms
         `),
-          Effect.asVoid,
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Failed to persist API quota cooldown", {
-              instanceId: input.instanceId,
-              modelKey,
-              cause,
-            }),
-          ),
+              Effect.asVoid,
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to persist API quota cooldown", {
+                  instanceId: input.instanceId,
+                  modelKey,
+                  cause,
+                }),
+              ),
+            );
+          }),
         );
       },
     ),
     clearInstanceCooldown: Effect.fn("ApiQuotaService.clearInstanceCooldown")(function* (
       instanceId: string,
     ) {
-      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-      const prefix = `${instanceId}\0`;
-      for (const [key, entry] of usageCache) {
-        if (key.startsWith(prefix) && entry.cooldownUntilMs !== null) {
-          usageCache.set(key, { ...entry, cooldownUntilMs: null });
-        }
-      }
-      yield* ensureInitialized(nowMs).pipe(
-        Effect.andThen(sql`
+      return yield* cacheSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const prefix = `${instanceId}\0`;
+          for (const [key, entry] of usageCache) {
+            if (key.startsWith(prefix) && entry.cooldownUntilMs !== null) {
+              usageCache.set(key, { ...entry, cooldownUntilMs: null });
+            }
+          }
+          yield* ensureInitializedUnlocked(nowMs).pipe(
+            Effect.andThen(sql`
           UPDATE api_quota_usage
           SET cooldown_until_ms = NULL, updated_at_ms = ${nowMs}
           WHERE instance_id = ${instanceId} AND cooldown_until_ms IS NOT NULL
         `),
-        Effect.asVoid,
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Failed to clear API quota cooldown", { instanceId, cause }),
-        ),
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to clear API quota cooldown", { instanceId, cause }),
+            ),
+          );
+        }),
       );
     }),
     getRotationStatus: Effect.fn("ApiQuotaService.getRotationStatus")((input) =>
@@ -835,12 +905,14 @@ const make = Effect.gen(function* () {
         const modelKey = normalizeApiQuotaModelKey(input.model);
         const dayBucket = apiQuotaDayBucket(input.nowMs);
         const tier = tierCache.get(input.instanceId);
-        const resolvedProvider = resolveUsageProvider(tier ?? "free", input.model, modelKey);
+        const effectiveTier: ApiQuotaTier = tier ?? "free";
+        const resolvedProvider = resolveUsageProvider(effectiveTier, input.model, modelKey);
         let activeCooldownMs: number | null = null;
         for (const [entryKey, entryValue] of usageCache) {
           const parsed = parseUsageKey(entryKey);
           if (
             parsed?.instanceId === input.instanceId &&
+            parsed.tier === effectiveTier &&
             parsed.provider === resolvedProvider &&
             parsed.modelKey === modelKey &&
             entryValue.cooldownUntilMs !== null &&
@@ -877,8 +949,10 @@ const make = Effect.gen(function* () {
           return { managed: true, exhausted: true, remainingPercent: 0, resetAtMs: null };
         }
         const nextResetMs = Date.parse(nextApiQuotaResetAtIso(input.nowMs));
-        const minuteResetMs =
-          recent.length > 0 ? recent[0]!.atMs + MINUTE_MS : input.nowMs + MINUTE_MS;
+        const oldestRecentMs = recent.reduce((min, item) => Math.min(min, item.atMs), Infinity);
+        const minuteResetMs = Number.isFinite(oldestRecentMs)
+          ? oldestRecentMs + MINUTE_MS
+          : input.nowMs + MINUTE_MS;
         if (rpdLimit !== null && requestsToday >= rpdLimit) {
           return { managed: true, exhausted: true, remainingPercent: 0, resetAtMs: nextResetMs };
         }

@@ -1,3 +1,7 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Non-Effect async lock/staging helpers use randomUUID.
+import * as NodeCrypto from "node:crypto";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
+import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
 import * as NodeFSP from "node:fs/promises";
 
@@ -88,7 +92,10 @@ export interface AntigravityProfile {
   readonly tokenPath: string;
   readonly browserCommand: string;
   readonly caBundlePath?: string;
+  readonly sharedSessionsReady?: boolean;
 }
+
+const verifiedBrowserPreflights = new Set<string>();
 
 export interface AntigravityAuthConfig {
   readonly authMethod: AntigravityAuthMethod;
@@ -452,8 +459,545 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
   },
 );
 
+export const ANTIGRAVITY_SHARED_SESSION_DIRS = ["conversations", "brain", "annotations"] as const;
+
+const SQLITE_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
+
+function sqliteGroupBase(fileName: string): string | undefined {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith(".db") || lower.endsWith(".sqlite")) return fileName;
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+    if (lower.endsWith(suffix)) {
+      const base = fileName.slice(0, -suffix.length);
+      const baseLower = base.toLowerCase();
+      if (baseLower.endsWith(".db") || baseLower.endsWith(".sqlite")) return base;
+    }
+  }
+  return undefined;
+}
+
+const FILE_COMPARE_CHUNK_BYTES = 64 * 1024;
+
+async function filesHaveSameContents(a: string, b: string): Promise<boolean> {
+  const [statA, statB] = await Promise.all([NodeFSP.stat(a), NodeFSP.stat(b)]);
+  if (statA.size !== statB.size) return false;
+  if (statA.size === 0) return true;
+  const [handleA, handleB] = await Promise.all([NodeFSP.open(a, "r"), NodeFSP.open(b, "r")]);
+  try {
+    const bufA = Buffer.allocUnsafe(Math.min(FILE_COMPARE_CHUNK_BYTES, statA.size));
+    const bufB = Buffer.allocUnsafe(bufA.length);
+    let offset = 0;
+    while (offset < statA.size) {
+      const toRead = Math.min(bufA.length, statA.size - offset);
+      const [resA, resB] = await Promise.all([
+        handleA.read(bufA, 0, toRead, offset),
+        handleB.read(bufB, 0, toRead, offset),
+      ]);
+      if (resA.bytesRead !== resB.bytesRead || resA.bytesRead === 0) return false;
+      if (!bufA.subarray(0, resA.bytesRead).equals(bufB.subarray(0, resB.bytesRead))) {
+        return false;
+      }
+      offset += resA.bytesRead;
+    }
+    return true;
+  } finally {
+    await Promise.all([
+      handleA.close().catch(() => undefined),
+      handleB.close().catch(() => undefined),
+    ]);
+  }
+}
+
+async function copyFileExclusiveSafe(
+  source: string,
+  target: string,
+): Promise<"copied" | "identical" | "conflict"> {
+  try {
+    await NodeFSP.copyFile(source, target, NodeFS.constants.COPYFILE_EXCL);
+    return "copied";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      return (await filesHaveSameContents(source, target)) ? "identical" : "conflict";
+    }
+    throw error;
+  }
+}
+
+async function mergeDirectoryExclusive(
+  sourceDir: string,
+  targetDir: string,
+  join: (...segments: string[]) => string,
+): Promise<{ readonly hadConflict: boolean; readonly hasUnresolvedDatabase: boolean }> {
+  await NodeFSP.mkdir(targetDir, { recursive: true, mode: 0o700 });
+  const entries = await NodeFSP.readdir(sourceDir, { withFileTypes: true });
+  let hadConflict = false;
+  let hasUnresolvedDatabase = false;
+
+  const sqliteGroups = new Map<string, Array<NodeFS.Dirent>>();
+  const regularEntries: Array<NodeFS.Dirent> = [];
+  for (const entry of entries) {
+    if (entry.isFile()) {
+      const base = sqliteGroupBase(entry.name);
+      if (base !== undefined) {
+        const group = sqliteGroups.get(base) ?? [];
+        group.push(entry);
+        sqliteGroups.set(base, group);
+        continue;
+      }
+    }
+    regularEntries.push(entry);
+  }
+
+  // Copy each SQLite DB + its WAL/SHM/journal sidecars via a staging directory so a crash cannot expose a partial group.
+  for (const [base, groupEntries] of sqliteGroups) {
+    const hasMainDatabase = groupEntries.some((entry) => entry.name === base);
+    if (!hasMainDatabase) {
+      hadConflict = true;
+      hasUnresolvedDatabase = true;
+      continue;
+    }
+    const candidateNames = [base, ...SQLITE_SIDECAR_SUFFIXES.map((suffix) => `${base}${suffix}`)];
+    const sourceNames = new Set(groupEntries.map((entry) => entry.name));
+    const existingTargetNames = new Set<string>();
+    let targetHasNonRegularFile = false;
+    for (const candidateName of candidateNames) {
+      const targetInfo = await NodeFSP.lstat(join(targetDir, candidateName)).catch(() => undefined);
+      if (targetInfo !== undefined) {
+        if (targetInfo.isSymbolicLink() || !targetInfo.isFile()) {
+          targetHasNonRegularFile = true;
+          break;
+        }
+        existingTargetNames.add(candidateName);
+      }
+    }
+    if (targetHasNonRegularFile) {
+      hadConflict = true;
+      hasUnresolvedDatabase = true;
+      continue;
+    }
+    if (existingTargetNames.size > 0) {
+      // Idempotent retry: treat the group as already migrated if both sides have the exact same members and bytes.
+      const sameMemberSet =
+        existingTargetNames.size === sourceNames.size &&
+        [...sourceNames].every((name) => existingTargetNames.has(name));
+      let allIdentical = sameMemberSet;
+      if (allIdentical) {
+        for (const entry of groupEntries) {
+          const identical = await filesHaveSameContents(
+            join(sourceDir, entry.name),
+            join(targetDir, entry.name),
+          ).catch(() => false);
+          if (!identical) {
+            allIdentical = false;
+            break;
+          }
+        }
+      }
+      if (allIdentical) {
+        continue;
+      }
+      hadConflict = true;
+      hasUnresolvedDatabase = true;
+      continue;
+    }
+    const stagingDir = join(targetDir, `.staging-${base}-${NodeCrypto.randomUUID()}`);
+    const copiedTargets: Array<string> = [];
+    try {
+      await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
+      for (const entry of groupEntries) {
+        const src = join(sourceDir, entry.name);
+        const staged = join(stagingDir, entry.name);
+        await NodeFSP.copyFile(src, staged, NodeFS.constants.COPYFILE_EXCL);
+      }
+      // Move sidecars first and main DB file last so an incomplete DB is never visible.
+      const ordered = [
+        ...groupEntries.filter((entry) => entry.name !== base),
+        ...groupEntries.filter((entry) => entry.name === base),
+      ];
+      for (const entry of ordered) {
+        const staged = join(stagingDir, entry.name);
+        const dst = join(targetDir, entry.name);
+        await NodeFSP.rename(staged, dst);
+        copiedTargets.push(dst);
+      }
+    } catch (error) {
+      await Promise.all(copiedTargets.map((dst) => NodeFSP.unlink(dst).catch(() => undefined)));
+      throw error;
+    } finally {
+      await NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  for (const entry of regularEntries) {
+    const src = join(sourceDir, entry.name);
+    const dst = join(targetDir, entry.name);
+    if (entry.isSymbolicLink()) {
+      hadConflict = true;
+      continue;
+    }
+    if (entry.isDirectory()) {
+      if (entry.name.startsWith(".staging-")) {
+        hadConflict = true;
+        continue;
+      }
+      const dstInfo = await NodeFSP.lstat(dst).catch(() => undefined);
+      if (dstInfo !== undefined && (dstInfo.isSymbolicLink() || !dstInfo.isDirectory())) {
+        hadConflict = true;
+        continue;
+      }
+      const child = await mergeDirectoryExclusive(src, dst, join);
+      if (child.hadConflict) hadConflict = true;
+      if (child.hasUnresolvedDatabase) hasUnresolvedDatabase = true;
+      continue;
+    }
+    if (entry.isFile()) {
+      const dstInfo = await NodeFSP.lstat(dst).catch(() => undefined);
+      if (dstInfo !== undefined && dstInfo.isSymbolicLink()) {
+        hadConflict = true;
+        continue;
+      }
+      const outcome = await copyFileExclusiveSafe(src, dst);
+      if (outcome === "conflict") hadConflict = true;
+    }
+  }
+
+  return { hadConflict, hasUnresolvedDatabase };
+}
+
+const STALE_MIGRATION_LOCK_MS = 60_000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+  }
+}
+
+async function isStaleMigrationLock(lockPath: string): Promise<boolean> {
+  try {
+    const raw = await NodeFSP.readFile(lockPath, "utf8");
+    const parsed = JSON.parse(raw) as { pid?: unknown; createdAtMs?: unknown };
+    // Never steal a lock held by a process that is still alive, regardless of age.
+    if (typeof parsed.pid === "number") {
+      return !isProcessAlive(parsed.pid);
+    }
+    if (
+      typeof parsed.createdAtMs === "number" &&
+      // oxlint-disable-next-line effecttsgo/global-date -- Runs inside non-Effect async lock helper.
+      Date.now() - parsed.createdAtMs > STALE_MIGRATION_LOCK_MS
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    const stat = await NodeFSP.lstat(lockPath).catch(() => undefined);
+    if (stat === undefined) return true;
+    // oxlint-disable-next-line effecttsgo/global-date -- Runs inside non-Effect async lock helper.
+    return Date.now() - stat.mtimeMs > STALE_MIGRATION_LOCK_MS;
+  }
+}
+
+async function tryReclaimStaleLock(lockPath: string): Promise<void> {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimToken = NodeCrypto.randomUUID();
+  let reclaimHandle: NodeFSP.FileHandle | undefined;
+  try {
+    reclaimHandle = await NodeFSP.open(reclaimPath, "wx");
+    try {
+      await reclaimHandle.writeFile(
+        // oxlint-disable-next-line effecttsgo/global-date -- Runs inside non-Effect async lock helper.
+        JSON.stringify({ pid: process.pid, ownerToken: reclaimToken, createdAtMs: Date.now() }),
+      );
+    } catch (writeError) {
+      await reclaimHandle.close().catch(() => undefined);
+      reclaimHandle = undefined;
+      await NodeFSP.unlink(reclaimPath).catch(() => undefined);
+      throw writeError;
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      // Clear only a dead-PID reclaim lock, or an empty/corrupt reclaim lock older than the stale threshold.
+      try {
+        const raw = await NodeFSP.readFile(reclaimPath, "utf8");
+        const parsed = JSON.parse(raw) as { pid?: unknown };
+        if (typeof parsed.pid === "number" && !isProcessAlive(parsed.pid)) {
+          await NodeFSP.unlink(reclaimPath).catch(() => undefined);
+        }
+      } catch {
+        const stat = await NodeFSP.lstat(reclaimPath).catch(() => undefined);
+        // oxlint-disable-next-line effecttsgo/global-date -- Runs inside non-Effect async lock helper.
+        if (stat !== undefined && Date.now() - stat.mtimeMs > STALE_MIGRATION_LOCK_MS) {
+          await NodeFSP.unlink(reclaimPath).catch(() => undefined);
+        }
+      }
+    }
+    return;
+  }
+  try {
+    // Re-verify staleness inside the exclusive reclaim guard so a freshly acquired lock is never unlinked.
+    if (await isStaleMigrationLock(lockPath)) {
+      await NodeFSP.unlink(lockPath).catch(() => undefined);
+    }
+  } finally {
+    await reclaimHandle.close().catch(() => undefined);
+    try {
+      const raw = await NodeFSP.readFile(reclaimPath, "utf8");
+      const parsed = JSON.parse(raw) as { ownerToken?: unknown };
+      if (parsed.ownerToken === reclaimToken) {
+        await NodeFSP.unlink(reclaimPath).catch(() => undefined);
+      }
+    } catch {
+      // Already removed or replaced.
+    }
+  }
+}
+
+async function withSharedMigrationLock<A>(
+  sharedSessionsDirectory: string,
+  lockPath: string,
+  run: () => Promise<A>,
+  maxAttempts = 50,
+): Promise<{ readonly acquired: true; readonly value: A } | { readonly acquired: false }> {
+  await NodeFSP.mkdir(sharedSessionsDirectory, { recursive: true, mode: 0o700 });
+  const rootInfo = await NodeFSP.lstat(sharedSessionsDirectory).catch(() => undefined);
+  if (rootInfo === undefined || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    return { acquired: false };
+  }
+  const ownerToken = NodeCrypto.randomUUID();
+  let handle: NodeFSP.FileHandle | undefined;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      handle = await NodeFSP.open(lockPath, "wx");
+      try {
+        await handle.writeFile(
+          // oxlint-disable-next-line effecttsgo/global-date -- Runs inside non-Effect async lock helper.
+          JSON.stringify({ pid: process.pid, ownerToken, createdAtMs: Date.now() }),
+        );
+      } catch (writeError) {
+        await handle.close().catch(() => undefined);
+        handle = undefined;
+        await NodeFSP.unlink(lockPath).catch(() => undefined);
+        throw writeError;
+      }
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw error;
+      if (await isStaleMigrationLock(lockPath)) {
+        await tryReclaimStaleLock(lockPath);
+        continue;
+      }
+      // oxlint-disable-next-line effecttsgo/global-timers -- Runs inside non-Effect async lock retry loop.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  if (handle === undefined) return { acquired: false };
+  try {
+    return { acquired: true, value: await run() };
+  } finally {
+    await handle.close().catch(() => undefined);
+    try {
+      const currentRaw = await NodeFSP.readFile(lockPath, "utf8");
+      const current = JSON.parse(currentRaw) as { ownerToken?: unknown };
+      if (current.ownerToken === ownerToken) {
+        await NodeFSP.unlink(lockPath).catch(() => undefined);
+      }
+    } catch {
+      // Lock was already removed or replaced; leave it alone.
+    }
+  }
+}
+
+/** Share conversation state across Antigravity accounts while keeping each account's OAuth token isolated. */
+export const linkAntigravitySharedSessions = Effect.fn("linkAntigravitySharedSessions")(
+  function* (input: {
+    readonly profileDirectory: string;
+    readonly sharedSessionsDirectory: string;
+    readonly platform: NodeJS.Platform;
+  }): Effect.fn.Return<boolean, never, FileSystem.FileSystem | Path.Path> {
+    const path = yield* Path.Path;
+    const acpDirectory = path.join(input.profileDirectory, "antigravity-acp");
+    const sharedRoot = path.resolve(input.sharedSessionsDirectory);
+    const lockPath = path.join(sharedRoot, ".migrate.lock");
+    const directoryType = input.platform === "win32" ? "junction" : "dir";
+
+    const alreadyLinked = yield* Effect.tryPromise({
+      try: async () => {
+        const sharedRootStat = await NodeFSP.lstat(sharedRoot).catch(() => undefined);
+        if (
+          sharedRootStat === undefined ||
+          sharedRootStat.isSymbolicLink() ||
+          !sharedRootStat.isDirectory()
+        ) {
+          return false;
+        }
+        for (const dirName of ANTIGRAVITY_SHARED_SESSION_DIRS) {
+          const target = path.resolve(sharedRoot, dirName);
+          const targetStat = await NodeFSP.lstat(target).catch(() => undefined);
+          if (
+            targetStat === undefined ||
+            targetStat.isSymbolicLink() ||
+            !targetStat.isDirectory()
+          ) {
+            return false;
+          }
+          const link = path.join(acpDirectory, dirName);
+          const linkStat = await NodeFSP.lstat(link).catch(() => undefined);
+          if (linkStat === undefined || !linkStat.isSymbolicLink()) {
+            return false;
+          }
+          const [targetReal, linkReal] = await Promise.all([
+            NodeFSP.realpath(target).catch(() => undefined),
+            NodeFSP.realpath(link).catch(() => undefined),
+          ]);
+          if (targetReal === undefined || linkReal !== targetReal) {
+            return false;
+          }
+        }
+        return true;
+      },
+      catch: () => false,
+    }).pipe(Effect.orElseSucceed(() => false));
+    if (alreadyLinked) return true;
+
+    const result = yield* Effect.tryPromise({
+      try: () =>
+        withSharedMigrationLock(sharedRoot, lockPath, async () => {
+          const sharedRootStat = await NodeFSP.lstat(sharedRoot).catch(() => undefined);
+          if (
+            sharedRootStat === undefined ||
+            sharedRootStat.isSymbolicLink() ||
+            !sharedRootStat.isDirectory()
+          ) {
+            return false;
+          }
+          let allVerified = true;
+          const createdLinks: Array<{
+            readonly link: string;
+            readonly backupPath?: string;
+            readonly keepBackup: boolean;
+          }> = [];
+          const rollbackCreatedLinks = async () => {
+            for (const item of [...createdLinks].reverse()) {
+              await NodeFSP.unlink(item.link).catch(() => undefined);
+              if (item.backupPath !== undefined) {
+                await NodeFSP.rename(item.backupPath, item.link).catch(() => undefined);
+              }
+            }
+          };
+          for (const dirName of ANTIGRAVITY_SHARED_SESSION_DIRS) {
+            const link = path.join(acpDirectory, dirName);
+            const target = path.resolve(sharedRoot, dirName);
+            let backupPath: string | undefined;
+            let keepBackup = false;
+            try {
+              await NodeFSP.mkdir(target, { recursive: true, mode: 0o700 });
+              const targetStat = await NodeFSP.lstat(target).catch(() => undefined);
+              if (
+                targetStat === undefined ||
+                targetStat.isSymbolicLink() ||
+                !targetStat.isDirectory()
+              ) {
+                allVerified = false;
+                break;
+              }
+              const targetReal = await NodeFSP.realpath(target);
+              const existingStat = await NodeFSP.lstat(link).catch(() => undefined);
+              if (existingStat !== undefined) {
+                if (existingStat.isSymbolicLink()) {
+                  const currentReal = await NodeFSP.realpath(link).catch(() => undefined);
+                  if (currentReal === targetReal) continue;
+                  await NodeFSP.unlink(link);
+                } else if (existingStat.isDirectory()) {
+                  const { hadConflict, hasUnresolvedDatabase } = await mergeDirectoryExclusive(
+                    link,
+                    target,
+                    path.join,
+                  );
+                  if (hasUnresolvedDatabase) {
+                    // All-or-nothing: keep all three directories isolated if conversations has an unresolved DB conflict.
+                    allVerified = false;
+                    break;
+                  }
+                  keepBackup = hadConflict;
+                  // oxlint-disable-next-line effecttsgo/global-date -- Runs inside non-Effect async junction helper.
+                  backupPath = `${link}.backup-${Date.now()}`;
+                  await NodeFSP.rename(link, backupPath);
+                } else {
+                  allVerified = false;
+                  break;
+                }
+              }
+              await NodeFSP.mkdir(path.dirname(link), { recursive: true });
+              await NodeFSP.symlink(target, link, directoryType);
+              const verifiedReal = await NodeFSP.realpath(link).catch(() => undefined);
+              if (verifiedReal !== targetReal) {
+                await NodeFSP.unlink(link).catch(() => undefined);
+                if (backupPath !== undefined) {
+                  await NodeFSP.rename(backupPath, link).catch(() => undefined);
+                }
+                allVerified = false;
+                break;
+              }
+              createdLinks.push({
+                link,
+                ...(backupPath === undefined ? {} : { backupPath }),
+                keepBackup,
+              });
+            } catch (error) {
+              if (backupPath !== undefined) {
+                const linkExists = await NodeFSP.lstat(link)
+                  .then(() => true)
+                  .catch(() => false);
+                if (!linkExists) {
+                  await NodeFSP.rename(backupPath, link).catch(() => undefined);
+                }
+              }
+              allVerified = false;
+              // oxlint-disable-next-line effecttsgo/global-console -- Runs inside non-Effect async junction helper.
+              console.warn("Antigravity shared session directory could not be linked.", {
+                link,
+                target,
+                error,
+              });
+              break;
+            }
+          }
+          if (!allVerified) {
+            await rollbackCreatedLinks();
+            return false;
+          }
+          // Only delete non-conflicting backups after all three shared junctions are verified.
+          for (const item of createdLinks) {
+            if (item.backupPath !== undefined && !item.keepBackup) {
+              await NodeFSP.rm(item.backupPath, { recursive: true }).catch(() => undefined);
+            }
+          }
+          return true;
+        }),
+      catch: (cause) => new AntigravitySkillLinkError({ link: sharedRoot, cause }),
+    }).pipe(
+      Effect.map((locked) => (locked.acquired ? locked.value : false)),
+      Effect.catch((error) =>
+        Effect.logWarning("Antigravity shared session migration lock failed.", {
+          sharedRoot,
+          error,
+        }).pipe(Effect.as(false)),
+      ),
+    );
+    return result;
+  },
+);
+
 export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
   readonly profileDirectory: string;
+  readonly sharedSessionsDirectory?: string;
+  readonly requireSharedSessions?: boolean;
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly runtimeExecutablePath?: string;
   readonly platform?: NodeJS.Platform;
@@ -511,44 +1055,53 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
   };
   const environment = antigravityEnvironment(profile, input.baseEnv ?? process.env, auth);
-  yield* Effect.gen(function* () {
-    const child = yield* spawner.spawn(
-      ChildProcess.make(helperExecutable, ["-e", browserHelperSource, "--", browserPreflightUrl], {
-        env: environment,
-        extendEnv: false,
-        shell: false,
+  const preflightCacheKey = `${platform}\0${helperExecutable}\0${browserCommand}`;
+  if (!verifiedBrowserPreflights.has(preflightCacheKey)) {
+    yield* Effect.gen(function* () {
+      const child = yield* spawner.spawn(
+        ChildProcess.make(
+          helperExecutable,
+          ["-e", browserHelperSource, "--", browserPreflightUrl],
+          {
+            env: environment,
+            extendEnv: false,
+            shell: false,
+            forceKillAfter: "2 seconds",
+          },
+        ),
+      );
+      const [stdout, stderr, exitCode] = yield* Effect.all(
+        [
+          collectUint8StreamText({ stream: child.stdout, maxBytes: 4_096 }),
+          collectUint8StreamText({ stream: child.stderr, maxBytes: 4_096 }),
+          child.exitCode,
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (
+        Number(exitCode) !== 0 ||
+        stdout.bytes !== 0 ||
+        stdout.truncated ||
+        stderr.truncated ||
+        stderr.text !== `${ANTIGRAVITY_AUTH_BROWSER_MARKER}"${browserPreflightUrl}"\n`
+      ) {
+        return yield* authSupportError("Antigravity browser suppression could not be verified.");
+      }
+      verifiedBrowserPreflights.add(preflightCacheKey);
+    }).pipe(
+      Effect.scoped,
+      Effect.timeoutOrElse({
+        duration: "30 seconds",
+        orElse: () =>
+          Effect.fail(authSupportError("Antigravity browser suppression verification timed out.")),
       }),
+      Effect.mapError((error) =>
+        error._tag === "AcpTransportError"
+          ? error
+          : authSupportError("Antigravity browser suppression could not be verified."),
+      ),
     );
-    const [stdout, stderr, exitCode] = yield* Effect.all(
-      [
-        collectUint8StreamText({ stream: child.stdout, maxBytes: 4_096 }),
-        collectUint8StreamText({ stream: child.stderr, maxBytes: 4_096 }),
-        child.exitCode,
-      ],
-      { concurrency: "unbounded" },
-    );
-    if (
-      Number(exitCode) !== 0 ||
-      stdout.bytes !== 0 ||
-      stdout.truncated ||
-      stderr.truncated ||
-      stderr.text !== `${ANTIGRAVITY_AUTH_BROWSER_MARKER}"${browserPreflightUrl}"\n`
-    ) {
-      return yield* authSupportError("Antigravity browser suppression could not be verified.");
-    }
-  }).pipe(
-    Effect.scoped,
-    Effect.timeoutOrElse({
-      duration: "30 seconds",
-      orElse: () =>
-        Effect.fail(authSupportError("Antigravity browser suppression verification timed out.")),
-    }),
-    Effect.mapError((error) =>
-      error._tag === "AcpTransportError"
-        ? error
-        : authSupportError("Antigravity browser suppression could not be verified."),
-    ),
-  );
+  }
 
   for (const directory of [geminiHome, acpDirectory]) {
     yield* fs
@@ -576,10 +1129,21 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
       ),
     );
   yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
+  let sharedSessionsReady: boolean | undefined;
+  if (input.sharedSessionsDirectory !== undefined) {
+    sharedSessionsReady = yield* linkAntigravitySharedSessions({
+      profileDirectory: geminiHome,
+      sharedSessionsDirectory: input.sharedSessionsDirectory,
+      platform,
+    });
+    if (!sharedSessionsReady && input.requireSharedSessions === true) {
+      return yield* authSupportError("Antigravity shared session storage could not be verified.");
+    }
+  }
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
   }
-  return profile;
+  return sharedSessionsReady === undefined ? profile : { ...profile, sharedSessionsReady };
 });
 
 export function buildAntigravityAcpSpawnInput(input: {

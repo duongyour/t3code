@@ -2943,6 +2943,7 @@ describe("storage cleanup reports and local file policies", () => {
     runCleanupTest(
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
+        const path = yield* Path.Path;
         const fixture = yield* cleanupFixture();
         fixture.setThreads([
           shell({ branch: "feature", worktreePath: fixture.worktree, archivedAt: at(-DAY_MS) }),
@@ -2951,7 +2952,8 @@ describe("storage cleanup reports and local file policies", () => {
         yield* fixture.fs.makeDirectory(`${fixture.worktree}/node_modules`);
         const report = yield* fixture.service.runNow;
         expect(report.entries).toEqual([
-          expect.objectContaining({ path: fixture.worktree, outcome: "kept" }),
+          expect.objectContaining({ path: path.resolve(fixture.worktree), outcome: "kept" }),
+          expect.objectContaining({ kind: "logs", outcome: "kept" }),
         ]);
         expect(yield* fixture.fs.exists(`${fixture.worktree}/node_modules`)).toBe(true);
       }),
