@@ -12251,7 +12251,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // After a retired wake releases its latch, a wake buffered behind it has had no offer of its own.
         const offerBufferedWake = Effect.fnUntraced(function* (nativeThreadId: string) {
           const messages = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
-          if (yield* holdsBufferedWake(nativeThreadId, messages))
+          const hasQueuedReports =
+            ((yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId)?.size ?? 0) >
+            0;
+          if (hasQueuedReports || (yield* holdsBufferedWake(nativeThreadId, messages)))
             yield* offerWakeContinuation(nativeThreadId);
         });
 
@@ -16345,7 +16348,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 }
                 if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
                   yield* handleSdkMessage({ query: querySession.query, message: lastResult });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
+                  const hasRemainingWakeReports =
+                    ((yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId)
+                      ?.size ?? 0) > 0;
+                  if (leavesLaterWake || hasRemainingWakeReports) {
+                    yield* offerBufferedWake(nativeThreadId);
+                  }
                   return;
                 }
                 const wakeStart = drained.findLast((entry) => isClaudeRootTurnFrame(entry));
@@ -16354,7 +16362,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 if (wakeAbsorbed || (hasOpaqueTaskNotification && !context.nativeWakeStarted)) {
                   const completedAt = yield* DateTime.now;
                   yield* finalizeActiveTurn({ context, status: "completed", completedAt });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
+                  const hasRemainingWakeReports =
+                    ((yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId)
+                      ?.size ?? 0) > 0;
+                  if (leavesLaterWake || hasRemainingWakeReports) {
+                    yield* offerBufferedWake(nativeThreadId);
+                  }
                 } else if (
                   context.nativeWakeStarted &&
                   !turnInput.resume &&

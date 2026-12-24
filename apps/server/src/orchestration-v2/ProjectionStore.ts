@@ -6670,8 +6670,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       AND julianday(r.completed_at) > julianday(${DateTime.formatIso(options.now)}, '-7 days')))`
                 : options.includeRotationCandidates
                   ? sql`((json_extract(item.payload_json, '$.failure.resetAt') IS NULL
-                      AND julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt'))) > julianday(${DateTime.formatIso(options.now)}, '-7 days'))
-                    OR julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt'))))
+                      AND julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt'))) > julianday(${DateTime.formatIso(options.now)}, '-1 day'))
+                    OR (julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt')))
+                      AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)}, '-1 day')))
             AND t.archived_at IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
             AND NOT EXISTS (

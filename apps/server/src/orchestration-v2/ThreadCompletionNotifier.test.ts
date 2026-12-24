@@ -3,9 +3,11 @@ import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import {
+  collectContinuationLineage,
   deferCompletionNotifyForBackgroundWork,
   getDeferredCompletionTargetIds,
   hasPendingCompletionTarget,
+  isUrgentCompletionMessageText,
   markBatchDelivered,
   recordBufferedBatchReport,
   registerCompletionNotify,
@@ -571,5 +573,42 @@ describe("ThreadCompletionNotifier background work deferral", () => {
     expect(restored).toHaveLength(0);
     expect(dispatched.some((item) => item.batchId === "batch:m7-phase-ttl")).toBe(true);
     markBatchDelivered("batch:m7-phase-ttl");
+  });
+
+  it("collectContinuationLineage walks notification.sourceRunId and accountRotationOfRunId", () => {
+    const runA = RunId.make("run:lin-a");
+    const runB = RunId.make("run:lin-b");
+    const runC = RunId.make("run:lin-c");
+    const runD = RunId.make("run:lin-d");
+    const lineage = collectContinuationLineage(
+      [
+        { id: runA },
+        { id: runB },
+        { id: runC, accountRotationOfRunId: runB },
+        { id: runD, steerFollowUpOfRunId: runC },
+      ],
+      [{ runId: runB, notification: { sourceRunId: runA } }],
+      runD,
+    );
+    expect([...lineage]).toEqual(expect.arrayContaining([runA, runB, runC, runD]));
+  });
+
+  it("isUrgentCompletionMessageText detects urgent markers after notification headers", () => {
+    expect(isUrgentCompletionMessageText("[P0] crash")).toBe(true);
+    expect(
+      isUrgentCompletionMessageText(
+        "@Worker-1 (completed):\n\n### Worker-1 (`abc`, completed)\n[urgent] need action",
+      ),
+    ).toBe(true);
+    expect(
+      isUrgentCompletionMessageText(
+        "Threads completed (@A, @B):\n\n### A (`a`, completed)\nAll good\n\n### B (`b`, completed)\n[critical] regression",
+      ),
+    ).toBe(true);
+    expect(
+      isUrgentCompletionMessageText(
+        "@Worker-1 (completed):\n\n### Worker-1 (`abc`, completed)\nFixed [P0] bug cleanly",
+      ),
+    ).toBe(false);
   });
 });

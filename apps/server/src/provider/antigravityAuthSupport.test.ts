@@ -627,7 +627,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* fs.writeFileString(path.join(sharedConversations, "conv-db.db"), "db-shared");
       yield* fs.makeDirectory(conversationsB, { recursive: true });
       yield* fs.writeFileString(path.join(conversationsB, "conv-2.pb"), "from-b");
-      yield* fs.writeFileString(path.join(conversationsB, "new-db.db"), "new-db-from-b");
+      yield* fs.writeFileString(path.join(conversationsB, "new-db.db"), "");
       yield* fs.writeFileString(path.join(conversationsB, "new-db.db-wal"), "new-wal-from-b");
 
       // Nested brain directory with one conflicting file and one unique file
@@ -667,9 +667,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       expect(yield* fs.exists(path.join(sharedConversations, "conv-db.db-wal"))).toBe(false);
       expect(yield* fs.readFileString(path.join(conversationsA, "conv-db.db"))).toBe("db-from-a");
       // Non-conflicting SQLite group from B is migrated atomically via staging.
-      expect(yield* fs.readFileString(path.join(sharedConversations, "new-db.db"))).toBe(
-        "new-db-from-b",
-      );
+      expect(yield* fs.readFileString(path.join(sharedConversations, "new-db.db"))).toBe("");
       expect(yield* fs.readFileString(path.join(sharedConversations, "new-db.db-wal"))).toBe(
         "new-wal-from-b",
       );
@@ -987,7 +985,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         const srcDb = path.join(srcConvDir, "session-j.db");
         const partialWal = path.join(dstConvDir, "session-j.db-wal");
         const journalPath = path.join(dstConvDir, ".migrate-journal-session-j.db.json");
-        yield* fs.writeFileString(srcDb, "full-source-db");
+        yield* fs.writeFileString(srcDb, "");
         yield* fs.writeFileString(partialWal, "partial-wal-from-crash");
         yield* fs.writeFileString(
           journalPath,
@@ -1009,9 +1007,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
 
         expect(yield* fs.exists(journalPath)).toBe(false);
         expect(yield* fs.exists(partialWal)).toBe(false);
-        expect(yield* fs.readFileString(path.join(dstConvDir, "session-j.db"))).toBe(
-          "full-source-db",
-        );
+        expect(yield* fs.readFileString(path.join(dstConvDir, "session-j.db"))).toBe("");
       }),
   );
 
@@ -1048,5 +1044,61 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       expect(yield* fs.exists(journalPath)).toBe(false);
       expect(yield* fs.readFileString(committedDb)).toBe("committed-bytes");
     }),
+  );
+
+  it.effect(
+    "aborts migration and keeps source profile isolated when SQLite quick_check fails",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped();
+        const profileDir = path.join(tempDir, "profile");
+        const sharedRoot = path.join(tempDir, "shared");
+        const srcConvDir = path.join(profileDir, "antigravity-acp", "conversations");
+        const dstConvDir = path.join(sharedRoot, "conversations");
+        yield* fs.makeDirectory(srcConvDir, { recursive: true });
+        const badDb = path.join(srcConvDir, "corrupt.db");
+        const corruptBytes = Buffer.concat([
+          Buffer.from("SQLite format 3\0", "utf8"),
+          Buffer.alloc(128, 0xff),
+        ]);
+        yield* fs.writeFile(badDb, corruptBytes);
+
+        const linked = yield* prepareAntigravityProfile({
+          profileDirectory: profileDir,
+          sharedSessionsDirectory: sharedRoot,
+        });
+
+        expect(linked.sharedSessionsReady).toBe(false);
+        expect(yield* fs.exists(badDb)).toBe(true);
+        expect(yield* fs.exists(path.join(dstConvDir, "corrupt.db"))).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "aborts migration and keeps source profile isolated when .db header is not SQLite",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped();
+        const profileDir = path.join(tempDir, "profile");
+        const sharedRoot = path.join(tempDir, "shared");
+        const srcConvDir = path.join(profileDir, "antigravity-acp", "conversations");
+        const dstConvDir = path.join(sharedRoot, "conversations");
+        yield* fs.makeDirectory(srcConvDir, { recursive: true });
+        const badHeaderDb = path.join(srcConvDir, "bad-header.db");
+        yield* fs.writeFileString(badHeaderDb, "NOT-A-SQLITE-FILE-HEADER");
+
+        const linked = yield* prepareAntigravityProfile({
+          profileDirectory: profileDir,
+          sharedSessionsDirectory: sharedRoot,
+        });
+
+        expect(linked.sharedSessionsReady).toBe(false);
+        expect(yield* fs.exists(badHeaderDb)).toBe(true);
+        expect(yield* fs.exists(path.join(dstConvDir, "bad-header.db"))).toBe(false);
+      }),
   );
 });

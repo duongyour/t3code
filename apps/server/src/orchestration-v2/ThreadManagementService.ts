@@ -4,6 +4,7 @@ import type {
 } from "@t3tools/contracts";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveThreadRotationPolicy } from "./AccountRotationService.ts";
+import { subscribeAccountRotationWaitingChange } from "./AccountRotationWorker.ts";
 import type {
   ActiveThreadListEntry,
   ProjectionRecordField,
@@ -1741,6 +1742,15 @@ const make = Effect.gen(function* () {
     const wait = Effect.scoped(
       Effect.gen(function* () {
         const graceWakeQueue = yield* Queue.sliding<void>(1);
+        const unsubscribeWaiting = subscribeAccountRotationWaitingChange((changedThreadId) => {
+          if (changedThreadId === null || changedThreadId === input.threadId) {
+            Queue.offerUnsafe(graceWakeQueue, undefined);
+          }
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribeWaiting));
+        // Re-evaluate immediately after subscribing so we never miss a cancellation between initial read and subscribe.
+        const postSubscribe = yield* readRuns.pipe(Effect.flatMap(evaluate));
+        if (postSubscribe.settled) return Option.some(Option.some(postSubscribe));
         let graceScheduledKey: string | undefined;
         const scheduleGraceWake = (key: string | undefined, ms: number | undefined) => {
           if (key === undefined || ms === undefined || graceScheduledKey === key) {

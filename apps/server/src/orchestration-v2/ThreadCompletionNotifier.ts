@@ -957,6 +957,87 @@ function formatMentionToken(title: string): string {
   return token.length > 0 ? token : sanitizeTitleForMarkdown(title);
 }
 
+export function createContinuationLineageResolver(
+  runs: ReadonlyArray<{
+    readonly id: RunId;
+    readonly accountRotationOfRunId?: RunId | undefined;
+    readonly restartContinuationOfRunId?: RunId | undefined;
+    readonly steerFollowUpOfRunId?: RunId | undefined;
+  }>,
+  messages: ReadonlyArray<{
+    readonly runId?: RunId | null | undefined;
+    readonly delegatedCompletion?: { readonly parentRunId?: RunId | undefined } | undefined;
+    readonly notification?: { readonly sourceRunId?: RunId | undefined } | undefined;
+  }>,
+): (startRunId: RunId) => ReadonlySet<RunId> {
+  const runsById = new Map(runs.map((run) => [run.id, run] as const));
+  const messagesByRun = new Map<RunId, Array<(typeof messages)[number]>>();
+  for (const message of messages) {
+    if (message.runId == null) continue;
+    const list = messagesByRun.get(message.runId) ?? [];
+    list.push(message);
+    messagesByRun.set(message.runId, list);
+  }
+  return (startRunId: RunId): ReadonlySet<RunId> => {
+    const lineage = new Set<RunId>([startRunId]);
+    const queue: Array<RunId> = [startRunId];
+    while (queue.length > 0) {
+      const currentId = queue.shift()!;
+      const current = runsById.get(currentId);
+      for (const parentRunId of [
+        current?.restartContinuationOfRunId,
+        current?.accountRotationOfRunId,
+        current?.steerFollowUpOfRunId,
+      ]) {
+        if (parentRunId !== undefined && !lineage.has(parentRunId)) {
+          lineage.add(parentRunId);
+          queue.push(parentRunId);
+        }
+      }
+      for (const message of messagesByRun.get(currentId) ?? []) {
+        const parentRunId =
+          message.delegatedCompletion?.parentRunId ?? message.notification?.sourceRunId;
+        if (parentRunId !== undefined && !lineage.has(parentRunId)) {
+          lineage.add(parentRunId);
+          queue.push(parentRunId);
+        }
+      }
+    }
+    return lineage;
+  };
+}
+
+export function collectContinuationLineage(
+  runs: Parameters<typeof createContinuationLineageResolver>[0],
+  messages: Parameters<typeof createContinuationLineageResolver>[1],
+  startRunId: RunId,
+): ReadonlySet<RunId> {
+  return createContinuationLineageResolver(runs, messages)(startRunId);
+}
+
+const URGENT_REPORT_SECTION_RE = /^\s*\[(urgent|critical|p0)\]/i;
+const NOTIFICATION_HEADER_RE =
+  /^(?:@[^\n]+\([^)]+\):|Threads (?:completed|finished) \([^\n]+\):)\s*\n+/i;
+const REPORT_HEADING_RE = /^### [^\n]+\n+/;
+
+export function isUrgentCompletionMessageText(text: string): boolean {
+  const withoutHeader = text.replace(NOTIFICATION_HEADER_RE, "");
+  return withoutHeader.split(/\n\n(?=### )|\n\n---\n\n/).some((section) => {
+    const stripped = section.replace(REPORT_HEADING_RE, "");
+    return stripped.split(/\n\n---\n\n/).some((part) => URGENT_REPORT_SECTION_RE.test(part));
+  });
+}
+
+export function isUrgentCompletionReport(report: {
+  readonly status?: CompletionTerminalStatus | undefined;
+  readonly finalMessage?: string | null | undefined;
+}): boolean {
+  return (
+    report.status === "failed" ||
+    (report.finalMessage != null && isUrgentCompletionMessageText(report.finalMessage))
+  );
+}
+
 export function formatCompletionNotificationMessage(
   reports: ReadyCompletionNotification["reports"],
 ): string {

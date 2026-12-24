@@ -465,15 +465,46 @@ const SQLITE_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
 
 function sqliteGroupBase(fileName: string): string | undefined {
   const lower = fileName.toLowerCase();
-  if (lower.endsWith(".db") || lower.endsWith(".sqlite")) return fileName;
+  if (lower.endsWith(".db") || lower.endsWith(".sqlite") || lower.endsWith(".sqlite3")) {
+    return fileName;
+  }
   for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
     if (lower.endsWith(suffix)) {
       const base = fileName.slice(0, -suffix.length);
       const baseLower = base.toLowerCase();
-      if (baseLower.endsWith(".db") || baseLower.endsWith(".sqlite")) return base;
+      if (
+        baseLower.endsWith(".db") ||
+        baseLower.endsWith(".sqlite") ||
+        baseLower.endsWith(".sqlite3")
+      ) {
+        return base;
+      }
     }
   }
   return undefined;
+}
+
+async function snapshotDirStats(
+  dirPath: string,
+  join: (...segments: string[]) => string,
+  prefix = "",
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const entries = await NodeFSP.readdir(dirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    const rel = prefix.length > 0 ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      const child = await snapshotDirStats(full, join, rel);
+      for (const [k, v] of child) result.set(k, v);
+    } else if (entry.isFile()) {
+      const st = await NodeFSP.stat(full);
+      result.set(rel, `${st.size}:${st.mtimeMs}`);
+    } else {
+      result.set(rel, "special");
+    }
+  }
+  return result;
 }
 
 const FILE_COMPARE_CHUNK_BYTES = 64 * 1024;
@@ -679,10 +710,99 @@ async function mergeDirectoryExclusive(
     let committed = false;
     try {
       await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
+      const beforeStats = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
       for (const entry of groupEntries) {
         const src = join(sourceDir, entry.name);
+        const st = await NodeFSP.stat(src);
+        beforeStats.set(entry.name, { size: st.size, mtimeMs: st.mtimeMs });
         const staged = join(stagingDir, entry.name);
         await NodeFSP.copyFile(src, staged, NodeFS.constants.COPYFILE_EXCL);
+      }
+      // Abort if any source file or sidecar changed while copying (active writer detected).
+      let sourceChanged = false;
+      const afterNames = (await NodeFSP.readdir(sourceDir).catch(() => [])).filter(
+        (name) => sqliteGroupBase(name) === base,
+      );
+      if (afterNames.length !== beforeStats.size) {
+        sourceChanged = true;
+      } else {
+        for (const [name, prev] of beforeStats) {
+          const st = await NodeFSP.stat(join(sourceDir, name)).catch(() => undefined);
+          if (st === undefined || st.size !== prev.size || st.mtimeMs !== prev.mtimeMs) {
+            sourceChanged = true;
+            break;
+          }
+        }
+      }
+      if (sourceChanged) {
+        hadConflict = true;
+        hasUnresolvedDatabase = true;
+        continue;
+      }
+      const stagedMainPath = join(stagingDir, base);
+      const mainStats = await NodeFSP.stat(stagedMainPath);
+      const lowerBase = base.toLowerCase();
+      const isMainDbExtension =
+        lowerBase.endsWith(".db") ||
+        lowerBase.endsWith(".sqlite") ||
+        lowerBase.endsWith(".sqlite3");
+      const headerBuf = await NodeFSP.open(stagedMainPath, "r").then(async (fh) => {
+        try {
+          const buf = Buffer.alloc(16);
+          const { bytesRead } = await fh.read(buf, 0, 16, 0);
+          return buf.subarray(0, bytesRead);
+        } finally {
+          await fh.close();
+        }
+      });
+      const hasSqliteHeader = headerBuf.toString("utf8") === "SQLite format 3\0";
+      if (isMainDbExtension && mainStats.size > 0 && !hasSqliteHeader) {
+        hadConflict = true;
+        hasUnresolvedDatabase = true;
+        continue;
+      }
+      if (hasSqliteHeader) {
+        let quickCheckOk = false;
+        try {
+          const nodeSqlite = (await import("node:sqlite")) as typeof import("node:sqlite");
+          const db = new nodeSqlite.DatabaseSync(stagedMainPath, { readOnly: true });
+          try {
+            const row = db.prepare("PRAGMA quick_check").get() as
+              | { readonly quick_check?: string }
+              | undefined;
+            quickCheckOk = row?.quick_check === "ok";
+          } finally {
+            db.close();
+          }
+        } catch {
+          quickCheckOk = false;
+        }
+        if (!quickCheckOk) {
+          hadConflict = true;
+          hasUnresolvedDatabase = true;
+          continue;
+        }
+      }
+      // Re-verify source metadata immediately before cutover so backups are kept if anything changed.
+      let cutoverSourceChanged = false;
+      const cutoverNames = (await NodeFSP.readdir(sourceDir).catch(() => [])).filter(
+        (name) => sqliteGroupBase(name) === base,
+      );
+      if (cutoverNames.length !== beforeStats.size) {
+        cutoverSourceChanged = true;
+      } else {
+        for (const [name, prev] of beforeStats) {
+          const st = await NodeFSP.stat(join(sourceDir, name)).catch(() => undefined);
+          if (st === undefined || st.size !== prev.size || st.mtimeMs !== prev.mtimeMs) {
+            cutoverSourceChanged = true;
+            break;
+          }
+        }
+      }
+      if (cutoverSourceChanged) {
+        hadConflict = true;
+        hasUnresolvedDatabase = true;
+        continue;
       }
       // Write the journal atomically before renaming any staged file into targetDir.
       await writeFileAtomic(
@@ -1018,6 +1138,9 @@ export const linkAntigravitySharedSessions = Effect.fn("linkAntigravitySharedSes
                   if (currentReal === targetReal) continue;
                   await NodeFSP.unlink(link);
                 } else if (existingStat.isDirectory()) {
+                  const beforeBackupSnapshot = await snapshotDirStats(link, path.join).catch(
+                    () => null,
+                  );
                   const { hadConflict, hasUnresolvedDatabase } = await mergeDirectoryExclusive(
                     link,
                     target,
@@ -1032,6 +1155,17 @@ export const linkAntigravitySharedSessions = Effect.fn("linkAntigravitySharedSes
                   // oxlint-disable-next-line effecttsgo/global-date -- Runs inside non-Effect async junction helper.
                   backupPath = `${link}.backup-${Date.now()}`;
                   await NodeFSP.rename(link, backupPath);
+                  const afterBackupSnapshot = await snapshotDirStats(backupPath, path.join).catch(
+                    () => null,
+                  );
+                  if (
+                    beforeBackupSnapshot === null ||
+                    afterBackupSnapshot === null ||
+                    beforeBackupSnapshot.size !== afterBackupSnapshot.size ||
+                    [...beforeBackupSnapshot].some(([k, v]) => afterBackupSnapshot.get(k) !== v)
+                  ) {
+                    keepBackup = true;
+                  }
                 } else {
                   allVerified = false;
                   break;

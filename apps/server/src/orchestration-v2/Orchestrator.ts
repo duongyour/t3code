@@ -1,5 +1,6 @@
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 import {
+  createContinuationLineageResolver,
   type CompletionTerminalStatus,
   deferCompletionNotifyForBackgroundWork,
   getDeferredCompletionTargetIds,
@@ -592,6 +593,10 @@ export interface OrchestratorV2Shape {
     threadId: ThreadId,
     includeResetWake: boolean,
   ) => Effect.Effect<boolean, OrchestratorProjectionError>;
+  readonly threadHoldsCompletion: (
+    threadId: ThreadId,
+    excludeRunId?: RunId,
+  ) => Effect.Effect<boolean>;
   readonly hasUnreadSteer: (
     threadId: ThreadId,
     messageId: MessageId,
@@ -2327,46 +2332,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (records === null) {
       return (runId: RunId): ReadonlySet<RunId> => new Set([runId]);
     }
-    const runsById = new Map(records.runs.map((run) => [run.id, run]));
-    const messagesByRun = Map.groupBy(records.messages, (message) => message.runId);
-    return (runId: RunId): ReadonlySet<RunId> => {
-      const lineage = new Set<RunId>([runId]);
-      const queue: Array<RunId> = [runId];
-      while (queue.length > 0) {
-        const currentId = queue.pop()!;
-        const current = runsById.get(currentId);
-        if (
-          current?.restartContinuationOfRunId !== undefined &&
-          !lineage.has(current.restartContinuationOfRunId)
-        ) {
-          lineage.add(current.restartContinuationOfRunId);
-          queue.push(current.restartContinuationOfRunId);
-        }
-        if (
-          current?.accountRotationOfRunId !== undefined &&
-          !lineage.has(current.accountRotationOfRunId)
-        ) {
-          lineage.add(current.accountRotationOfRunId);
-          queue.push(current.accountRotationOfRunId);
-        }
-        if (
-          current?.steerFollowUpOfRunId !== undefined &&
-          !lineage.has(current.steerFollowUpOfRunId)
-        ) {
-          lineage.add(current.steerFollowUpOfRunId);
-          queue.push(current.steerFollowUpOfRunId);
-        }
-        for (const message of messagesByRun.get(currentId) ?? []) {
-          const parentRunId =
-            message.delegatedCompletion?.parentRunId ?? message.notification?.sourceRunId;
-          if (parentRunId !== undefined && !lineage.has(parentRunId)) {
-            lineage.add(parentRunId);
-            queue.push(parentRunId);
-          }
-        }
-      }
-      return lineage;
-    };
+    return createContinuationLineageResolver(records.runs, records.messages);
   });
 
   const continuationLineageForRun = Effect.fnUntraced(function* (threadId: ThreadId, runId: RunId) {
@@ -2385,7 +2351,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         turnItemStatuses: ["pending"],
       })
       .pipe(Effect.catchCause(() => Effect.succeed(null)));
-    if (records === null) return false;
+    if (records === null) return true;
     const hasActiveRun = records.runs.some(
       (run) =>
         (excludeRunId === undefined || run.id !== excludeRunId) &&
@@ -20681,6 +20647,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return effectOutbox
           .hasPendingAccountRotation(threadId, includeResetWake)
           .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      },
+    ),
+    threadHoldsCompletion: Effect.fn("OrchestratorV2.threadHoldsCompletion")(
+      function (threadId, excludeRunId) {
+        return threadHoldsCompletion(threadId, excludeRunId);
       },
     ),
     listAppOwnedChildThreadIds: Effect.fn("OrchestratorV2.listAppOwnedChildThreadIds")(

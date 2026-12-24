@@ -11,6 +11,8 @@ import {
   formatCompletionNotificationMessage,
   hasCompletionNotifyEntry,
   hasPendingCompletion,
+  isUrgentCompletionMessageText,
+  isUrgentCompletionReport,
   markBatchDelivered,
   markBatchExpired,
   mergeCompletionNotificationMessages,
@@ -1914,16 +1916,32 @@ const make = Effect.gen(function* () {
         yield* Effect.sleep(Duration.millis(Math.max(0, plan.due - nowMs)));
         if (promotionTimers.get(threadId)?.token !== token) return;
         promotionTimers.delete(threadId);
-        const settings = yield* serverSettings.getSettings;
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+        if (settings === null) {
+          const retryNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          if (!promotionTimers.has(threadId)) {
+            scheduleReportPromotion(threadId, retryNowMs, false, retryNowMs + 15_000);
+          }
+          return;
+        }
         const mode =
           settings.reportModeByThread?.[threadId] ??
           (settings.threadIdentityByThread[threadId]?.role.trim().toLowerCase() === "main"
             ? "smart"
             : "group");
         if (mode !== "smart") return;
-        const records = yield* threadManagement.getThreadRecords(threadId, ["runs"], {
-          runStatuses: ["queued", "running"],
-        });
+        const records = yield* threadManagement
+          .getThreadRecords(threadId, ["runs"], {
+            runStatuses: ["queued", "running"],
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (records === null) {
+          const retryNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          if (!promotionTimers.has(threadId)) {
+            scheduleReportPromotion(threadId, retryNowMs, false, retryNowMs + 15_000);
+          }
+          return;
+        }
         const active = records.runs.find((run) => run.status === "running");
         const first = smartReportHead(records.runs);
         const checkNowMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -2171,13 +2189,7 @@ const make = Effect.gen(function* () {
                 scheduleReportPromotion(
                   notification.senderThreadId,
                   nowAttemptMs,
-                  enrichedReports.some(
-                    (report) =>
-                      report.status === "failed" ||
-                      (report.finalMessage ?? "")
-                        .split(/\n\n---\n\n/)
-                        .some((section) => /^\s*\[(urgent|critical|p0)\]/i.test(section)),
-                  ),
+                  enrichedReports.some(isUrgentCompletionReport),
                 );
               return finishDelivery();
             };
@@ -2458,20 +2470,24 @@ const make = Effect.gen(function* () {
                     run.restartContinuationOfRunId === entry.expectedRunId ||
                     run.accountRotationOfRunId === entry.expectedRunId,
                 );
-                const hasActiveOrQueuedRun = records.runs.some(
-                  (run) =>
-                    run.id !== entry.expectedRunId &&
-                    (run.status === "preparing" ||
-                      run.status === "starting" ||
-                      run.status === "running" ||
-                      run.status === "waiting" ||
-                      (run.status === "queued" &&
-                        (run.restartContinuationOfRunId !== undefined ||
-                          run.accountRotationOfRunId !== undefined))),
-                );
                 const settings = yield* serverSettings.getSettings.pipe(
                   Effect.orElseSucceed(() => null),
                 );
+                const holdsCompletion = Option.isSome(orchestratorOpt)
+                  ? yield* orchestratorOpt.value
+                      .threadHoldsCompletion(entry.targetThreadId, entry.expectedRunId)
+                      .pipe(Effect.orElseSucceed(() => false))
+                  : records.runs.some(
+                      (run) =>
+                        run.id !== entry.expectedRunId &&
+                        (run.status === "preparing" ||
+                          run.status === "starting" ||
+                          run.status === "running" ||
+                          run.status === "waiting" ||
+                          (run.status === "queued" &&
+                            (run.restartContinuationOfRunId !== undefined ||
+                              run.accountRotationOfRunId !== undefined))),
+                    );
                 const hasPendingRotation = Option.isSome(orchestratorOpt)
                   ? yield* orchestratorOpt.value
                       .hasPendingAccountRotation(
@@ -2480,7 +2496,7 @@ const make = Effect.gen(function* () {
                       )
                       .pipe(Effect.orElseSucceed(() => false))
                   : false;
-                if (hasContinuationRun || hasActiveOrQueuedRun || hasPendingRotation) {
+                if (hasContinuationRun || holdsCompletion || hasPendingRotation) {
                   deferCompletionNotifyForBackgroundWork({
                     targetThreadId: entry.targetThreadId,
                     runId: entry.expectedRunId,
@@ -2557,9 +2573,9 @@ const make = Effect.gen(function* () {
               : records.messages.find((m) => m.id === head.userMessageId);
           const isUrgent =
             headMessage !== undefined &&
-            headMessage.text
-              .split(/\n\n---\n\n/)
-              .some((section) => /^\s*\[(urgent|critical|p0)\]/i.test(section));
+            (isUrgentCompletionMessageText(headMessage.text) ||
+              /^### .+ \(`[^`]+`, failed\)$/m.test(headMessage.text) ||
+              /^[^\n]+\(failed\):/i.test(headMessage.text));
           scheduleReportPromotion(smartThreadId, restoreNowMs, isUrgent);
         }
       }).pipe(Effect.ignore),

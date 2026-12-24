@@ -11,7 +11,9 @@ import {
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { HttpClient } from "effect/http";
@@ -895,11 +897,58 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const inFlightSuggestions = new Map<
+    string,
+    Deferred.Deferred<MainReplySuggestResult, ApiQuotaError>
+  >();
+  const recentSuggestions = new Map<
+    string,
+    { readonly result: MainReplySuggestResult; readonly expiresAtMs: number }
+  >();
+  const SUGGEST_DEDUPE_TTL_MS = 15_000;
+
   return MainReplyAssistantService.of({
     suggest: Effect.fn("MainReplyAssistantService.suggestWithTimeout")(function* (
       input: MainReplySuggestInput,
     ) {
-      return yield* suggest(input).pipe(
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const latestRunRows = yield* sql<{ readonly run_id: string }>`
+        SELECT run_id
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${input.threadId}
+        ORDER BY ordinal DESC
+        LIMIT 1
+      `.pipe(Effect.orElseSucceed(() => []));
+      const dedupeKey = [
+        input.threadId,
+        latestRunRows[0]?.run_id ?? "none",
+        input.workersRunning === undefined ? "<undef>" : String(input.workersRunning),
+        input.preferredModel ?? "<undef>",
+        input.modelSelection?.instanceId ?? "<undef>",
+        input.modelSelection?.model ?? "<undef>",
+        input.rotationEnabled === undefined ? "<undef>" : String(input.rotationEnabled),
+        input.rotationGroupId === undefined
+          ? "<undef>"
+          : input.rotationGroupId === null
+            ? "<null>"
+            : `s:${input.rotationGroupId}`,
+        input.todoSummary ?? "<undef>",
+        input.systemPrompt ?? "<undef>",
+      ].join("\0");
+      const cached = recentSuggestions.get(dedupeKey);
+      if (cached !== undefined && cached.expiresAtMs > nowMs) {
+        return cached.result;
+      }
+      if (cached !== undefined) {
+        recentSuggestions.delete(dedupeKey);
+      }
+      const existing = inFlightSuggestions.get(dedupeKey);
+      if (existing !== undefined) {
+        return yield* Deferred.await(existing);
+      }
+      const deferred = yield* Deferred.make<MainReplySuggestResult, ApiQuotaError>();
+      inFlightSuggestions.set(dedupeKey, deferred);
+      const exit = yield* suggest(input).pipe(
         Effect.timeoutOrElse({
           duration: SUGGEST_TIMEOUT,
           orElse: () =>
@@ -907,7 +956,30 @@ const make = Effect.gen(function* () {
               new ApiQuotaError({ message: "Reply assistant timed out after 60 seconds." }),
             ),
         }),
+        Effect.exit,
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (inFlightSuggestions.get(dedupeKey) === deferred) {
+              inFlightSuggestions.delete(dedupeKey);
+            }
+          }),
+        ),
       );
+      if (Exit.isSuccess(exit)) {
+        const doneMs = DateTime.toEpochMillis(yield* DateTime.now);
+        if (recentSuggestions.size > 128) {
+          const oldest = recentSuggestions.keys().next().value;
+          if (oldest !== undefined) recentSuggestions.delete(oldest);
+        }
+        recentSuggestions.set(dedupeKey, {
+          result: exit.value,
+          expiresAtMs: doneMs + SUGGEST_DEDUPE_TTL_MS,
+        });
+        yield* Deferred.succeed(deferred, exit.value);
+        return exit.value;
+      }
+      yield* Deferred.done(deferred, exit);
+      return yield* Effect.failCause(exit.cause);
     }),
   });
 });

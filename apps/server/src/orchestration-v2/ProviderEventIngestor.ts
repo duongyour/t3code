@@ -298,6 +298,7 @@ export const layer: Layer.Layer<
     const completedTurnAnalytics = new Set<string>();
     const completedTurnNotify = new Set<string>();
     const seenTurnStepUsage = new Map<string, Set<string>>();
+    const capturedTurnTier = new Map<string, "free" | "paid">();
 
     const makeDomainEvent =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -1081,6 +1082,17 @@ export const layer: Layer.Layer<
                   for (const { event } of storedEvents) {
                     if (event.type !== "provider-turn.updated") continue;
                     const turnKey = `${input.providerInstanceId}:${event.payload.id}`;
+                    if (Option.isSome(apiQuotaOption) && !capturedTurnTier.has(turnKey)) {
+                      const scope = yield* apiQuotaOption.value
+                        .getUsageScope(input.providerInstanceId, event.payload.model ?? "")
+                        .pipe(Effect.orElseSucceed(() => null));
+                      if (capturedTurnTier.size > 4096) {
+                        const oldestKey = capturedTurnTier.keys().next().value;
+                        if (oldestKey !== undefined) capturedTurnTier.delete(oldestKey);
+                      }
+                      // Pin default "free" tier at turn start so mid-turn tier switches never misattribute usage.
+                      capturedTurnTier.set(turnKey, scope?.tier ?? "free");
+                    }
                     const step = event.payload.tokenUsage;
                     if (
                       step !== undefined &&
@@ -1109,6 +1121,8 @@ export const layer: Layer.Layer<
                   const key = `${input.providerInstanceId}:${providerTurn.id}`;
                   const trackedStepCount = seenTurnStepUsage.get(key)?.size ?? 0;
                   seenTurnStepUsage.delete(key);
+                  const capturedTier = capturedTurnTier.get(key);
+                  capturedTurnTier.delete(key);
                   const alreadyRecordedAnalytics = completedTurnAnalytics.has(key);
                   const alreadyNotified = completedTurnNotify.has(key);
                   if (alreadyRecordedAnalytics && alreadyNotified) return;
@@ -1165,6 +1179,7 @@ export const layer: Layer.Layer<
                           ...(inputTokens !== undefined ? { inputTokens } : {}),
                           ...(outputTokens !== undefined ? { outputTokens } : {}),
                           ...(totalTokens !== undefined ? { totalTokens } : {}),
+                          ...(capturedTier !== undefined ? { tier: capturedTier } : {}),
                           nowMs: turnNowMs,
                         });
                       }

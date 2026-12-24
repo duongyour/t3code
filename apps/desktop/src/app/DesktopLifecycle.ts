@@ -17,7 +17,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { stopChildProcessesBeforeExit, stopZygotesBeforeExit } from "./DesktopExitChildren.ts";
-import { getActiveBackendPids } from "../backend/DesktopBackendManager.ts";
+import { getActiveBackendProcessEntries } from "../backend/DesktopBackendManager.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -76,10 +76,44 @@ export class DesktopLifecycle extends Context.Service<
 const { logInfo: logLifecycleInfo, logError: logLifecycleError } =
   makeComponentLogger("desktop-lifecycle");
 
-function stopWindowsBackendProcessesBeforeExit(pids: ReadonlyArray<number>): ReadonlyArray<number> {
+function isWindowsProcessSameGeneration(pid: number, spawnedAtMs: number): boolean {
+  if (spawnedAtMs <= 0) return false;
+  try {
+    const script = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($null -eq $p) { 'MISSING' } else { [DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() }`;
+    const result = NodeChildProcess.spawnSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 2_000,
+      },
+    );
+    const out = (result.stdout ?? "").trim();
+    if (
+      result.error !== undefined ||
+      result.status !== 0 ||
+      out === "MISSING" ||
+      out.length === 0
+    ) {
+      return false;
+    }
+    const startMs = Number(out);
+    if (!Number.isFinite(startMs)) return false;
+    // Require exact process start time match (<= 100ms tolerance) to prevent PID reuse kills.
+    return Math.abs(startMs - spawnedAtMs) <= 100;
+  } catch {
+    return false;
+  }
+}
+
+function stopWindowsBackendProcessesBeforeExit(
+  entries: ReadonlyArray<{ readonly pid: number; readonly spawnedAtMs: number }>,
+): ReadonlyArray<number> {
   const killed: Array<number> = [];
-  for (const pid of pids) {
+  for (const { pid, spawnedAtMs } of entries) {
     if (!Number.isInteger(pid) || pid <= 0) continue;
+    if (!isWindowsProcessSameGeneration(pid, spawnedAtMs)) continue;
     try {
       const result = NodeChildProcess.spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
         stdio: "ignore",
@@ -365,7 +399,9 @@ export const make = DesktopLifecycle.of({
                 return;
               }
               if (environment.platform === "win32") {
-                const killed = stopWindowsBackendProcessesBeforeExit(getActiveBackendPids());
+                const killed = stopWindowsBackendProcessesBeforeExit(
+                  getActiveBackendProcessEntries(),
+                );
                 yield* Effect.annotateCurrentSpan({ killedChildPids: killed });
               }
             }).pipe(Effect.withSpan("desktop.lifecycle.exit", { attributes }));

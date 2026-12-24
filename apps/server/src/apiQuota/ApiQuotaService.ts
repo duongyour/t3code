@@ -172,6 +172,7 @@ export class ApiQuotaService extends Context.Service<
       readonly outputTokens?: number;
       readonly totalTokens?: number;
       readonly nowMs?: number;
+      readonly tier?: ApiQuotaTier;
     }) => Effect.Effect<void>;
     readonly recordRateLimitCooldown: (input: {
       readonly instanceId: string;
@@ -741,7 +742,7 @@ const make = Effect.gen(function* () {
           const persisted = yield* ensureInitializedUnlocked(nowMs).pipe(
             Effect.tap(() => pruneExpiredUsageRows(nowMs)),
             Effect.flatMap(() => {
-              const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
+              const tier: ApiQuotaTier = input.tier ?? tierCache.get(input.instanceId) ?? "free";
               const provider = resolveUsageProvider(tier, input.model, modelKey);
               const key = usageKey(input.instanceId, tier, provider, modelKey);
               return sql`

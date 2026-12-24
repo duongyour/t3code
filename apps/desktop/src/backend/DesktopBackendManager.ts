@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Capture real OS process StartTime without invoking mocked ChildProcessSpawner.
+import * as NodeChildProcess from "node:child_process";
 import * as Brand from "effect/Brand";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -29,6 +31,7 @@ import {
   type DesktopTelemetryControlMessage as DesktopTelemetryControlMessageValue,
   type DatabaseMigrationProgress,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   databaseMigrationProgress,
   isRunningDatabaseMigrations,
@@ -67,9 +70,20 @@ const { logWarning: logBackendProcessWarning } =
   DesktopObservability.makeComponentLogger("desktop-backend-process");
 
 const activeSpawnedBackendPids = new Set<number>();
+const activeSpawnedBackendStartMs = new Map<number, number>();
 
 export function getActiveBackendPids(): ReadonlyArray<number> {
   return [...activeSpawnedBackendPids];
+}
+
+export function getActiveBackendProcessEntries(): ReadonlyArray<{
+  readonly pid: number;
+  readonly spawnedAtMs: number;
+}> {
+  return [...activeSpawnedBackendPids].map((pid) => ({
+    pid,
+    spawnedAtMs: activeSpawnedBackendStartMs.get(pid) ?? 0,
+  }));
 }
 
 type BackendProcessLayerServices =
@@ -550,13 +564,35 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
         }),
     ),
   );
+  const platformOpt = yield* Effect.serviceOption(HostProcess.Platform);
+  const captureWinStartTimeMs = (pid: number): number => {
+    if (Option.getOrUndefined(platformOpt) !== "win32" || !Number.isInteger(pid) || pid <= 0) {
+      return 0;
+    }
+    try {
+      const script = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($null -ne $p) { [DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() }`;
+      const result = NodeChildProcess.spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", script],
+        { encoding: "utf8", windowsHide: true, timeout: 2_000 },
+      );
+      if (result.error !== undefined || result.status !== 0) return 0;
+      const parsed = Number((result.stdout ?? "").trim());
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    } catch {
+      return 0;
+    }
+  };
+  const spawnedAtMs = captureWinStartTimeMs(handle.pid);
   yield* Effect.acquireRelease(
     Effect.sync(() => {
       activeSpawnedBackendPids.add(handle.pid);
+      activeSpawnedBackendStartMs.set(handle.pid, spawnedAtMs);
     }),
     () =>
       Effect.sync(() => {
         activeSpawnedBackendPids.delete(handle.pid);
+        activeSpawnedBackendStartMs.delete(handle.pid);
       }),
   );
   // Drop the PID as soon as the child exits to narrow the Windows PID-reuse window.
@@ -565,6 +601,7 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     Effect.andThen(
       Effect.sync(() => {
         activeSpawnedBackendPids.delete(handle.pid);
+        activeSpawnedBackendStartMs.delete(handle.pid);
       }),
     ),
     Effect.forkScoped,
