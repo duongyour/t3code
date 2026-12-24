@@ -744,3 +744,217 @@ it.effect(
     }).pipe(Effect.provide(layer));
   },
 );
+
+it.effect("H2: waitForThread with untilDelegatedWorkSettled follows accountRotationOfRunId", () => {
+  const layer = makeLayer();
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const now = yield* DateTime.now;
+    const projectId = ProjectId.make("project:rot-wait");
+    const threadId = ThreadId.make("thread:rot-wait");
+
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("rot-wait:thread"),
+      threadId,
+      projectId,
+      title: "rot-wait",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("rot-wait:msg-a"),
+      threadId,
+      messageId: MessageId.make("rot-wait:msg-a"),
+      text: "Run A",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const runA = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    const runB = {
+      ...runA,
+      id: "run:rot-wait-b" as typeof runA.id,
+      ordinal: runA.ordinal + 1,
+      messageId: MessageId.make("rot-wait:msg-b"),
+      status: "running" as const,
+      accountRotationOfRunId: runA.id,
+    };
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("rot-wait:ra:fail"),
+          type: "run.updated",
+          threadId,
+          runId: runA.id,
+          occurredAt: now,
+          payload: { ...runA, status: "failed", startedAt: now, completedAt: now },
+        },
+        {
+          id: EventId.make("rot-wait:rb:create"),
+          type: "run.created",
+          threadId,
+          runId: runB.id,
+          occurredAt: now,
+          payload: runB,
+        },
+      ],
+    });
+
+    const waiter = yield* threads
+      .waitForThread({
+        projectId,
+        threadId,
+        runId: runA.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 60_000,
+      })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("50 millis");
+    expect(waiter.pollUnsafe()).toBeUndefined();
+
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("rot-wait:rb:done"),
+          type: "run.updated",
+          threadId,
+          runId: runB.id,
+          occurredAt: now,
+          payload: { ...runB, status: "completed", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+
+    const waited = yield* Fiber.join(waiter);
+    expect(waited.timedOut).toBe(false);
+    expect(waited.resultRun?.id).toBe(runB.id);
+    expect(waited.resultRun?.status).toBe("completed");
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "H5: Orchestrator blocks automatic rotation dispatch when limitRecovery.autoResume is false",
+  () => {
+    const layer = makeLayer();
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make("project:h5-guard");
+      const threadId = ThreadId.make("thread:h5-guard");
+      const altInstanceId = ProviderInstanceId.make("inst-alt-h5");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("h5:thread"),
+        threadId,
+        projectId,
+        title: "h5-guard",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("h5:msg-a"),
+        threadId,
+        messageId: MessageId.make("h5:msg-a"),
+        text: "Run A",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const projBefore = yield* orchestrator.getThreadProjection(threadId);
+      const runA = projBefore.runs[0]!;
+      const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("h5:err:item"),
+            type: "turn-item.updated",
+            threadId,
+            runId: runA.id,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("h5:err"),
+              threadId,
+              runId: runA.id,
+              nodeId: runA.rootNodeId,
+              providerThreadId: runA.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              type: "error",
+              status: "failed",
+              title: null,
+              startedAt: null,
+              completedAt: now,
+              updatedAt: now,
+              failure: {
+                class: "usage_limit",
+                message: "Quota exhausted",
+                code: null,
+                retryable: false,
+                resetAt,
+              },
+            },
+          },
+          {
+            id: EventId.make("h5:ra:fail"),
+            type: "run.updated",
+            threadId,
+            runId: runA.id,
+            occurredAt: now,
+            payload: { ...runA, status: "failed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("h5:limit"),
+        threadId,
+        limitRecovery: {
+          runId: runA.id,
+          resetAt,
+          autoResume: false,
+          snooze: false,
+        },
+      });
+
+      const exit = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("h5:rot-b"),
+          threadId,
+          messageId: MessageId.make("h5:msg-b"),
+          text: "Auto rotate",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          modelSelection: { ...modelSelection, instanceId: altInstanceId },
+          accountRotationOfRunId: runA.id,
+          createdBy: "agent",
+          creationSource: "server",
+        }),
+      );
+      expect(exit._tag).toBe("Success");
+      const projAfter = yield* orchestrator.getThreadProjection(threadId);
+      expect(projAfter.runs).toHaveLength(1);
+    }).pipe(Effect.provide(layer));
+  },
+);

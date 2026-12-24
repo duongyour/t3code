@@ -121,6 +121,7 @@ const isOwnBusyTurn = (turnKey: string, own: OwnBusyTurns) =>
     );
   });
 const UNLOAD_THREAD_TIMEOUT_MS = 10 * 1000;
+const UNLOAD_THREAD_OUTER_TIMEOUT_MS = UNLOAD_THREAD_TIMEOUT_MS + 5 * 1000;
 // Providers can announce a retry and never resume. Longer than any adapter's own stall handling.
 const PROVIDER_RETRY_STALL_TIMEOUT = Duration.minutes(15);
 type ProviderErrorItem = Extract<OrchestrationV2TurnItem, { readonly type: "error" }>;
@@ -4139,7 +4140,7 @@ export const layerWithOptions = (
                   const unloadThread = entry.exposedRuntime.unloadThread;
                   if (unloadThread !== undefined) {
                     yield* unloadThread({ providerThread: handoff, awaitClosed: true }).pipe(
-                      Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+                      Effect.timeout(UNLOAD_THREAD_OUTER_TIMEOUT_MS),
                     );
                   }
                 }),

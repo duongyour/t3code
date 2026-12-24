@@ -970,4 +970,83 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       expect(yield* fs.readFileString(dstPb)).toBe("different-shared-bytes");
     }),
   );
+
+  it.effect(
+    "recovers from a leftover migration journal inside targetDir without touching source",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped();
+        const profileDir = path.join(tempDir, "profile");
+        const sharedRoot = path.join(tempDir, "shared");
+        const srcConvDir = path.join(profileDir, "antigravity-acp", "conversations");
+        const dstConvDir = path.join(sharedRoot, "conversations");
+        yield* fs.makeDirectory(srcConvDir, { recursive: true });
+        yield* fs.makeDirectory(dstConvDir, { recursive: true });
+        const srcDb = path.join(srcConvDir, "session-j.db");
+        const partialWal = path.join(dstConvDir, "session-j.db-wal");
+        const journalPath = path.join(dstConvDir, ".migrate-journal-session-j.db.json");
+        yield* fs.writeFileString(srcDb, "full-source-db");
+        yield* fs.writeFileString(partialWal, "partial-wal-from-crash");
+        yield* fs.writeFileString(
+          journalPath,
+          JSON.stringify({
+            phase: "renaming",
+            moved: [
+              {
+                dst: partialWal,
+                fromStaging: path.join(dstConvDir, ".staging-session-j.db-x", "session-j.db-wal"),
+              },
+            ],
+          }),
+        );
+
+        yield* prepareAntigravityProfile({
+          profileDirectory: profileDir,
+          sharedSessionsDirectory: sharedRoot,
+        });
+
+        expect(yield* fs.exists(journalPath)).toBe(false);
+        expect(yield* fs.exists(partialWal)).toBe(false);
+        expect(yield* fs.readFileString(path.join(dstConvDir, "session-j.db"))).toBe(
+          "full-source-db",
+        );
+      }),
+  );
+
+  it.effect("keeps destination files when recovering a committed migration journal", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped();
+      const profileDir = path.join(tempDir, "profile");
+      const sharedRoot = path.join(tempDir, "shared");
+      const srcConvDir = path.join(profileDir, "antigravity-acp", "conversations");
+      const dstConvDir = path.join(sharedRoot, "conversations");
+      yield* fs.makeDirectory(srcConvDir, { recursive: true });
+      yield* fs.makeDirectory(dstConvDir, { recursive: true });
+      const committedDb = path.join(dstConvDir, "session-c.db");
+      const journalPath = path.join(dstConvDir, ".migrate-journal-session-c.db.json");
+      yield* fs.writeFileString(path.join(srcConvDir, "session-c.db"), "committed-bytes");
+      yield* fs.writeFileString(committedDb, "committed-bytes");
+      yield* fs.writeFileString(
+        journalPath,
+        JSON.stringify({
+          phase: "committed",
+          moved: [
+            { dst: committedDb, fromStaging: path.join(dstConvDir, ".staging-c", "session-c.db") },
+          ],
+        }),
+      );
+
+      yield* prepareAntigravityProfile({
+        profileDirectory: profileDir,
+        sharedSessionsDirectory: sharedRoot,
+      });
+
+      expect(yield* fs.exists(journalPath)).toBe(false);
+      expect(yield* fs.readFileString(committedDb)).toBe("committed-bytes");
+    }),
+  );
 });

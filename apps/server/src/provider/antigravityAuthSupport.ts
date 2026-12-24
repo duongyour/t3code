@@ -526,16 +526,74 @@ async function copyFileExclusiveSafe(
   }
 }
 
+async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+  const tempPath = `${filePath}.tmp-${NodeCrypto.randomUUID()}`;
+  await NodeFSP.writeFile(tempPath, content, { mode: 0o600 });
+  try {
+    await NodeFSP.rename(tempPath, filePath);
+  } catch (error) {
+    await NodeFSP.unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function mergeDirectoryExclusive(
   sourceDir: string,
   targetDir: string,
   join: (...segments: string[]) => string,
 ): Promise<{ readonly hadConflict: boolean; readonly hasUnresolvedDatabase: boolean }> {
   await NodeFSP.mkdir(targetDir, { recursive: true, mode: 0o700 });
-  // Under the migration lock, clean leftover staging dirs only inside targetDir (never sourceDir).
+  // Recover leftover journals before removing staging dirs, only inside targetDir.
   const initialTargetEntries = await NodeFSP.readdir(targetDir, { withFileTypes: true }).catch(
     () => [],
   );
+  const resolvedTargetDir = await NodeFSP.realpath(targetDir).catch(() => targetDir);
+  for (const targetEntry of initialTargetEntries) {
+    if (
+      targetEntry.isFile() &&
+      targetEntry.name.startsWith(".migrate-journal-") &&
+      targetEntry.name.endsWith(".json")
+    ) {
+      const journalPath = join(targetDir, targetEntry.name);
+      const journalBase = targetEntry.name.slice(".migrate-journal-".length, -".json".length);
+      try {
+        const raw = await NodeFSP.readFile(journalPath, "utf8");
+        const journal = JSON.parse(raw) as {
+          readonly phase?: unknown;
+          readonly moved?: ReadonlyArray<{
+            readonly dst?: unknown;
+            readonly fromStaging?: unknown;
+          }>;
+        };
+        if (journal.phase !== "committed" && Array.isArray(journal.moved)) {
+          for (const item of journal.moved) {
+            if (typeof item?.dst !== "string" || typeof item?.fromStaging !== "string") continue;
+            const dstName = item.dst.split(/[\\/]/).at(-1) ?? "";
+            if (sqliteGroupBase(dstName) !== journalBase) continue;
+            const resolvedDstParent = await NodeFSP.realpath(join(item.dst, "..")).catch(
+              () => undefined,
+            );
+            if (resolvedDstParent !== resolvedTargetDir) continue;
+            const stagingDir = join(item.fromStaging, "..");
+            const stagingName = stagingDir.split(/[\\/]/).at(-1) ?? "";
+            if (!stagingName.startsWith(`.staging-${journalBase}-`)) continue;
+            const resolvedStagingParent = await NodeFSP.realpath(join(stagingDir, "..")).catch(
+              () => undefined,
+            );
+            if (resolvedStagingParent !== resolvedTargetDir) continue;
+            const stagingStillExists =
+              (await NodeFSP.lstat(item.fromStaging).catch(() => undefined)) !== undefined;
+            if (!stagingStillExists) {
+              await NodeFSP.unlink(item.dst).catch(() => undefined);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed journal and remove it below so retry can proceed cleanly.
+      }
+      await NodeFSP.unlink(journalPath).catch(() => undefined);
+    }
+  }
   for (const targetEntry of initialTargetEntries) {
     if (targetEntry.isDirectory() && targetEntry.name.startsWith(".staging-")) {
       await NodeFSP.rm(join(targetDir, targetEntry.name), { recursive: true, force: true }).catch(
@@ -615,7 +673,10 @@ async function mergeDirectoryExclusive(
       continue;
     }
     const stagingDir = join(targetDir, `.staging-${base}-${NodeCrypto.randomUUID()}`);
+    const journalPath = join(targetDir, `.migrate-journal-${base}.json`);
     const copiedTargets: Array<string> = [];
+    const movedJournal: Array<{ readonly dst: string; readonly fromStaging: string }> = [];
+    let committed = false;
     try {
       await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
       for (const entry of groupEntries) {
@@ -623,6 +684,11 @@ async function mergeDirectoryExclusive(
         const staged = join(stagingDir, entry.name);
         await NodeFSP.copyFile(src, staged, NodeFS.constants.COPYFILE_EXCL);
       }
+      // Write the journal atomically before renaming any staged file into targetDir.
+      await writeFileAtomic(
+        journalPath,
+        JSON.stringify({ phase: "renaming", moved: movedJournal }),
+      );
       // Move sidecars first and main DB file last so an incomplete DB is never visible.
       const ordered = [
         ...groupEntries.filter((entry) => entry.name !== base),
@@ -631,11 +697,30 @@ async function mergeDirectoryExclusive(
       for (const entry of ordered) {
         const staged = join(stagingDir, entry.name);
         const dst = join(targetDir, entry.name);
+        movedJournal.push({ dst, fromStaging: staged });
+        await writeFileAtomic(
+          journalPath,
+          JSON.stringify({ phase: "renaming", moved: movedJournal }),
+        );
         await NodeFSP.rename(staged, dst);
         copiedTargets.push(dst);
       }
+      await writeFileAtomic(
+        journalPath,
+        JSON.stringify({ phase: "committed", moved: movedJournal }),
+      );
+      committed = true;
+      const journalUnlinked = await NodeFSP.unlink(journalPath)
+        .then(() => true)
+        .catch(() => false);
+      if (!journalUnlinked) {
+        hadConflict = true;
+      }
     } catch (error) {
-      await Promise.all(copiedTargets.map((dst) => NodeFSP.unlink(dst).catch(() => undefined)));
+      if (!committed) {
+        await Promise.all(copiedTargets.map((dst) => NodeFSP.unlink(dst).catch(() => undefined)));
+        await NodeFSP.unlink(journalPath).catch(() => undefined);
+      }
       throw error;
     } finally {
       await NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);

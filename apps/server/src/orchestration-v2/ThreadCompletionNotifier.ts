@@ -196,35 +196,25 @@ function serializeBatch(batch: CompletionNotifyBatch): PersistedCompletionNotify
   };
 }
 
-let lastPersistencePromise: Promise<void> = Promise.resolve();
-
-export function getLastCompletionPersistencePromise(): Promise<void> {
-  return lastPersistencePromise;
-}
-
-function persistBatchUpsert(batch: CompletionNotifyBatch, updatedAtMs: number): void {
+function persistBatchUpsert(batch: CompletionNotifyBatch, updatedAtMs: number): Promise<void> {
   if (registeredPersistence === null) {
-    lastPersistencePromise = Promise.resolve();
-    return;
+    return Promise.resolve();
   }
   try {
-    lastPersistencePromise = Promise.resolve(
-      registeredPersistence.upsert(serializeBatch(batch), updatedAtMs),
-    );
+    return Promise.resolve(registeredPersistence.upsert(serializeBatch(batch), updatedAtMs));
   } catch (error) {
-    lastPersistencePromise = Promise.reject(error);
+    return Promise.reject(error);
   }
 }
 
-function persistBatchRemove(batchId: string): void {
+function persistBatchRemove(batchId: string): Promise<void> {
   if (registeredPersistence === null) {
-    lastPersistencePromise = Promise.resolve();
-    return;
+    return Promise.resolve();
   }
   try {
-    lastPersistencePromise = Promise.resolve(registeredPersistence.remove(batchId));
+    return Promise.resolve(registeredPersistence.remove(batchId));
   } catch (error) {
-    lastPersistencePromise = Promise.reject(error);
+    return Promise.reject(error);
   }
 }
 
@@ -240,10 +230,26 @@ export function restoreCompletionNotifyBatches(
 ): ReadonlyArray<CompletionNotifyBatch> {
   const restored: CompletionNotifyBatch[] = [];
   for (const raw of persistedBatches) {
-    if (
-      (nowMs > 0 && raw.createdAtMs > 0 && nowMs - raw.createdAtMs >= BATCH_WORK_TTL_MS) ||
-      (raw.createdAtMs <= 0 && nowMs <= 0)
-    ) {
+    const deliveryStartedAtMs = raw.entries.reduce<number | undefined>(
+      (earliest, item) =>
+        item.deliveryStartedAtMs === undefined
+          ? earliest
+          : earliest === undefined
+            ? item.deliveryStartedAtMs
+            : Math.min(earliest, item.deliveryStartedAtMs),
+      undefined,
+    );
+    const expiredByDelivery =
+      deliveryStartedAtMs !== undefined &&
+      deliveryStartedAtMs > 0 &&
+      nowMs > 0 &&
+      nowMs - deliveryStartedAtMs >= BATCH_TTL_MS;
+    const expiredByWork =
+      deliveryStartedAtMs === undefined &&
+      nowMs > 0 &&
+      raw.createdAtMs > 0 &&
+      nowMs - raw.createdAtMs >= BATCH_WORK_TTL_MS;
+    if (expiredByDelivery || expiredByWork || (raw.createdAtMs <= 0 && nowMs <= 0)) {
       persistBatchRemove(raw.batchId);
       continue;
     }
@@ -307,7 +313,17 @@ export function restoreCompletionNotifyBatches(
 function evictExpiredBatches(nowMs: number): void {
   if (nowMs <= 0) return;
   for (const [id, batch] of delivering) {
-    if (batch.createdAtMs > 0 && nowMs - batch.createdAtMs >= BATCH_TTL_MS) {
+    const deliveryStartedAtMs = Array.from(batch.batch.entries.values()).reduce<number | undefined>(
+      (earliest, item) =>
+        item.deliveryStartedAtMs === undefined
+          ? earliest
+          : earliest === undefined
+            ? item.deliveryStartedAtMs
+            : Math.min(earliest, item.deliveryStartedAtMs),
+      undefined,
+    );
+    const budgetStart = deliveryStartedAtMs ?? batch.createdAtMs;
+    if (budgetStart > 0 && nowMs - budgetStart >= BATCH_TTL_MS) {
       delivering.delete(id);
     }
   }
@@ -334,6 +350,7 @@ function evictExpiredBatches(nowMs: number): void {
 function finalizeBatchIfReady(
   batch: CompletionNotifyBatch,
   updatedAtMs = batch.createdAtMs,
+  persistencePromises?: Array<Promise<void>>,
 ): ReadyCompletionNotification | null {
   for (const item of batch.entries.values()) {
     if (!item.done) return null;
@@ -351,7 +368,10 @@ function finalizeBatchIfReady(
     batch,
   });
   // Keep persisted until the dispatcher confirms delivery so restarts replay undelivered batches.
-  persistBatchUpsert(batch, updatedAtMs);
+  const upsertPromise = persistBatchUpsert(batch, updatedAtMs);
+  if (persistencePromises !== undefined) {
+    persistencePromises.push(upsertPromise);
+  }
   const deliveryStartedAtMs = Array.from(batch.entries.values()).reduce<number | undefined>(
     (earliest, item) =>
       item.deliveryStartedAtMs === undefined
@@ -455,8 +475,8 @@ export function registerCompletionNotify(input: {
   readonly preserveExistingBatchIfSameRun?: boolean;
   readonly nowMs?: number;
   readonly nonce?: string;
-}): void {
-  if (input.senderThreadId === input.targetThreadId) return;
+}): Promise<void> {
+  if (input.senderThreadId === input.targetThreadId) return Promise.resolve();
   const nowMs = input.nowMs ?? 0;
   if (nowMs > 0) evictExpiredBatches(nowMs);
   const existingBatchKeys = targetToBatchKeys.get(input.targetThreadId);
@@ -483,8 +503,7 @@ export function registerCompletionNotify(input: {
         existingEntry.targetTitle = input.targetTitle;
         existingEntry.forcedByCaller =
           existingEntry.forcedByCaller || input.forcedByCaller === true;
-        persistBatchUpsert(previousBatch, nowMs);
-        return;
+        return persistBatchUpsert(previousBatch, nowMs);
       }
       // Only move an existing entry when it tracks the same run (or an untyped run).
       if (
@@ -526,6 +545,7 @@ export function registerCompletionNotify(input: {
     };
     batches.set(input.batchKey, batch);
   }
+  let persistencePromise: Promise<void>;
   const targetEntryKey = entryKeyFor(input.targetThreadId, input.expectedRunId ?? null);
   const existing = batch.entries.get(targetEntryKey);
   if (
@@ -536,7 +556,7 @@ export function registerCompletionNotify(input: {
     existing.targetTitle = input.targetTitle;
     existing.forcedByCaller = existing.forcedByCaller || input.forcedByCaller === true;
     addTargetBatchKey(input.targetThreadId, input.batchKey);
-    persistBatchUpsert(batch, nowMs);
+    persistencePromise = persistBatchUpsert(batch, nowMs);
   } else {
     batch.entries.set(targetEntryKey, {
       targetThreadId: input.targetThreadId,
@@ -549,11 +569,12 @@ export function registerCompletionNotify(input: {
       bufferedMessages: [],
     });
     addTargetBatchKey(input.targetThreadId, input.batchKey);
-    persistBatchUpsert(batch, nowMs);
+    persistencePromise = persistBatchUpsert(batch, nowMs);
   }
   for (const flushed of flushedPrevious) {
     dispatchNotification(flushed);
   }
+  return persistencePromise;
 }
 
 export function unregisterCompletionNotify(input: {
@@ -561,12 +582,12 @@ export function unregisterCompletionNotify(input: {
   readonly targetThreadId: ThreadId;
   readonly expectedRunId?: RunId | null;
   readonly nowMs?: number;
-}): boolean {
+}): Promise<void> {
   const nowMs = input.nowMs ?? 0;
   if (nowMs > 0) evictExpiredBatches(nowMs);
   const existingBatchKeys = targetToBatchKeys.get(input.targetThreadId);
-  if (existingBatchKeys === undefined) return false;
-  let removed = false;
+  if (existingBatchKeys === undefined) return Promise.resolve();
+  const persistencePromises: Array<Promise<void>> = [];
   const flushedList: ReadyCompletionNotification[] = [];
   for (const batchKey of Array.from(existingBatchKeys)) {
     const batch = batches.get(batchKey);
@@ -586,27 +607,28 @@ export function unregisterCompletionNotify(input: {
     ) {
       continue;
     }
-    removed = true;
     batch.entries.delete(matchedKey);
     if (!batchHasPendingTarget(batch, input.targetThreadId)) {
       removeTargetBatchKey(input.targetThreadId, batchKey);
     }
     if (batch.entries.size === 0) {
       batches.delete(batchKey);
-      persistBatchRemove(batch.batchId);
+      persistencePromises.push(persistBatchRemove(batch.batchId));
     } else {
-      const flushed = finalizeBatchIfReady(batch, nowMs);
+      const flushed = finalizeBatchIfReady(batch, nowMs, persistencePromises);
       if (flushed !== null) {
         flushedList.push(flushed);
       } else {
-        persistBatchUpsert(batch, nowMs);
+        persistencePromises.push(persistBatchUpsert(batch, nowMs));
       }
     }
   }
   for (const flushed of flushedList) {
     dispatchNotification(flushed);
   }
-  return removed;
+  return persistencePromises.length === 0
+    ? Promise.resolve()
+    : Promise.all(persistencePromises).then(() => undefined);
 }
 
 function boundBufferedMessages(messages: ReadonlyArray<string>): string[] {

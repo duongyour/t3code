@@ -27,6 +27,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import * as ApiQuotaService from "../apiQuota/ApiQuotaService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -48,6 +49,41 @@ interface WaitingRotationEntry {
   readonly kind: "reset-wake" | "retry-dispatch";
   readonly wasPostResetWake?: boolean;
   readonly generation?: number;
+  readonly tier?: "free" | "paid";
+}
+
+function collectContinuationOfRunIds(
+  runs: ReadonlyArray<{
+    readonly id: RunId;
+    readonly accountRotationOfRunId?: RunId | undefined;
+    readonly restartContinuationOfRunId?: RunId | undefined;
+  }>,
+  startRunId: RunId,
+): ReadonlySet<RunId> {
+  const byId = new Map(runs.map((run) => [run.id, run] as const));
+  const ancestors = new Set<RunId>();
+  const queue: Array<RunId> = [startRunId];
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const current = byId.get(currentId);
+    if (
+      current?.accountRotationOfRunId !== undefined &&
+      current.accountRotationOfRunId !== startRunId &&
+      !ancestors.has(current.accountRotationOfRunId)
+    ) {
+      ancestors.add(current.accountRotationOfRunId);
+      queue.push(current.accountRotationOfRunId);
+    }
+    if (
+      current?.restartContinuationOfRunId !== undefined &&
+      current.restartContinuationOfRunId !== startRunId &&
+      !ancestors.has(current.restartContinuationOfRunId)
+    ) {
+      ancestors.add(current.restartContinuationOfRunId);
+      queue.push(current.restartContinuationOfRunId);
+    }
+  }
+  return ancestors;
 }
 
 const MAX_RECORDED_RUNS = 1_000;
@@ -67,6 +103,7 @@ export class AccountRotationWorker extends Context.Service<
       const threads = yield* ThreadManagement.ThreadManagementService;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const rotationService = yield* AccountRotationService.AccountRotationService;
+      const apiQuotaOption = yield* Effect.serviceOption(ApiQuotaService.ApiQuotaService);
       const providerRegistryOption = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
       const sqlOption = yield* Effect.serviceOption(SqlClient.SqlClient);
 
@@ -88,8 +125,12 @@ export class AccountRotationWorker extends Context.Service<
             target_instance_id TEXT NOT NULL,
             kind TEXT NOT NULL,
             was_post_reset_wake INTEGER NOT NULL DEFAULT 0,
-            generation INTEGER NOT NULL DEFAULT 0
+            generation INTEGER NOT NULL DEFAULT 0,
+            tier TEXT
           )
+        `.pipe(Effect.ignore);
+        yield* sql`
+          ALTER TABLE account_rotation_waiting ADD COLUMN tier TEXT
         `.pipe(Effect.ignore);
         const rows = yield* sql<{
           readonly thread_id: string;
@@ -99,12 +140,14 @@ export class AccountRotationWorker extends Context.Service<
           readonly kind: string;
           readonly was_post_reset_wake: number;
           readonly generation: number;
+          readonly tier?: string | null;
         }>`SELECT * FROM account_rotation_waiting`.pipe(Effect.orElseSucceed(() => []));
         if (rows.length > 0) {
           yield* Ref.update(waitingRef, (map) => {
             const next = new Map(map);
             for (const row of rows) {
               const kind = row.kind === "retry-dispatch" ? "retry-dispatch" : "reset-wake";
+              const tier = row.tier === "paid" ? "paid" : row.tier === "free" ? "free" : undefined;
               next.set(row.thread_id as ThreadId, {
                 threadId: row.thread_id as ThreadId,
                 failedRunId: row.failed_run_id as RunId,
@@ -113,6 +156,7 @@ export class AccountRotationWorker extends Context.Service<
                 kind,
                 ...(Number(row.was_post_reset_wake) !== 0 ? { wasPostResetWake: true } : {}),
                 ...(Number(row.generation) > 0 ? { generation: Number(row.generation) } : {}),
+                ...(tier !== undefined ? { tier } : {}),
               });
             }
             return next;
@@ -122,6 +166,18 @@ export class AccountRotationWorker extends Context.Service<
       const needsScanRef = yield* Ref.make(true);
       const evalQueue = yield* Queue.unbounded<ThreadId>();
       const recordedFailureRuns = new Set<RunId>();
+      const capturedTierByRun = new Map<RunId, "free" | "paid">();
+      const captureRunTier = (runId: RunId, tier: "free" | "paid" | undefined) => {
+        const existing = capturedTierByRun.get(runId);
+        if (existing !== undefined) return existing;
+        if (tier === undefined) return undefined;
+        if (capturedTierByRun.size >= MAX_RECORDED_RUNS) {
+          const oldest = capturedTierByRun.keys().next().value;
+          if (oldest !== undefined) capturedTierByRun.delete(oldest);
+        }
+        capturedTierByRun.set(runId, tier);
+        return tier;
+      };
 
       // Track in-flight queued evaluations so tests can drain deterministically without sleeps.
       interface TrackerState {
@@ -167,7 +223,8 @@ export class AccountRotationWorker extends Context.Service<
                     target_instance_id,
                     kind,
                     was_post_reset_wake,
-                    generation
+                    generation,
+                    tier
                   ) VALUES (
                     ${entry.threadId},
                     ${entry.failedRunId},
@@ -175,7 +232,8 @@ export class AccountRotationWorker extends Context.Service<
                     ${entry.targetInstanceId},
                     ${entry.kind},
                     ${entry.wasPostResetWake === true ? 1 : 0},
-                    ${entry.generation ?? 0}
+                    ${entry.generation ?? 0},
+                    ${entry.tier ?? null}
                   )
                   ON CONFLICT(thread_id) DO UPDATE SET
                     failed_run_id = excluded.failed_run_id,
@@ -183,7 +241,8 @@ export class AccountRotationWorker extends Context.Service<
                     target_instance_id = excluded.target_instance_id,
                     kind = excluded.kind,
                     was_post_reset_wake = excluded.was_post_reset_wake,
-                    generation = excluded.generation
+                    generation = excluded.generation,
+                    tier = excluded.tier
                 `.pipe(Effect.ignore)
               : Effect.void,
           ),
@@ -302,6 +361,18 @@ export class AccountRotationWorker extends Context.Service<
           projection.providerThreads.find((thread) => thread.id === latestRun.providerThreadId)
             ?.driver;
 
+        const existingWait = (yield* Ref.get(waitingRef)).get(threadId);
+        const alreadyCapturedTier =
+          (existingWait?.failedRunId === latestRun.id ? existingWait.tier : undefined) ??
+          capturedTierByRun.get(latestRun.id);
+        const rawScope =
+          alreadyCapturedTier === undefined && Option.isSome(apiQuotaOption)
+            ? yield* apiQuotaOption.value
+                .getUsageScope(latestRun.providerInstanceId, latestRun.modelSelection.model)
+                .pipe(Effect.orElseSucceed(() => null))
+            : null;
+        const capturedTier = captureRunTier(latestRun.id, alreadyCapturedTier ?? rawScope?.tier);
+
         const runCompletedAtMs =
           latestRun.completedAt !== null ? DateTime.toEpochMillis(latestRun.completedAt) : nowMs;
         const resetMs = Date.parse(failure.resetAt ?? "");
@@ -322,14 +393,45 @@ export class AccountRotationWorker extends Context.Service<
             ...(failedProvider?.models === undefined ? {} : { models: failedProvider.models }),
             resetAt: failure.resetAt,
             nowMs,
+            ...(capturedTier !== undefined ? { tier: capturedTier } : {}),
           });
         }
 
-        const existingWait = (yield* Ref.get(waitingRef)).get(threadId);
+        const continuationOfRunIds = collectContinuationOfRunIds(projection.runs, latestRun.id);
+        const notifyTerminalFailure = () =>
+          triggerCompletionNotify({
+            targetThreadId: threadId,
+            runId: latestRun.id,
+            status: "failed",
+            finalMessage: null,
+            nowMs,
+            ...(continuationOfRunIds.size > 0 ? { continuationOfRunIds } : {}),
+          });
+        const isWaitAutoResume =
+          existingWait?.kind === "reset-wake" ||
+          (existingWait?.kind === "retry-dispatch" && existingWait.wasPostResetWake === true);
+        const threadLimitRecovery = projection.thread.limitRecovery;
+        const perThreadAutoResumeDisabled =
+          threadLimitRecovery?.runId === latestRun.id && threadLimitRecovery.autoResume === false;
+        const isWaitOverdueExpired =
+          existingWait !== undefined &&
+          isWaitAutoResume &&
+          existingWait.failedRunId === latestRun.id &&
+          nowMs - existingWait.wakeAtMs > MAX_OVERDUE_ARM_MS;
+        // Cancel persisted reset-wake entries when global or per-thread auto-resume is off or overdue >24h.
+        if (
+          perThreadAutoResumeDisabled ||
+          isWaitOverdueExpired ||
+          ((isWaitAutoResume || options?.isPostResetWake === true) &&
+            !settings.autoResumeLimitedThreads)
+        ) {
+          yield* deleteWaitingEntry(threadId);
+          notifyTerminalFailure();
+          return;
+        }
         const dueWait =
           options?.isPostResetWake === true &&
-          (existingWait?.kind === "reset-wake" ||
-            (existingWait?.kind === "retry-dispatch" && existingWait.wasPostResetWake === true)) &&
+          isWaitAutoResume &&
           existingWait.failedRunId === latestRun.id &&
           existingWait.wakeAtMs <= nowMs;
         // A restart clears waitingRef. Reconstruct only a real, recent reset for this failed run.
@@ -341,6 +443,9 @@ export class AccountRotationWorker extends Context.Service<
             resetPassed &&
             nowMs - resetMs <= MAX_OVERDUE_ARM_MS);
 
+        const hasNativeSession = projection.providerThreads.some(
+          (thread) => thread.id === latestRun.providerThreadId && thread.nativeThreadRef !== null,
+        );
         let plan = yield* rotationService.planRotation({
           threadId,
           projectId: projection.thread.projectId,
@@ -354,6 +459,7 @@ export class AccountRotationWorker extends Context.Service<
           nowMs,
           isPostResetWake,
           preferredInstanceId: dueWait ? existingWait.targetInstanceId : null,
+          hasNativeSession,
         });
 
         // After restart, also detect a recently elapsed pool reset (not just failure.resetAt).
@@ -383,18 +489,13 @@ export class AccountRotationWorker extends Context.Service<
             nowMs,
             isPostResetWake: true,
             preferredInstanceId: plan.earliestResetInstanceId,
+            hasNativeSession,
           });
         }
 
         if (!plan.managed) {
           yield* deleteWaitingEntry(threadId);
-          triggerCompletionNotify({
-            targetThreadId: threadId,
-            runId: latestRun.id,
-            status: "failed",
-            finalMessage: null,
-            nowMs,
-          });
+          notifyTerminalFailure();
           return;
         }
 
@@ -461,16 +562,11 @@ export class AccountRotationWorker extends Context.Service<
               kind: "retry-dispatch",
               generation: retryGeneration + 1,
               ...(effectivePostResetWake ? { wasPostResetWake: true } : {}),
+              ...(capturedTier !== undefined ? { tier: capturedTier } : {}),
             });
           } else {
             yield* deleteWaitingEntry(threadId);
-            triggerCompletionNotify({
-              targetThreadId: threadId,
-              runId: latestRun.id,
-              status: "failed",
-              finalMessage: null,
-              nowMs,
-            });
+            notifyTerminalFailure();
           }
           yield* due.invalidate;
           return;
@@ -479,7 +575,8 @@ export class AccountRotationWorker extends Context.Service<
         if (
           settings.autoResumeLimitedThreads &&
           plan.earliestResetAtMs !== null &&
-          plan.earliestResetInstanceId !== null
+          plan.earliestResetInstanceId !== null &&
+          nowMs - plan.earliestResetAtMs <= MAX_OVERDUE_ARM_MS
         ) {
           yield* setWaitingEntry({
             threadId,
@@ -487,19 +584,14 @@ export class AccountRotationWorker extends Context.Service<
             wakeAtMs: plan.earliestResetAtMs,
             targetInstanceId: plan.earliestResetInstanceId,
             kind: "reset-wake",
+            ...(capturedTier !== undefined ? { tier: capturedTier } : {}),
           });
           yield* due.invalidate;
           return;
         }
 
         yield* deleteWaitingEntry(threadId);
-        triggerCompletionNotify({
-          targetThreadId: threadId,
-          runId: latestRun.id,
-          status: "failed",
-          finalMessage: null,
-          nowMs,
-        });
+        notifyTerminalFailure();
       });
 
       const sweep = Effect.fn("AccountRotationWorker.sweep", { attributes: routineSpan })(
@@ -514,7 +606,30 @@ export class AccountRotationWorker extends Context.Service<
               const readVersion = yield* due.version;
               const settings = yield* serverSettings.getSettings;
               if (!AccountRotationService.hasAnyRotationEnabled(settings)) {
+                const cleared = Array.from((yield* Ref.get(waitingRef)).values());
                 yield* Ref.set(waitingRef, new Map());
+                if (Option.isSome(sqlOption)) {
+                  yield* sqlOption.value`DELETE FROM account_rotation_waiting`.pipe(Effect.ignore);
+                }
+                for (const entry of cleared) {
+                  const records = yield* orchestrator
+                    .getThreadRecords(entry.threadId, ["runs"])
+                    .pipe(Effect.orElseSucceed(() => null));
+                  const continuationOfRunIds =
+                    records === null
+                      ? undefined
+                      : collectContinuationOfRunIds(records.runs, entry.failedRunId);
+                  triggerCompletionNotify({
+                    targetThreadId: entry.threadId,
+                    runId: entry.failedRunId,
+                    status: "failed",
+                    finalMessage: null,
+                    nowMs,
+                    ...(continuationOfRunIds !== undefined && continuationOfRunIds.size > 0
+                      ? { continuationOfRunIds }
+                      : {}),
+                  });
+                }
                 yield* Ref.set(needsScanRef, false);
                 yield* due.record(readVersion, Infinity, nowMs);
                 return;
@@ -525,11 +640,37 @@ export class AccountRotationWorker extends Context.Service<
               const waitingSnapshot = Array.from((yield* Ref.get(waitingRef)).values());
               for (const entry of waitingSnapshot) {
                 handledWaitingThreadIds.add(entry.threadId);
+                const isWaitAutoResume =
+                  entry.kind === "reset-wake" ||
+                  (entry.kind === "retry-dispatch" && entry.wasPostResetWake === true);
+                if (
+                  isWaitAutoResume &&
+                  (!settings.autoResumeLimitedThreads ||
+                    nowMs - entry.wakeAtMs > MAX_OVERDUE_ARM_MS)
+                ) {
+                  yield* deleteWaitingEntry(entry.threadId);
+                  const records = yield* orchestrator
+                    .getThreadRecords(entry.threadId, ["runs"])
+                    .pipe(Effect.orElseSucceed(() => null));
+                  const continuationOfRunIds =
+                    records === null
+                      ? undefined
+                      : collectContinuationOfRunIds(records.runs, entry.failedRunId);
+                  triggerCompletionNotify({
+                    targetThreadId: entry.threadId,
+                    runId: entry.failedRunId,
+                    status: "failed",
+                    finalMessage: null,
+                    nowMs,
+                    ...(continuationOfRunIds !== undefined && continuationOfRunIds.size > 0
+                      ? { continuationOfRunIds }
+                      : {}),
+                  });
+                  continue;
+                }
                 if (entry.wakeAtMs <= nowMs) {
                   yield* evaluateThreadUnsafe(entry.threadId, {
-                    isPostResetWake:
-                      entry.kind === "reset-wake" ||
-                      (entry.kind === "retry-dispatch" && entry.wasPostResetWake === true),
+                    isPostResetWake: isWaitAutoResume,
                   });
                 }
               }
@@ -612,6 +753,26 @@ export class AccountRotationWorker extends Context.Service<
               yield* due.invalidate;
             }
             return;
+          case "thread.metadata-updated": {
+            const recovery = (
+              event.payload as {
+                readonly limitRecovery?: {
+                  readonly runId?: RunId;
+                  readonly autoResume?: boolean;
+                } | null;
+              }
+            ).limitRecovery;
+            if (recovery?.autoResume === false) {
+              const existing = (yield* Ref.get(waitingRef)).get(event.threadId);
+              if (
+                existing !== undefined &&
+                (recovery.runId === undefined || existing.failedRunId === recovery.runId)
+              ) {
+                yield* enqueueThread(event.threadId);
+              }
+            }
+            return;
+          }
           default:
             return;
         }

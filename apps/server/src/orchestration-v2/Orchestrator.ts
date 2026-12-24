@@ -8,6 +8,7 @@ import {
   retargetCompletionNotify,
   triggerCompletionNotify,
 } from "./ThreadCompletionNotifier.ts";
+import { resolveThreadRotationPolicy } from "./AccountRotationService.ts";
 
 import type {
   OrchestrationV2ThreadLinkMetadata,
@@ -586,6 +587,10 @@ export interface OrchestratorV2Shape {
   ) => Effect.Effect<"unfinished-work" | "checkpoint-capture" | null, OrchestratorProjectionError>;
   readonly hasUnsettledCheckpointCapture: (
     threadId: ThreadId,
+  ) => Effect.Effect<boolean, OrchestratorProjectionError>;
+  readonly hasPendingAccountRotation: (
+    threadId: ThreadId,
+    includeResetWake: boolean,
   ) => Effect.Effect<boolean, OrchestratorProjectionError>;
   readonly hasUnreadSteer: (
     threadId: ThreadId,
@@ -2372,6 +2377,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const threadHoldsCompletion = Effect.fnUntraced(function* (
     threadId: ThreadId,
     excludeRunId?: RunId,
+    excludeRestartEffectForRunId?: RunId,
   ) {
     const records = yield* projectionStore
       .getThreadRecords(threadId, ["providerThreads", "subagents", "runs", "turnItems"], {
@@ -2390,7 +2396,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     if (hasActiveRun) return true;
     const hasQueuedContinuation = records.runs.some(
-      (run) => run.status === "queued" && run.restartContinuationOfRunId !== undefined,
+      (run) =>
+        run.status === "queued" &&
+        (run.restartContinuationOfRunId !== undefined || run.accountRotationOfRunId !== undefined),
     );
     if (hasQueuedContinuation) return true;
     if (records.turnItems.some(isUnreadSteer)) return true;
@@ -2404,7 +2412,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       yield* effectOutbox
-        .hasPendingRestartContinuation(threadId)
+        .hasPendingRestartContinuation(threadId, excludeRestartEffectForRunId)
+        .pipe(Effect.catchCause(() => Effect.succeed(false)))
+    ) {
+      return true;
+    }
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+    if (
+      yield* effectOutbox
+        .hasPendingAccountRotation(threadId, settings?.autoResumeLimitedThreads === true)
         .pipe(Effect.catchCause(() => Effect.succeed(false)))
     ) {
       return true;
@@ -2421,7 +2437,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (!hasPendingCompletionTarget(input.threadId)) return;
     if (input.status === "failed") {
       const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
-      if (settings?.accountRotationByThread?.[input.threadId]?.enabled === true) {
+      if (settings !== null && resolveThreadRotationPolicy(settings, input.threadId).enabled) {
         const failureRecords = yield* projectionStore
           .getThreadRecords(input.threadId, ["runs", "turnItems"], {
             runIds: [input.runId],
@@ -8666,6 +8682,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const isSnoozed =
         projection.thread.snoozedUntil != null &&
         DateTime.toEpochMillis(projection.thread.snoozedUntil) > nowMs;
+      const autoResumeDisabled =
+        projection.thread.limitRecovery?.runId === targetRunId &&
+        projection.thread.limitRecovery.autoResume === false;
       const guardReasons = {
         notStartImmediately: command.dispatchMode.type !== "start_immediately",
         missingRun: run === undefined,
@@ -8673,6 +8692,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runNotFailed: run?.status !== "failed",
         failureNotUsageLimit: failure?.class !== "usage_limit",
         shellNotUsageLimit: shellLastErrorClass !== "usage_limit",
+        autoResumeDisabled,
         hasBlockingRun,
         hasNewerUserMessage,
         archived: projection.thread.archivedAt !== null,
@@ -20354,6 +20374,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       }
       const sourceRunId = options?.sourceRunId;
+      let declinedSourceRunId: RunId | undefined = undefined;
       if (sourceRunId !== undefined) {
         // A continuation that made no run leaves no retry to take over its source's restart load.
         const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
@@ -20361,7 +20382,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           includeRestartContinuations: true,
         });
         if (!runs.some((run) => run.restartContinuationOfRunId === sourceRunId)) {
+          declinedSourceRunId = sourceRunId;
           yield* endRestartLoad(threadId, sourceRunId);
+        }
+      }
+      if (
+        hasPendingCompletionTarget(threadId) &&
+        !(yield* threadHoldsCompletion(threadId, undefined, declinedSourceRunId))
+      ) {
+        const records = yield* projectionStore
+          .getThreadRecords(threadId, ["runs"])
+          .pipe(Effect.catchCause(() => Effect.succeed(null)));
+        if (records !== null) {
+          const continuedFromRunIds = new Set(
+            records.runs.flatMap((run) =>
+              run.restartContinuationOfRunId === undefined ? [] : [run.restartContinuationOfRunId],
+            ),
+          );
+          const terminalRuns = records.runs
+            .filter(
+              (run) =>
+                run.status === "completed" ||
+                run.status === "failed" ||
+                run.status === "interrupted" ||
+                run.status === "cancelled",
+            )
+            .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0));
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const resolveLineage = yield* buildContinuationLineageResolver(threadId);
+          for (const run of terminalRuns) {
+            if (!hasPendingCompletionTarget(threadId)) break;
+            if (run.status === "cancelled" && continuedFromRunIds.has(run.id)) {
+              continue;
+            }
+            const continuationOfRunIds = resolveLineage(run.id);
+            triggerCompletionNotify({
+              targetThreadId: threadId,
+              runId: run.id,
+              status: run.status as CompletionTerminalStatus,
+              finalMessage: null,
+              nowMs,
+              continuationOfRunIds,
+            });
+          }
         }
       }
       const parentThreadId = yield* appOwnedSubagentParentThreadId(threadId);
@@ -20613,6 +20676,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
     ),
     awaitActiveSteerDelivery,
+    hasPendingAccountRotation: Effect.fn("OrchestratorV2.hasPendingAccountRotation")(
+      function (threadId, includeResetWake) {
+        return effectOutbox
+          .hasPendingAccountRotation(threadId, includeResetWake)
+          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      },
+    ),
     listAppOwnedChildThreadIds: Effect.fn("OrchestratorV2.listAppOwnedChildThreadIds")(
       function (threadId) {
         return projectionStore

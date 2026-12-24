@@ -37,6 +37,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import * as ApiQuotaService from "../apiQuota/ApiQuotaService.ts";
 import * as SqlClient from "effect/sql/SqlClient";
+import { MAX_OVERDUE_ARM_MS } from "./usageLimitRecovery.ts";
 
 /**
  * Fallback cooldown when a `usage_limit` failure lacks a future `resetAt`, preventing
@@ -82,6 +83,7 @@ export interface PlanRotationInput {
   readonly nowMs: number;
   readonly isPostResetWake?: boolean;
   readonly preferredInstanceId?: ProviderInstanceId | null;
+  readonly hasNativeSession?: boolean;
 }
 
 function cooldownKey(instanceId: ProviderInstanceId, poolKey: string): string {
@@ -397,6 +399,12 @@ function parseFutureMs(iso: string | null | undefined, nowMs: number): number | 
   return Number.isFinite(parsed) && parsed > nowMs ? parsed : null;
 }
 
+function parseRecentOrFutureMs(iso: string | null | undefined, minMs: number): number | null {
+  if (iso == null) return null;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) && parsed >= minMs ? parsed : null;
+}
+
 export class AccountRotationService extends Context.Service<
   AccountRotationService,
   {
@@ -407,6 +415,7 @@ export class AccountRotationService extends Context.Service<
       readonly models?: ServerProvider["models"];
       readonly resetAt: string | null | undefined;
       readonly nowMs: number;
+      readonly tier?: "free" | "paid";
     }) => Effect.Effect<void>;
     readonly clearQuotaCooldowns: (input: QuotaReset) => Effect.Effect<void>;
     readonly clearCooldown: (
@@ -426,6 +435,7 @@ export class AccountRotationService extends Context.Service<
       readonly modelSelection: ModelSelection;
       readonly fallbackDriver?: ProviderDriverKind;
       readonly rotationGroupIdOverride?: string | null;
+      readonly hasNativeSession?: boolean;
     }) => Effect.Effect<ModelSelection | null>;
     readonly shouldDeferLimitRecovery: (
       projection: Pick<
@@ -485,6 +495,7 @@ export class AccountRotationService extends Context.Service<
           readonly models?: ServerProvider["models"];
           readonly resetAt: string | null | undefined;
           readonly nowMs: number;
+          readonly tier?: "free" | "paid";
         }) {
           const poolKey = resolvePoolKey(input.driver, input.model, input.models);
           const key = cooldownKey(input.instanceId, poolKey);
@@ -492,9 +503,13 @@ export class AccountRotationService extends Context.Service<
           const untilMs = knownReset ?? input.nowMs + DEFAULT_USAGE_LIMIT_COOLDOWN_MS;
           // A pool can be shared by several providers or models. Keep each source until
           // expiry so resetting one quota cannot unlock another, even without a resetAt.
-          const scope = Option.isSome(apiQuotaOption)
+          const rawScope = Option.isSome(apiQuotaOption)
             ? yield* apiQuotaOption.value.getUsageScope(input.instanceId, input.model)
             : null;
+          const scope =
+            rawScope !== null && input.tier !== undefined
+              ? { ...rawScope, tier: input.tier }
+              : rawScope;
           yield* Ref.update(stateRef, (state) => {
             const cooldowns: RotationState["cooldowns"] = new Map();
             for (const [entryKey, records] of state.cooldowns) {
@@ -525,6 +540,7 @@ export class AccountRotationService extends Context.Service<
               model: input.model,
               resetAtMs: knownReset,
               nowMs: input.nowMs,
+              tier: scope.tier,
             });
           }
         },
@@ -696,7 +712,17 @@ export class AccountRotationService extends Context.Service<
             )
           : orderRoundRobin(pool, input.failedRun.providerInstanceId, false);
 
+        const requireSameSessionStore =
+          input.hasNativeSession !== false &&
+          (sourceDriver === "codex" || sourceDriver === "antigravity");
         const isHealthyCandidate = (candidate: ServerProvider): string | null => {
+          if (
+            requireSameSessionStore &&
+            candidate.instanceId !== input.failedRun.providerInstanceId &&
+            !sharesSessionStore(sourceProvider, candidate)
+          ) {
+            return null;
+          }
           const compatibleModel =
             resolveCompatibleModel(
               candidate,
@@ -775,6 +801,13 @@ export class AccountRotationService extends Context.Service<
         if (nextInstanceId === null) {
           const resetOrder = orderRoundRobin(pool, input.failedRun.providerInstanceId, true);
           for (const member of resetOrder) {
+            if (
+              requireSameSessionStore &&
+              member.instanceId !== input.failedRun.providerInstanceId &&
+              !sharesSessionStore(sourceProvider, member)
+            ) {
+              continue;
+            }
             const compatibleModel =
               resolveCompatibleModel(
                 member,
@@ -793,14 +826,21 @@ export class AccountRotationService extends Context.Service<
             const memResetMs =
               memRecord !== undefined &&
               memRecord.knownResetAtMs !== null &&
-              memRecord.knownResetAtMs > input.nowMs
+              memRecord.knownResetAtMs >= input.nowMs - MAX_OVERDUE_ARM_MS
                 ? memRecord.knownResetAtMs
                 : null;
             const window = exhaustedUsageWindow(member, input.nowMs, compatibleModel);
             const windowResetMs = parseFutureMs(window?.resetsAt, input.nowMs);
+            const failedRunCompletedAtMs =
+              input.failedRun.completedAt !== null
+                ? DateTime.toEpochMillis(input.failedRun.completedAt)
+                : input.nowMs;
             const failureResetMs =
               member.instanceId === input.failedRun.providerInstanceId
-                ? parseFutureMs(input.failure.resetAt, input.nowMs)
+                ? parseRecentOrFutureMs(
+                    input.failure.resetAt,
+                    Math.max(failedRunCompletedAtMs, input.nowMs - MAX_OVERDUE_ARM_MS),
+                  )
                 : null;
 
             const candidateResetMs = [
@@ -1125,8 +1165,15 @@ export class AccountRotationService extends Context.Service<
             }
             const score = (remaining ?? 50) - active * 20;
             const shared = sharesSessionStore(sourceProvider, candidate);
-            // Do not sacrifice a known native session just for load balancing.
-            if (!needsQuotaSwitch && sourceProvider?.continuation && !shared) continue;
+            // Keep Codex/Antigravity on the same session store so rotation preserves native context.
+            if (
+              !shared &&
+              ((sourceProvider?.continuation !== undefined && !needsQuotaSwitch) ||
+                sourceDriver === "codex" ||
+                sourceDriver === "antigravity")
+            ) {
+              continue;
+            }
             if ((shared && !bestShared) || (shared === bestShared && score > bestScore)) {
               bestShared = shared;
               bestScore = score;

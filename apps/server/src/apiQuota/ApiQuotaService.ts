@@ -178,6 +178,7 @@ export class ApiQuotaService extends Context.Service<
       readonly model: string;
       readonly resetAtMs: number;
       readonly nowMs?: number;
+      readonly tier?: ApiQuotaTier;
     }) => Effect.Effect<void>;
     readonly clearInstanceCooldown: (instanceId: string) => Effect.Effect<void>;
     readonly getUsageScope: (
@@ -738,6 +739,7 @@ const make = Effect.gen(function* () {
           const totalTokens = Math.max(inTokens + outTokens, Math.round(rawTotal));
           const recordedInput = inTokens === 0 && outTokens === 0 ? totalTokens : inTokens;
           const persisted = yield* ensureInitializedUnlocked(nowMs).pipe(
+            Effect.tap(() => pruneExpiredUsageRows(nowMs)),
             Effect.flatMap(() => {
               const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
               const provider = resolveUsageProvider(tier, input.model, modelKey);
@@ -828,7 +830,7 @@ const make = Effect.gen(function* () {
             if (modelKey.length === 0) return;
             const persisted = yield* ensureInitializedUnlocked(nowMs).pipe(
               Effect.flatMap(() => {
-                const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
+                const tier: ApiQuotaTier = input.tier ?? tierCache.get(input.instanceId) ?? "free";
                 const provider = resolveUsageProvider(tier, input.model, modelKey);
                 const key = usageKey(input.instanceId, tier, provider, modelKey);
                 const prev = usageCache.get(key);

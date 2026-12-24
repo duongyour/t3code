@@ -10236,7 +10236,22 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 loadedConfig.delete(nativeThreadId);
               } else {
                 const closing = yield* unsubscribeNativeThread(nativeThreadId);
-                if (unloadInput.awaitClosed === true) yield* Deferred.await(closing);
+                if (unloadInput.awaitClosed === true) {
+                  const clearPendingClosing = Effect.gen(function* () {
+                    if (threadClosings.get(nativeThreadId) === closing) {
+                      threadClosings.delete(nativeThreadId);
+                      loadedConfig.delete(nativeThreadId);
+                      yield* Deferred.succeed(closing, undefined);
+                    }
+                  });
+                  const closed = yield* Deferred.await(closing).pipe(
+                    Effect.timeoutOption("10 seconds"),
+                    Effect.onInterrupt(() => clearPendingClosing),
+                  );
+                  if (Option.isNone(closed)) {
+                    yield* clearPendingClosing;
+                  }
+                }
               }
               // No turn/completed arrives for an unloaded thread, so a Stop Codex never
               // confirmed would otherwise keep its turn open for the life of the session.

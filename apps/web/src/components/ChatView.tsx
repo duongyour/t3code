@@ -3865,7 +3865,7 @@ export default function ChatView(props: ChatViewProps) {
     for (let index = 1; index < reportLines.length; index += 1) {
       const trimmed = reportLines[index]!.trim();
       if (trimmed.length === 0) continue;
-      if (trimmed.startsWith("### ")) {
+      if (trimmed.startsWith("### ") || trimmed === "---") {
         expectingSectionBody = true;
         continue;
       }

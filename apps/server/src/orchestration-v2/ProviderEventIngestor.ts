@@ -3,6 +3,9 @@ import {
   hasPendingCompletionTarget,
   triggerCompletionNotify,
 } from "./ThreadCompletionNotifier.ts";
+import { resolveThreadRotationPolicy } from "./AccountRotationService.ts";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import * as ServerSettings from "../serverSettings.ts";
 import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentProjection";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
@@ -290,6 +293,7 @@ export const layer: Layer.Layer<
     const agentScope = yield* AgentScope;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
+    const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
     const completedTurnNotify = new Set<string>();
@@ -1171,6 +1175,7 @@ export const layer: Layer.Layer<
                     return;
                   }
                   if (!alreadyNotified && endedRunId !== undefined) {
+                    if (!hasPendingCompletionTarget(input.threadId)) return;
                     const threadRecords = yield* projections
                       .getThreadRecords(input.threadId, ["providerThreads", "subagents", "runs"])
                       .pipe(Effect.orElseSucceed(() => null));
@@ -1185,10 +1190,34 @@ export const layer: Layer.Layer<
                     ) {
                       return;
                     }
-                    if (
-                      endedRun.status === "completed" &&
-                      hasPendingCompletionTarget(input.threadId)
-                    ) {
+                    if (endedRun.status === "failed" && Option.isSome(serverSettingsOption)) {
+                      const settings = yield* serverSettingsOption.value.getSettings.pipe(
+                        Effect.orElseSucceed(() => null),
+                      );
+                      if (
+                        settings !== null &&
+                        resolveThreadRotationPolicy(settings, input.threadId).enabled
+                      ) {
+                        const errorRecords = yield* projections
+                          .getThreadRecords(input.threadId, ["turnItems"], {
+                            turnItemTypes: ["error"],
+                            turnItemRunIds: [endedRunId],
+                          })
+                          .pipe(Effect.orElseSucceed(() => null));
+                        if (
+                          latestRootProviderFailure(endedRun, errorRecords?.turnItems ?? [])
+                            ?.class === "usage_limit"
+                        ) {
+                          deferCompletionNotifyForBackgroundWork({
+                            targetThreadId: input.threadId,
+                            runId: endedRunId,
+                            nowMs: turnNowMs,
+                          });
+                          return;
+                        }
+                      }
+                    }
+                    if (endedRun.status === "completed") {
                       const holdsCompletion =
                         threadRecords !== null &&
                         (threadRecords.runs.some(

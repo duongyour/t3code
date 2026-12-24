@@ -146,7 +146,26 @@ describe("MainReplyAssistantService", () => {
       {
         action: "pause_for_user",
         reply: "",
-        reason: "Assistant returned conflicting control markers.",
+        reason: "Assistant returned conflicting or misplaced control markers.",
+      },
+    );
+    assert.deepEqual(
+      MainReplyAssistantService.parseAssistantReply(
+        "Cần hỏi người dùng.\nREPLY: Tiếp tục",
+        "text_marker",
+      ),
+      {
+        action: "pause_for_user",
+        reply: "",
+        reason: "Assistant returned conflicting or misplaced control markers.",
+      },
+    );
+    assert.deepEqual(
+      MainReplyAssistantService.parseAssistantReply("REPLY: A\nREPLY: B", "text_marker"),
+      {
+        action: "pause_for_user",
+        reply: "",
+        reason: "Assistant returned conflicting or misplaced control markers.",
       },
     );
     assert.deepEqual(

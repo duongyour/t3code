@@ -146,25 +146,37 @@ const jobPids = (job: bigint) => {
  * process whose parent died keeps that parent's pid, which Windows reuses.
  */
 const assignDescendants = (job: bigint, rootPid: number, rootCreated: bigint) => {
-  const parents = parentByPid();
   const held = new Set([rootPid]);
   const seen = new Set([rootPid]);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const [pid, parent] of parents) {
-      if (seen.has(pid) || !held.has(parent)) continue;
-      seen.add(pid);
-      const child = openProcess(pid);
-      if (child === 0n) continue;
-      try {
-        const created = creationTime(child);
-        if (created !== undefined && created >= rootCreated && assign(job, child)) {
-          held.add(pid);
-          grew = true;
+  // Two bounded passes catch grandchildren spawned between the snapshot and AssignProcessToJobObject.
+  for (let pass = 0; pass < 2; pass += 1) {
+    const parents = parentByPid();
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const [pid, parent] of parents) {
+        if (seen.has(pid) || !held.has(parent)) continue;
+        const child = openProcess(pid);
+        if (child === 0n) continue;
+        try {
+          const created = creationTime(child);
+          if (created !== undefined && created < rootCreated) {
+            seen.add(pid);
+          } else if (created !== undefined) {
+            if (assign(job, child)) {
+              seen.add(pid);
+              held.add(pid);
+              grew = true;
+            } else {
+              // oxlint-disable-next-line effecttsgo/global-console -- Synchronous FFI helper outside Effect runtime.
+              console.warn(
+                `windowsJob: failed to assign descendant pid=${pid} (parent=${parent}) to job object`,
+              );
+            }
+          }
+        } finally {
+          call("CloseHandle", [child], false);
         }
-      } finally {
-        call("CloseHandle", [child], false);
       }
     }
   }

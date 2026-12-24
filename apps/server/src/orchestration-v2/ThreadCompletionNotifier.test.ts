@@ -12,6 +12,7 @@ import {
   restoreCompletionNotifyBatches,
   retargetCompletionNotify,
   setCompletionNotificationDispatcher,
+  setCompletionNotificationPersistence,
   triggerCompletionNotify,
   unregisterCompletionNotify,
   type ReadyCompletionNotification,
@@ -177,6 +178,69 @@ describe("ThreadCompletionNotifier background work deferral", () => {
 
     expect(dispatched).toHaveLength(1);
     expect(hasPendingCompletionTarget(targetThreadId)).toBe(false);
+  });
+
+  it("awaits finalizeBatchIfReady persistence promise in unregisterCompletionNotify", async () => {
+    let resolveUpsert: (() => void) | undefined;
+    let upsertCalls = 0;
+    setCompletionNotificationPersistence({
+      upsert: () => {
+        upsertCalls += 1;
+        return new Promise<void>((resolve) => {
+          resolveUpsert = resolve;
+        });
+      },
+      remove: () => Promise.resolve(),
+    });
+    const dispatched: Array<ReadyCompletionNotification> = [];
+    setCompletionNotificationDispatcher((notification) => {
+      dispatched.push(notification);
+    });
+    const targetB = ThreadId.make("thread:unregister-finalize-b");
+    const runB = RunId.make("run:unregister-finalize-b");
+    void registerCompletionNotify({
+      batchKey: "m6-await-finalize",
+      senderThreadId,
+      senderProjectId,
+      targetThreadId,
+      targetTitle: "WorkerA",
+      expectedRunId: run6,
+      nowMs: 10_000,
+    });
+    void registerCompletionNotify({
+      batchKey: "m6-await-finalize",
+      senderThreadId,
+      senderProjectId,
+      targetThreadId: targetB,
+      targetTitle: "WorkerB",
+      expectedRunId: runB,
+      nowMs: 10_000,
+    });
+    triggerCompletionNotify({
+      targetThreadId,
+      runId: run6,
+      status: "completed",
+      finalMessage: "Done A",
+      nowMs: 10_100,
+    });
+    upsertCalls = 0;
+    let settled = false;
+    const unregisterPromise = unregisterCompletionNotify({
+      senderThreadId,
+      targetThreadId: targetB,
+      expectedRunId: runB,
+      nowMs: 10_200,
+    }).then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(upsertCalls).toBe(1);
+    expect(settled).toBe(false);
+    resolveUpsert?.();
+    await unregisterPromise;
+    expect(settled).toBe(true);
+    expect(dispatched).toHaveLength(1);
+    setCompletionNotificationPersistence(null);
   });
 
   it("exposes deferred targets after restore and warns when evicting expired incomplete batches", () => {
@@ -438,5 +502,74 @@ describe("ThreadCompletionNotifier background work deferral", () => {
     markBatchDelivered("batch:m01-restore");
     unregisterCompletionNotify({ senderThreadId, targetThreadId: w1 });
     unregisterCompletionNotify({ senderThreadId, targetThreadId: w2 });
+  });
+
+  it("M6/M7: no-op unregister does not inherit prior persistence error and phase-aware TTL preserves 23h50m+15m delivery", async () => {
+    const dispatched: Array<ReadyCompletionNotification> = [];
+    setCompletionNotificationDispatcher((notification) => {
+      dispatched.push(notification);
+    });
+    setCompletionNotificationPersistence({
+      upsert: () => Promise.reject(new Error("boom")),
+      remove: () => Promise.resolve(),
+    });
+    try {
+      const regPromise = registerCompletionNotify({
+        batchKey: "m6-fail",
+        senderThreadId,
+        senderProjectId,
+        targetThreadId,
+        targetTitle: "Worker",
+        expectedRunId: run6,
+        forcedByCaller: true,
+        nowMs: 1_000,
+      });
+      await expect(regPromise).rejects.toThrow("boom");
+      // No-op unregister on a non-existent target must resolve cleanly, not inherit regPromise's error.
+      await expect(
+        unregisterCompletionNotify({
+          senderThreadId,
+          targetThreadId: ThreadId.make("thread:never-registered"),
+        }),
+      ).resolves.toBeUndefined();
+    } finally {
+      setCompletionNotificationPersistence(null);
+      await unregisterCompletionNotify({ senderThreadId, targetThreadId });
+    }
+
+    // M7: 23h50m work + 15m delivery retry (total 24h05m > 24h, but delivery age 15m < 6h) must survive restore.
+    const hourMs = 60 * 60 * 1000;
+    const minMs = 60 * 1000;
+    const createdAtMs = 1_000;
+    const deliveryStartedAtMs = createdAtMs + 23 * hourMs + 50 * minMs;
+    const restoreNowMs = deliveryStartedAtMs + 15 * minMs;
+    const restored = restoreCompletionNotifyBatches(
+      [
+        {
+          batchId: "batch:m7-phase-ttl",
+          batchKey: "m7-phase-ttl-key",
+          senderThreadId,
+          senderProjectId,
+          createdAtMs,
+          entries: [
+            {
+              targetThreadId,
+              targetTitle: "Worker",
+              expectedRunId: run6,
+              forcedByCaller: true,
+              done: true,
+              deliveryStartedAtMs,
+              status: "completed",
+              finalMessage: "Done after 23h50m",
+              bufferedMessages: [],
+            },
+          ],
+        },
+      ],
+      restoreNowMs,
+    );
+    expect(restored).toHaveLength(0);
+    expect(dispatched.some((item) => item.batchId === "batch:m7-phase-ttl")).toBe(true);
+    markBatchDelivered("batch:m7-phase-ttl");
   });
 });

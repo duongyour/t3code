@@ -1,5 +1,6 @@
 import * as SqlClient from "effect/sql/SqlClient";
 import {
+  composeAssistantRunReport,
   getDeferredCompletionTargetIds,
   hasCompletionNotifyEntry,
   recordBufferedBatchReport,
@@ -1251,6 +1252,19 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       unregisterCompletionNotify({ senderThreadId, targetThreadId: targetB, expectedRunId: runB });
     }),
   );
+
+  it("M8: detects [P0] urgent tag in final_answer even after partial_answer separator", () => {
+    const composed = composeAssistantRunReport([
+      { text: "Initial partial update", phase: "partial_answer" },
+      { text: "[P0] Blocking issue found in final check", phase: "final_answer" },
+    ]);
+    assert.isNotNull(composed);
+    assert.isTrue(
+      composed!
+        .split(/\n\n---\n\n/)
+        .some((section) => /^\s*\[(urgent|critical|p0)\]/i.test(section)),
+    );
+  });
 
   it.effect("retries terminal acknowledgement with a fresh command id", () =>
     Effect.gen(function* () {

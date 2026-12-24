@@ -79,6 +79,7 @@ function makeProvider(
     models: DEFAULT_MODELS,
     slashCommands: [],
     skills: [],
+    continuation: { groupKey: "default" },
     ...overrides,
   };
 }
@@ -381,6 +382,38 @@ describe("AccountRotationService unit behavior", () => {
       });
       assert.equal(sameStore.nextInstanceId, PRO_3);
 
+      const noCrossStoreFallback = yield* rotation.planRotation({
+        threadId,
+        failedRun: run1,
+        failure: { class: "usage_limit", resetAt: null },
+        runs: [run1],
+        providers: [
+          makeProvider(PRO_1, { continuation: shared }),
+          makeProvider(PRO_2, { continuation: { groupKey: "other" } }),
+        ],
+        settings,
+        nowMs: BASE_MS,
+        hasNativeSession: true,
+      });
+      assert.isNull(noCrossStoreFallback.nextInstanceId);
+      assert.equal(noCrossStoreFallback.earliestResetInstanceId, PRO_1);
+
+      const missingSourceContinuation = yield* rotation.planRotation({
+        threadId,
+        failedRun: run1,
+        failure: { class: "usage_limit", resetAt: null },
+        runs: [run1],
+        providers: [
+          makeProvider(PRO_1, { continuation: undefined }),
+          makeProvider(PRO_2, { continuation: shared }),
+        ],
+        settings,
+        nowMs: BASE_MS,
+        hasNativeSession: true,
+      });
+      assert.isNull(missingSourceContinuation.nextInstanceId);
+      assert.equal(missingSourceContinuation.earliestResetInstanceId, PRO_1);
+
       const run2 = makeRun({
         id: "run:2",
         ordinal: 2,
@@ -406,19 +439,28 @@ describe("AccountRotationService unit behavior", () => {
       });
       assert.equal(plan2.nextInstanceId, PRO_3);
       assert.deepEqual(plan2.attemptedInstanceIds, [PRO_2, PRO_1]);
-      for (const available of [[makeProvider(PRO_2), makeProvider(PRO_3)], [makeProvider(PRO_3)]]) {
-        const shrunk = yield* rotation.planRotation({
-          threadId,
-          failedRun: run2,
-          failure: { class: "usage_limit", resetAt: null },
-          runs: [run1, run2],
-          providers: available,
-          settings,
-          nowMs: BASE_MS + 1000,
-          fallbackDriver: ANTIGRAVITY_DRIVER,
-        });
-        assert.equal(shrunk.nextInstanceId, PRO_3);
-      }
+      const shrunk = yield* rotation.planRotation({
+        threadId,
+        failedRun: run2,
+        failure: { class: "usage_limit", resetAt: null },
+        runs: [run1, run2],
+        providers: [makeProvider(PRO_2), makeProvider(PRO_3)],
+        settings,
+        nowMs: BASE_MS + 1000,
+        fallbackDriver: ANTIGRAVITY_DRIVER,
+      });
+      assert.equal(shrunk.nextInstanceId, PRO_3);
+      const missingSource = yield* rotation.planRotation({
+        threadId,
+        failedRun: run2,
+        failure: { class: "usage_limit", resetAt: null },
+        runs: [run1, run2],
+        providers: [makeProvider(PRO_3)],
+        settings,
+        nowMs: BASE_MS + 1000,
+        fallbackDriver: ANTIGRAVITY_DRIVER,
+      });
+      assert.isNull(missingSource.nextInstanceId);
 
       // On the exhausted Claude pool (Pro 1 & Pro 2 cooled down), Pro 3 cannot rotate;
       // on the isolated Gemini pool, Pro 3 wraps around cleanly to Pro 1.
@@ -601,6 +643,22 @@ describe("AccountRotationService unit behavior", () => {
         });
         yield* quota.updateLimit({ action: "set-tier", instanceId: PRO_2, tier: "paid" });
         assert.equal(yield* next(GEMINI_MODEL), PRO_2);
+
+        // M1: explicit failure-time tier records cooldown on free, never poisoning paid.
+        yield* rotation.recordUsageLimitFailure({
+          instanceId: PRO_2,
+          driver: ANTIGRAVITY_DRIVER,
+          model: GEMINI_MODEL,
+          resetAt: DateTime.formatIso(DateTime.makeUnsafe(BASE_MS + 120_000)),
+          nowMs: BASE_MS,
+          tier: "free",
+        });
+        const paidStatus = yield* quota.getRotationStatus({
+          instanceId: PRO_2,
+          model: GEMINI_MODEL,
+          nowMs: BASE_MS + 10_000,
+        });
+        assert.isFalse(paidStatus.exhausted);
       }).pipe(
         Effect.provide(
           layerAccountRotationUnit().pipe(
@@ -1965,6 +2023,30 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
         assert.equal(Number(afterFuture[0]?.wake_at_ms), Number(beforeFuture[0]?.wake_at_ms));
         void orchestrator;
       }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("does not arm an overdue reset older than 24 hours", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:stale-reset");
+      const staleRun = makeRun({ id: "run:stale-1", ordinal: 1, instanceId: PRO_1 });
+      const staleResetIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_MS - 25 * 60 * 60_000));
+      const settings = makeRotationSettings({ autoResumeLimitedThreads: true });
+      const providers = [makeProvider(PRO_1)];
+      const plan = yield* Effect.gen(function* () {
+        const rotation = yield* AccountRotationService.AccountRotationService;
+        return yield* rotation.planRotation({
+          threadId,
+          failedRun: staleRun,
+          failure: { class: "usage_limit", resetAt: staleResetIso },
+          runs: [staleRun],
+          providers,
+          settings,
+          nowMs: BASE_MS,
+        });
+      }).pipe(Effect.provide(layerAccountRotationUnit()));
+      assert.isNull(plan.earliestResetAtMs);
+      assert.isNull(plan.earliestResetInstanceId);
     }),
   );
 });

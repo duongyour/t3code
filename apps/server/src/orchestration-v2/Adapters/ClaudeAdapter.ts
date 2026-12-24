@@ -7089,29 +7089,59 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           readonly userTurns: ReadonlyMap<string, number>;
           readonly reports: ReadonlyMap<
             string,
-            ReadonlyMap<string, { readonly report: BackgroundWorkReport; readonly turn: number }>
+            ReadonlyMap<
+              string,
+              {
+                readonly report: BackgroundWorkReport;
+                readonly turn: number;
+                readonly runId?: RunId;
+              }
+            >
           >;
         }>({ userTurns: new Map(), reports: new Map() });
         const backgroundedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
+        const taskRunIds = yield* Ref.make(new Map<string, RunId>());
+        const recordTaskRunId = (taskId: string, runId: RunId) =>
+          Ref.update(taskRunIds, (current) => {
+            if (current.has(taskId)) return current;
+            const next = new Map(current);
+            next.set(taskId, runId);
+            if (next.size > 256) {
+              const oldest = next.keys().next().value;
+              if (oldest !== undefined) next.delete(oldest);
+            }
+            return next;
+          });
         // Nested subagent completions notify their owner and never wake the root.
         const nestedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         const isNestedSubagentTask = (taskId: string) =>
           Ref.get(nestedSubagentTaskIds).pipe(Effect.map((ids) => ids.has(taskId)));
-        const recordWakeReport = (
+        const recordWakeReport = Effect.fnUntraced(function* (
           nativeThreadId: string,
           taskId: string,
           report: BackgroundWorkReport,
-        ) =>
-          Ref.update(wakeReportsByNativeThread, ({ userTurns, reports }) => ({
-            userTurns,
-            reports: new Map(reports).set(
-              nativeThreadId,
-              new Map(reports.get(nativeThreadId)).set(taskId, {
-                report,
-                turn: userTurns.get(nativeThreadId) ?? 0,
-              }),
-            ),
-          }));
+        ) {
+          const fallbackRunId = (yield* Ref.get(lastTurnRouteByNativeThread)).get(
+            nativeThreadId,
+          )?.runId;
+          const trackedRunId = (yield* Ref.get(taskRunIds)).get(taskId);
+          const runId = trackedRunId ?? fallbackRunId;
+          yield* Ref.update(wakeReportsByNativeThread, ({ userTurns, reports }) => {
+            const existing = reports.get(nativeThreadId)?.get(taskId);
+            const resolvedRunId = existing?.runId ?? runId;
+            return {
+              userTurns,
+              reports: new Map(reports).set(
+                nativeThreadId,
+                new Map(reports.get(nativeThreadId)).set(taskId, {
+                  report,
+                  turn: userTurns.get(nativeThreadId) ?? 0,
+                  ...(resolvedRunId === undefined ? {} : { runId: resolvedRunId }),
+                }),
+              ),
+            };
+          });
+        });
         const startUserTurnForWakeReports = (nativeThreadId: string) =>
           Ref.update(wakeReportsByNativeThread, ({ userTurns, reports }) => {
             const turn = (userTurns.get(nativeThreadId) ?? 0) + 1;
@@ -12004,7 +12034,50 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (!shouldOffer) {
             return;
           }
-          const reports = yield* takeWakeReports(nativeThreadId);
+          const allReports = yield* takeWakeReports(nativeThreadId);
+          // Group wake reports by originating runId so mixed runs are never misattributed.
+          let reports = allReports;
+          let originatingRunId = route.runId;
+          if (!monitorEvent && allReports !== undefined && allReports.size > 0) {
+            const firstEntry = allReports.values().next().value;
+            originatingRunId = firstEntry?.runId ?? route.runId;
+            const selected = new Map<
+              string,
+              {
+                readonly report: BackgroundWorkReport;
+                readonly turn: number;
+                readonly runId?: RunId;
+              }
+            >();
+            const remaining = new Map<
+              string,
+              {
+                readonly report: BackgroundWorkReport;
+                readonly turn: number;
+                readonly runId?: RunId;
+              }
+            >();
+            for (const [taskId, entry] of allReports) {
+              if ((entry.runId ?? route.runId) === originatingRunId) {
+                selected.set(taskId, entry);
+              } else {
+                remaining.set(taskId, entry);
+              }
+            }
+            reports = selected;
+            if (remaining.size > 0) {
+              yield* Ref.update(wakeReportsByNativeThread, ({ userTurns, reports: existing }) => {
+                const merged = new Map(remaining);
+                for (const [k, v] of existing.get(nativeThreadId) ?? []) {
+                  merged.set(k, v);
+                }
+                return {
+                  userTurns,
+                  reports: new Map(existing).set(nativeThreadId, merged),
+                };
+              });
+            }
+          }
           const notification = backgroundWorkNotification(
             monitorEvent
               ? [{ kind: "monitor", outcome: "updated" }]
@@ -12013,9 +12086,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const routedNotification =
             notification === null
               ? null
-              : route.runId === undefined
+              : originatingRunId === undefined
                 ? notification
-                : { ...notification, sourceRunId: route.runId };
+                : { ...notification, sourceRunId: originatingRunId };
           yield* Effect.logInfo("orchestration-v2.claude-wake-turn-detected", {
             providerSessionId: input.providerSessionId,
             threadId: route.threadId,
@@ -12029,6 +12102,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             providerThreadId: route.providerThreadId,
             driver: CLAUDE_PROVIDER,
             detail: buffered?.detail ?? null,
+            ...(originatingRunId === undefined ? {} : { sourceRunId: originatingRunId }),
             ...(routedNotification === null ? {} : { notification: routedNotification }),
             clearIfCurrent: retire,
             onRunEndedWithoutStarting: retire,
@@ -13404,6 +13478,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 taskOutputTails.set(tailedCall.nativeItemId, { fiber, stop });
               }
               context.ignoredTaskIds.add(message.task_id);
+              yield* recordTaskRunId(message.task_id, context.input.runId);
               yield* applyBackgroundTaskRosterMessage({
                 nativeThreadId: liveQuery.nativeThreadId,
                 message,
@@ -13427,6 +13502,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 message.is_backgrounded === true &&
                 !(yield* isNestedSubagentTask(message.task_id))
               ) {
+                yield* recordTaskRunId(message.task_id, context.input.runId);
                 yield* Ref.update(backgroundedSubagentTaskIds, (current) =>
                   new Set(current).add(message.task_id),
                 );

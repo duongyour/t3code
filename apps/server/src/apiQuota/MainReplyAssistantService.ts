@@ -132,33 +132,23 @@ export const parseAssistantReply = (
     }
   }
 
-  // Strictly parse text_marker mode by line prefix without mixing embedded JSON.
-  const markers: Array<{ action: MainReplySuggestResult["action"]; body: string }> = [];
-  for (const rawLine of cleaned.split(/\r?\n/)) {
-    const line = rawLine.trim();
+  // Strictly parse text_marker mode: exactly one marker line, and it must be the first non-empty line.
+  const lines = cleaned.split(/\r?\n/).map((line) => line.trim());
+  const firstNonEmpty = lines.find((line) => line.length > 0) ?? "";
+  const parseMarkerLine = (
+    line: string,
+  ): { action: MainReplySuggestResult["action"]; body: string } | null => {
     const doneLine = /^DONE\s*:\s*(.*)$/i.exec(line);
-    if (doneLine) {
-      markers.push({ action: "done", body: (doneLine[1] ?? "").trim() });
-      continue;
-    }
+    if (doneLine) return { action: "done", body: (doneLine[1] ?? "").trim() };
     const pauseLine = /^PAUSE\s*:\s*(.*)$/i.exec(line);
-    if (pauseLine) {
-      markers.push({ action: "pause_for_user", body: (pauseLine[1] ?? "").trim() });
-      continue;
-    }
+    if (pauseLine) return { action: "pause_for_user", body: (pauseLine[1] ?? "").trim() };
     const replyLine = /^REPLY\s*:\s*(.*)$/i.exec(line);
-    if (replyLine) {
-      markers.push({ action: "reply", body: (replyLine[1] ?? "").trim() });
-    }
-  }
-  const distinctActions = new Set(markers.map((marker) => marker.action));
-  if (distinctActions.size > 1) {
-    return {
-      action: "pause_for_user",
-      reply: "",
-      reason: "Assistant returned conflicting control markers.",
-    };
-  }
+    if (replyLine) return { action: "reply", body: (replyLine[1] ?? "").trim() };
+    return null;
+  };
+  const markers = lines
+    .map(parseMarkerLine)
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
   if (markers.length === 0) {
     return {
       action: "pause_for_user",
@@ -169,7 +159,14 @@ export const parseAssistantReply = (
           : "Assistant returned an empty reply.",
     };
   }
-  const firstMarker = markers[0]!;
+  const firstMarker = parseMarkerLine(firstNonEmpty);
+  if (markers.length !== 1 || firstMarker === null) {
+    return {
+      action: "pause_for_user",
+      reply: "",
+      reason: "Assistant returned conflicting or misplaced control markers.",
+    };
+  }
   if (firstMarker.action === "done") {
     const reason = /^DONE\s*:\s*(.*)$/is.exec(cleaned)?.[1]?.trim() ?? firstMarker.body;
     return { action: "done", reply: "", reason };

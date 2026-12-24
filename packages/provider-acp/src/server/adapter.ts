@@ -3434,12 +3434,29 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           readonly reports: ReadonlyMap<string, BackgroundWorkReport>;
           readonly offered: ReadonlySet<string>;
         }>(noWakeReports);
+        const taskRunIds = yield* Ref.make(new Map<string, RunId>());
         const recordWakeReport = Effect.fnUntraced(function* (
           key: string,
           report: BackgroundWorkReport,
         ) {
           const context = yield* Ref.get(activeTurn);
           if (context !== null && !context.promptSettled && !context.finalized) return;
+          const detachedRunId = (yield* Ref.get(detachedBackgroundCommands)).get(key)?.input.runId;
+          const fallbackRunId = (yield* Ref.get(lastTurnRoute))?.runId;
+          const originatingRunId = detachedRunId ?? context?.input.runId ?? fallbackRunId;
+          if (originatingRunId !== undefined) {
+            yield* Ref.update(taskRunIds, (current) => {
+              const next = new Map(current);
+              if (!next.has(key)) {
+                next.set(key, originatingRunId);
+                if (next.size > 256) {
+                  const oldest = next.keys().next().value;
+                  if (oldest !== undefined) next.delete(oldest);
+                }
+              }
+              return next;
+            });
+          }
           yield* Ref.update(wakeReports, ({ reports, offered }) => ({
             reports: new Map(reports).set(key, report),
             offered,
@@ -7610,7 +7627,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             });
           });
 
-        const offerContinuationRun = Effect.fnUntraced(function* (
+        const offerContinuationRun: (
+          _sessionId: string,
+          source?: "worker" | "provider",
+        ) => Effect.Effect<boolean> = Effect.fnUntraced(function* (
           _sessionId: string,
           source: "worker" | "provider" = "provider",
         ) {
@@ -7629,66 +7649,114 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 continuationGeneration,
                 (value) => value + 1,
               );
-              const reports = yield* Ref.modify(wakeReports, ({ reports }) => [
-                reports,
-                { reports, offered: new Set(reports.keys()) },
-              ]);
-              return Option.some({ route, generation, reports });
+              const pendingReports = (yield* Ref.get(wakeReports)).reports;
+              return Option.some({ route, generation, pendingReports });
             }),
           );
           if (Option.isNone(pending)) return false;
-          const { route, generation, reports } = pending.value;
+          const { route, generation, pendingReports } = pending.value;
+          const knownTaskRunIds = yield* Ref.get(taskRunIds);
+          // Group reports by originating sourceRunId so a single notification never misattributes mixed runs.
+          const groupedByRun = new Map<RunId, Map<string, BackgroundWorkReport>>();
+          for (const [key, report] of pendingReports) {
+            const sourceRunId = knownTaskRunIds.get(key) ?? route.runId;
+            const bucket = groupedByRun.get(sourceRunId) ?? new Map<string, BackgroundWorkReport>();
+            bucket.set(key, report);
+            groupedByRun.set(sourceRunId, bucket);
+          }
+          const firstGroup = groupedByRun.entries().next().value;
+          const originatingRunId = firstGroup?.[0] ?? route.runId;
+          const reports = firstGroup?.[1] ?? pendingReports;
+          const hasMoreGroups = groupedByRun.size > 1;
+          const selectedKeys = new Set(reports.keys());
+          yield* Ref.update(wakeReports, ({ reports: current }) => ({
+            reports: current,
+            offered: selectedKeys,
+          }));
+          yield* Ref.update(taskRunIds, (current) => {
+            const next = new Map(current);
+            for (const key of selectedKeys) {
+              next.delete(key);
+            }
+            return next;
+          });
           const baseNotification = backgroundWorkNotification([...reports.values()]);
           const notification =
-            baseNotification === null ? null : { ...baseNotification, sourceRunId: route.runId };
+            baseNotification === null
+              ? null
+              : { ...baseNotification, sourceRunId: originatingRunId };
           yield* Effect.logInfo("orchestration-v2.acp-wake-turn-detected", {
             driver,
             providerSessionId: input.providerSessionId,
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
           });
+          let drained = false;
+          const drainNextGroup = (shouldDrain: boolean) =>
+            !hasMoreGroups || !shouldDrain || drained
+              ? Effect.void
+              : Effect.gen(function* () {
+                  drained = true;
+                  const remaining = yield* Ref.modify(wakeReports, ({ reports: current }) => {
+                    const next = new Map(current);
+                    for (const key of selectedKeys) next.delete(key);
+                    return [next, { reports: next, offered: new Set<string>() }] as const;
+                  });
+                  if (remaining.size > 0) {
+                    yield* offerContinuationRun(_sessionId, source).pipe(Effect.asVoid);
+                  }
+                });
           const clearIfCurrent = () =>
-            continuationPermit.withPermit(
-              Effect.gen(function* () {
-                if ((yield* Ref.get(continuationGeneration)) === generation) {
-                  yield* Ref.set(continuationRequested, false);
-                }
-              }),
-            );
+            continuationPermit
+              .withPermit(
+                Effect.gen(function* () {
+                  if ((yield* Ref.get(continuationGeneration)) === generation) {
+                    yield* Ref.set(continuationRequested, false);
+                    return true;
+                  }
+                  return false;
+                }),
+              )
+              .pipe(Effect.flatMap((cleared) => drainNextGroup(cleared)));
           yield* continuationRequests.offer({
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
             driver,
             detail: null,
-            sourceRunId: route.runId,
+            sourceRunId: originatingRunId,
             ...(notification === null ? {} : { notification }),
             clearIfCurrent,
             onRunEndedWithoutStarting: clearIfCurrent,
             dispatchIfCurrent: (effect) =>
-              continuationPermit.withPermit(
-                Effect.gen(function* () {
-                  const clearIfOwner = Effect.gen(function* () {
-                    if ((yield* Ref.get(continuationGeneration)) === generation) {
-                      yield* Ref.set(continuationRequested, false);
+              continuationPermit
+                .withPermit(
+                  Effect.gen(function* () {
+                    const clearIfOwner = Effect.gen(function* () {
+                      if ((yield* Ref.get(continuationGeneration)) === generation) {
+                        yield* Ref.set(continuationRequested, false);
+                      }
+                    });
+                    if (yield* Ref.get(stoppedRunQuarantine)) {
+                      yield* clearIfOwner;
+                      return Option.none();
                     }
-                  });
-                  if (yield* Ref.get(stoppedRunQuarantine)) {
-                    yield* clearIfOwner;
-                    return Option.none();
-                  }
-                  if ((yield* Ref.get(continuationGeneration)) !== generation) {
-                    return Option.none();
-                  }
-                  if (!(yield* Ref.get(continuationRequested))) return Option.none();
-                  // Retain the dispatch flag until continuation starts so late frames cannot enqueue duplicates.
-                  const exit = yield* Effect.exit(effect);
-                  if (Exit.isFailure(exit)) {
-                    yield* clearIfOwner;
-                    return yield* Effect.failCause(exit.cause);
-                  }
-                  return Option.some(exit.value);
-                }),
-              ),
+                    if ((yield* Ref.get(continuationGeneration)) !== generation) {
+                      return Option.none();
+                    }
+                    if (!(yield* Ref.get(continuationRequested))) return Option.none();
+                    // Retain the dispatch flag until continuation starts so late frames cannot enqueue duplicates.
+                    const exit = yield* Effect.exit(effect);
+                    if (Exit.isFailure(exit)) {
+                      yield* clearIfOwner;
+                      return yield* Effect.failCause(exit.cause);
+                    }
+                    if (hasMoreGroups) {
+                      yield* clearIfOwner;
+                    }
+                    return Option.some(exit.value);
+                  }),
+                )
+                .pipe(Effect.tap((result) => drainNextGroup(Option.isSome(result)))),
           });
           return true;
         });

@@ -2,6 +2,8 @@ import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
 } from "@t3tools/contracts";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import { resolveThreadRotationPolicy } from "./AccountRotationService.ts";
 import type {
   ActiveThreadListEntry,
   ProjectionRecordField,
@@ -61,6 +63,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -1558,9 +1561,11 @@ const make = Effect.gen(function* () {
         const runsById = new Map(all.runs.map((run) => [run.id, run]));
         const continued = new Set<RunId>();
         for (
-          let ancestor = anchorRun.restartContinuationOfRunId;
+          let ancestor = anchorRun.restartContinuationOfRunId ?? anchorRun.accountRotationOfRunId;
           ancestor !== undefined && !continued.has(ancestor);
-          ancestor = runsById.get(ancestor)?.restartContinuationOfRunId
+          ancestor =
+            runsById.get(ancestor)?.restartContinuationOfRunId ??
+            runsById.get(ancestor)?.accountRotationOfRunId
         ) {
           continued.add(ancestor);
         }
@@ -1571,6 +1576,10 @@ const make = Effect.gen(function* () {
       for (const run of laterRuns) {
         if (run.restartContinuationOfRunId !== undefined) {
           if (dropped.has(run.restartContinuationOfRunId)) dropped.add(run.id);
+          continue;
+        }
+        if (run.accountRotationOfRunId !== undefined) {
+          if (dropped.has(run.accountRotationOfRunId)) dropped.add(run.id);
           continue;
         }
         const own = messagesByRun.get(run.id) ?? [];
@@ -1668,6 +1677,47 @@ const make = Effect.gen(function* () {
         }
       }
       if (!delegated) return { ...current, resultRun: undefined };
+      if (delegated.resultRun !== undefined && untilDelegatedWorkSettled) {
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+        if (
+          yield* orchestrator
+            .hasPendingAccountRotation(input.threadId, settings?.autoResumeLimitedThreads === true)
+            .pipe(Effect.orElseSucceed(() => false))
+        ) {
+          return { ...current, settled: false, resultRun: undefined };
+        }
+        // Bridge the brief async gap before AccountRotationWorker records account_rotation_waiting.
+        if (
+          delegated.resultRun.status === "failed" &&
+          delegated.resultRun.completedAt !== null &&
+          settings !== null &&
+          resolveThreadRotationPolicy(settings, input.threadId).enabled
+        ) {
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const completedAtMs = DateTime.toEpochMillis(delegated.resultRun.completedAt);
+          const remainingGraceMs = 5_000 - (nowMs - completedAtMs);
+          if (remainingGraceMs > 0) {
+            const failureRecords = yield* getProjectThreadRecords(input, ["turnItems"], {
+              turnItemTypes: ["error"],
+              turnItemRunIds: [delegated.resultRun.id],
+            }).pipe(Effect.orElseSucceed(() => null));
+            if (
+              failureRecords !== null &&
+              failureRecords.thread.limitRecovery?.autoResume !== false &&
+              latestRootProviderFailure(delegated.resultRun, failureRecords.turnItems)?.class ===
+                "usage_limit"
+            ) {
+              return {
+                ...current,
+                settled: false,
+                resultRun: undefined,
+                rotationGraceRunId: delegated.resultRun.id,
+                rotationGraceRemainingMs: remainingGraceMs,
+              };
+            }
+          }
+        }
+      }
       return {
         ...current,
         settled: delegated.resultRun !== undefined,
@@ -1688,47 +1738,88 @@ const make = Effect.gen(function* () {
 
     // A declined continuation records no event, so its effect settling wakes
     // the wait too.
-    const wait = Stream.merge(
-      Stream.mergeAll(
-        (
-          [
-            "run.updated",
-            "thread.deleted",
-            ...(input.questionCursor === undefined ? [] : (["runtime-request.updated"] as const)),
-            ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
-            // What delegated work reads besides runs: tasks and their
-            // deliveries, and a provider thread's background tasks.
-            ...(untilDelegatedWorkSettled
-              ? (["subagent.updated", "provider-thread.updated"] as const)
-              : []),
-          ] as const
-        ).map((eventType) =>
-          orchestrator.streamStoredEventsFrom({
-            threadId: input.threadId,
-            afterSequence,
-            eventType,
-          }),
-        ),
-        { concurrency: "unbounded" },
-      ).pipe(
-        Stream.mapError(loadError),
-        Stream.filter(
-          (stored) =>
-            untilDelegatedWorkSettled ||
-            stored.event.type !== "run.updated" ||
-            stored.event.payload.id === targetRunId ||
-            (input.runId === undefined && stored.event.payload.ordinal < selectedRun.ordinal) ||
-            stored.event.payload.restartContinuationOfRunId !== undefined,
-        ),
-      ),
-      initial.pending
-        ? Stream.fromEffect(orchestrator.awaitRestartContinuation(initial.run))
-        : Stream.empty,
-    ).pipe(
-      Stream.mapEffect(() => readRuns.pipe(Effect.flatMap(evaluate))),
-      Stream.filter((current) => current.settled),
-      Stream.runHead,
-      Effect.timeoutOption(Duration.millis(Math.max(1, input.timeoutMs))),
+    const wait = Effect.scoped(
+      Effect.gen(function* () {
+        const graceWakeQueue = yield* Queue.sliding<void>(1);
+        let graceScheduledKey: string | undefined;
+        const scheduleGraceWake = (key: string | undefined, ms: number | undefined) => {
+          if (key === undefined || ms === undefined || graceScheduledKey === key) {
+            return Effect.void;
+          }
+          graceScheduledKey = key;
+          return Effect.sleep(Duration.millis(Math.max(1, ms))).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                if (graceScheduledKey === key) graceScheduledKey = undefined;
+              }),
+            ),
+            Effect.andThen(Queue.offer(graceWakeQueue, undefined)),
+            Effect.forkScoped,
+            Effect.asVoid,
+          );
+        };
+        if ("rotationGraceRemainingMs" in initial) {
+          yield* scheduleGraceWake(initial.rotationGraceRunId, initial.rotationGraceRemainingMs);
+        }
+        return yield* Stream.merge(
+          Stream.merge(
+            Stream.mergeAll(
+              (
+                [
+                  "run.updated",
+                  "thread.deleted",
+                  ...(input.questionCursor === undefined
+                    ? []
+                    : (["runtime-request.updated"] as const)),
+                  ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
+                  // What delegated work reads besides runs: tasks and their
+                  // deliveries, and a provider thread's background tasks.
+                  ...(untilDelegatedWorkSettled
+                    ? (["subagent.updated", "provider-thread.updated"] as const)
+                    : []),
+                ] as const
+              ).map((eventType) =>
+                orchestrator.streamStoredEventsFrom({
+                  threadId: input.threadId,
+                  afterSequence,
+                  eventType,
+                }),
+              ),
+              { concurrency: "unbounded" },
+            ).pipe(
+              Stream.mapError(loadError),
+              Stream.filter(
+                (stored) =>
+                  untilDelegatedWorkSettled ||
+                  stored.event.type !== "run.updated" ||
+                  stored.event.payload.id === targetRunId ||
+                  (input.runId === undefined &&
+                    stored.event.payload.ordinal < selectedRun.ordinal) ||
+                  stored.event.payload.restartContinuationOfRunId !== undefined ||
+                  stored.event.payload.accountRotationOfRunId !== undefined,
+              ),
+            ),
+            initial.pending
+              ? Stream.fromEffect(orchestrator.awaitRestartContinuation(initial.run))
+              : Stream.empty,
+          ),
+          Stream.fromQueue(graceWakeQueue),
+        ).pipe(
+          Stream.mapEffect(() =>
+            readRuns.pipe(
+              Effect.flatMap(evaluate),
+              Effect.tap((next) =>
+                "rotationGraceRemainingMs" in next
+                  ? scheduleGraceWake(next.rotationGraceRunId, next.rotationGraceRemainingMs)
+                  : Effect.void,
+              ),
+            ),
+          ),
+          Stream.filter((current) => current.settled),
+          Stream.runHead,
+          Effect.timeoutOption(Duration.millis(Math.max(1, input.timeoutMs))),
+        );
+      }),
     );
     const waited = Option.flatten(yield* wait);
     if (Option.isSome(waited)) return settledResult(waited.value);

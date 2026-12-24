@@ -9,7 +9,6 @@ import {
   composeAssistantRunReport,
   deferCompletionNotifyForBackgroundWork,
   formatCompletionNotificationMessage,
-  getLastCompletionPersistencePromise,
   hasCompletionNotifyEntry,
   hasPendingCompletion,
   markBatchDelivered,
@@ -26,6 +25,8 @@ import {
   unregisterCompletionNotify,
 } from "../orchestration-v2/ThreadCompletionNotifier.ts";
 import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentProjection";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import { resolveThreadRotationPolicy } from "../orchestration-v2/AccountRotationService.ts";
 
 import {
   CommandId,
@@ -2173,7 +2174,9 @@ const make = Effect.gen(function* () {
                   enrichedReports.some(
                     (report) =>
                       report.status === "failed" ||
-                      /^\s*\[(urgent|critical|p0)\]/i.test(report.finalMessage ?? ""),
+                      (report.finalMessage ?? "")
+                        .split(/\n\n---\n\n/)
+                        .some((section) => /^\s*\[(urgent|critical|p0)\]/i.test(section)),
                   ),
                 );
               return finishDelivery();
@@ -2432,44 +2435,68 @@ const make = Effect.gen(function* () {
             ),
           ),
           (entry) =>
-            threadManagement.getThreadRecords(entry.targetThreadId, ["runs"]).pipe(
-              Effect.map((records) => {
-                if (entry.expectedRunId === null) return;
-                const matchedRun = records.runs.find((run) => run.id === entry.expectedRunId);
-                if (matchedRun === undefined) {
-                  triggerCompletionNotify({
+            Effect.gen(function* () {
+              const records = yield* threadManagement.getThreadRecords(entry.targetThreadId, [
+                "runs",
+              ]);
+              if (entry.expectedRunId === null) return;
+              const matchedRun = records.runs.find((run) => run.id === entry.expectedRunId);
+              if (matchedRun === undefined) {
+                triggerCompletionNotify({
+                  targetThreadId: entry.targetThreadId,
+                  runId: entry.expectedRunId,
+                  status: "interrupted",
+                  finalMessage: null,
+                  nowMs: restoreNowMs,
+                });
+                return;
+              }
+              const terminalStatus = mapTerminalRunStatus(matchedRun.status);
+              if (terminalStatus !== null) {
+                const hasContinuationRun = records.runs.some(
+                  (run) =>
+                    run.restartContinuationOfRunId === entry.expectedRunId ||
+                    run.accountRotationOfRunId === entry.expectedRunId,
+                );
+                const hasActiveOrQueuedRun = records.runs.some(
+                  (run) =>
+                    run.id !== entry.expectedRunId &&
+                    (run.status === "preparing" ||
+                      run.status === "starting" ||
+                      run.status === "running" ||
+                      run.status === "waiting" ||
+                      (run.status === "queued" &&
+                        (run.restartContinuationOfRunId !== undefined ||
+                          run.accountRotationOfRunId !== undefined))),
+                );
+                const settings = yield* serverSettings.getSettings.pipe(
+                  Effect.orElseSucceed(() => null),
+                );
+                const hasPendingRotation = Option.isSome(orchestratorOpt)
+                  ? yield* orchestratorOpt.value
+                      .hasPendingAccountRotation(
+                        entry.targetThreadId,
+                        settings?.autoResumeLimitedThreads === true,
+                      )
+                      .pipe(Effect.orElseSucceed(() => false))
+                  : false;
+                if (hasContinuationRun || hasActiveOrQueuedRun || hasPendingRotation) {
+                  deferCompletionNotifyForBackgroundWork({
                     targetThreadId: entry.targetThreadId,
                     runId: entry.expectedRunId,
-                    status: "interrupted",
-                    finalMessage: null,
                     nowMs: restoreNowMs,
                   });
                   return;
                 }
-                const terminalStatus = mapTerminalRunStatus(matchedRun.status);
-                if (terminalStatus !== null) {
-                  if (
-                    terminalStatus === "cancelled" &&
-                    records.runs.some(
-                      (run) => run.restartContinuationOfRunId === entry.expectedRunId,
-                    )
-                  ) {
-                    deferCompletionNotifyForBackgroundWork({
-                      targetThreadId: entry.targetThreadId,
-                      runId: entry.expectedRunId,
-                      nowMs: restoreNowMs,
-                    });
-                    return;
-                  }
-                  triggerCompletionNotify({
-                    targetThreadId: entry.targetThreadId,
-                    runId: entry.expectedRunId,
-                    status: terminalStatus,
-                    finalMessage: null,
-                    nowMs: restoreNowMs,
-                  });
-                }
-              }),
+                triggerCompletionNotify({
+                  targetThreadId: entry.targetThreadId,
+                  runId: entry.expectedRunId,
+                  status: terminalStatus,
+                  finalMessage: null,
+                  nowMs: restoreNowMs,
+                });
+              }
+            }).pipe(
               Effect.catchTags({
                 OrchestratorProjectionError: (error) => {
                   const cause = error.cause;
@@ -2496,6 +2523,47 @@ const make = Effect.gen(function* () {
         ),
       );
     }
+    // Restore promotion timers for smart threads that already have a queued smart report at head.
+    runCompletionNotify(
+      Effect.gen(function* () {
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+        if (settings === null) return;
+        const smartThreadIds = new Set<ThreadId>();
+        for (const [tid, mode] of Object.entries(settings.reportModeByThread ?? {})) {
+          if (mode === "smart") smartThreadIds.add(tid as ThreadId);
+        }
+        for (const [tid, identity] of Object.entries(settings.threadIdentityByThread)) {
+          if (
+            identity.role.trim().toLowerCase() === "main" &&
+            settings.reportModeByThread?.[tid as ThreadId] === undefined
+          ) {
+            smartThreadIds.add(tid as ThreadId);
+          }
+        }
+        for (const smartThreadId of smartThreadIds) {
+          if (promotionTimers.has(smartThreadId)) continue;
+          const records = yield* threadManagement
+            .getThreadRecords(smartThreadId, ["runs", "messages"], {
+              runStatuses: ["queued", "running"],
+              messageRoles: ["user"],
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (records === null) continue;
+          const head = smartReportHead(records.runs);
+          if (head === undefined) continue;
+          const headMessage =
+            head.userMessageId === null
+              ? undefined
+              : records.messages.find((m) => m.id === head.userMessageId);
+          const isUrgent =
+            headMessage !== undefined &&
+            headMessage.text
+              .split(/\n\n---\n\n/)
+              .some((section) => /^\s*\[(urgent|critical|p0)\]/i.test(section));
+          scheduleReportPromotion(smartThreadId, restoreNowMs, isUrgent);
+        }
+      }).pipe(Effect.ignore),
+    );
   }
 
   const requireProject = (projectId: ProjectId) =>
@@ -5536,7 +5604,7 @@ const make = Effect.gen(function* () {
           senderRole: currentSettings?.threadIdentityByThread[parent.thread.id]?.role,
           notifyGroup: normalizedNotifyGroup,
         });
-        registerCompletionNotify({
+        persistencePromise = registerCompletionNotify({
           batchKey,
           senderThreadId: parent.thread.id,
           senderProjectId: parent.thread.projectId,
@@ -5548,7 +5616,6 @@ const make = Effect.gen(function* () {
           nowMs: sendNowMs,
           nonce: result.run.id,
         });
-        persistencePromise = getLastCompletionPersistencePromise();
         const latestRunRecords = yield* threadManagement
           .getThreadRecords(input.threadId, ["runs", "providerThreads", "subagents"], {
             runIds: [result.run.id],
@@ -5562,20 +5629,41 @@ const make = Effect.gen(function* () {
             latestRun.status === "interrupted" ||
             latestRun.status === "cancelled")
         ) {
+          let rotationDefer = false;
+          if (latestRun.status === "failed" && latestRunRecords !== null) {
+            const latestSettings = yield* serverSettings.getSettings.pipe(
+              Effect.orElseSucceed(() => currentSettings),
+            );
+            if (
+              latestSettings != null &&
+              resolveThreadRotationPolicy(latestSettings, input.threadId).enabled &&
+              latestRunRecords.thread.limitRecovery?.autoResume !== false
+            ) {
+              const errorRecords = yield* threadManagement
+                .getThreadRecords(input.threadId, ["turnItems"], {
+                  turnItemTypes: ["error"],
+                  turnItemRunIds: [result.run.id],
+                })
+                .pipe(Effect.orElseSucceed(() => null));
+              rotationDefer =
+                latestRootProviderFailure(latestRun, errorRecords?.turnItems ?? [])?.class ===
+                "usage_limit";
+            }
+          }
           const holdsCompletion =
-            latestRun.status === "completed" &&
-            latestRunRecords !== null &&
-            (latestRunRecords.subagents.some(subagentHoldsCompletion) ||
-              latestRunRecords.providerThreads.some((thread) =>
-                backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
-              ));
+            rotationDefer ||
+            (latestRun.status === "completed" &&
+              latestRunRecords !== null &&
+              (latestRunRecords.subagents.some(subagentHoldsCompletion) ||
+                latestRunRecords.providerThreads.some((thread) =>
+                  backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+                )));
           if (holdsCompletion) {
             deferCompletionNotifyForBackgroundWork({
               targetThreadId: target.thread.id,
               runId: result.run.id,
               nowMs: sendNowMs,
             });
-            persistencePromise = getLastCompletionPersistencePromise();
           } else {
             triggerCompletionNotify({
               targetThreadId: target.thread.id,
@@ -5584,17 +5672,15 @@ const make = Effect.gen(function* () {
               finalMessage: null,
               nowMs: sendNowMs,
             });
-            persistencePromise = getLastCompletionPersistencePromise();
           }
         }
       } else if (input.notifyOnDone === false && parent !== undefined) {
-        unregisterCompletionNotify({
+        persistencePromise = unregisterCompletionNotify({
           senderThreadId: parent.thread.id,
           targetThreadId: target.thread.id,
           expectedRunId: result.run.id,
           nowMs: sendNowMs,
         });
-        persistencePromise = getLastCompletionPersistencePromise();
       }
       if ((shouldNotifyOnDone || input.notifyOnDone === false) && parent !== undefined) {
         yield* Effect.tryPromise({

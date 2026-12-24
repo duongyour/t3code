@@ -302,6 +302,11 @@ export interface EffectOutboxV2Shape {
   ) => Effect.Effect<boolean, EffectOutboxError>;
   readonly hasPendingRestartContinuation: (
     threadId: ThreadId,
+    excludeRestartEffectForRunId?: RunId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
+  readonly hasPendingAccountRotation: (
+    threadId: ThreadId,
+    includeResetWake: boolean,
   ) => Effect.Effect<boolean, EffectOutboxError>;
   /** With a message id, only the steers that deliver that message. */
   readonly listUnsettledSteerEffectIds: (
@@ -627,13 +632,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       hasPendingRestartContinuation: Effect.fn("EffectOutbox.hasPendingRestartContinuation")(
-        (threadId) =>
+        (threadId, excludeRestartEffectForRunId) =>
           sql`
             SELECT 1
             FROM orchestration_v2_effect_outbox
             WHERE thread_id = ${threadId}
               AND status IN ('pending', 'running')
               AND effect_id LIKE 'effect:restart-continuation:%'
+              ${
+                excludeRestartEffectForRunId === undefined
+                  ? sql``
+                  : sql`AND effect_id != ${`effect:restart-continuation:${excludeRestartEffectForRunId}`}`
+              }
             LIMIT 1
           `,
         (effect) =>
@@ -645,6 +655,25 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 new EffectOutboxError({ operation: "has-pending-restart-continuation", cause }),
             ),
           ),
+      ),
+      hasPendingAccountRotation: Effect.fn("EffectOutbox.hasPendingAccountRotation")(
+        (threadId, includeResetWake) =>
+          sql`
+            SELECT 1
+            FROM account_rotation_waiting
+            WHERE thread_id = ${threadId}
+              AND (
+                kind = 'retry-dispatch'
+                OR (${includeResetWake ? 1 : 0} = 1 AND kind = 'reset-wake')
+              )
+            LIMIT 1
+          `.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.map((rows) => rows.length > 0),
+            // Minimal test DBs may omit account_rotation_waiting.
+            Effect.catchCause(() => Effect.succeed(false)),
+          ),
+        (effect) => effect,
       ),
       listUnsettledSteerEffectIds: Effect.fn("EffectOutbox.listUnsettledSteerEffectIds")(
         (threadId, messageId) =>
