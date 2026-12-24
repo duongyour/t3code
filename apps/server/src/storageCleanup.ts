@@ -2445,6 +2445,7 @@ const make = Effect.gen(function* () {
     now: number,
     rotatedLogs: boolean,
     removed: { files: number; bytes: number },
+    retentionKind: "logs" | "browserArtifacts" = rotatedLogs ? "logs" : "browserArtifacts",
     matchName?: (name: string) => boolean,
   ) {
     if (days === null || !(yield* fs.exists(root))) return removed;
@@ -2463,10 +2464,9 @@ const make = Effect.gen(function* () {
           matchName !== undefined
             ? matchName(name)
             : !rotatedLogs ||
-              /\.(?:log|ndjson)\.\d+$/.test(name) ||
-              /\.heapsnapshot$/i.test(name) ||
-              /\.rotating/i.test(name) ||
-              /^server-child-.*\.log$/i.test(name) ||
+              /\.(?:log|ndjson)\.\d+$/i.test(name) ||
+              /\.rotating(?:\.\d+|-\d+)$/i.test(name) ||
+              /^server-child-.*\.log\.\d+$/i.test(name) ||
               deletedThreadLogs.has(path.relative(realRoot, target));
         if (type === "SymbolicLink" || (type === "File" && !eligibleFile)) continue;
         const stat = yield* fs.lstat(target);
@@ -2478,7 +2478,11 @@ const make = Effect.gen(function* () {
           const modified = Option.getOrNull(stat.mtime);
           if (modified !== null && modified.getTime() < now - days * DAY_MS) {
             const current = (yield* settingsService.getSettings).storageCleanup;
-            if ((rotatedLogs ? current.logsAfterDays : current.browserArtifactsAfterDays) !== days)
+            if (
+              (retentionKind === "logs"
+                ? current.logsAfterDays
+                : current.browserArtifactsAfterDays) !== days
+            )
               return;
             yield* fs.remove(target);
             removed.files++;
@@ -2766,7 +2770,7 @@ const make = Effect.gen(function* () {
       const removed = { files: 0, bytes: 0 };
       const runClean =
         category.kind === "logs"
-          ? cleanFiles(category.root, category.days, now, true, removed).pipe(
+          ? cleanFiles(category.root, category.days, now, true, removed, "logs").pipe(
               Effect.andThen(
                 cleanFiles(
                   path.join(config.stateDir, "debug"),
@@ -2774,11 +2778,12 @@ const make = Effect.gen(function* () {
                   now,
                   false,
                   removed,
-                  (name) => /^history-reads\.ndjson/i.test(name),
+                  "logs",
+                  (name) => /^history-reads\.ndjson\.\d+$/i.test(name),
                 ),
               ),
             )
-          : cleanFiles(category.root, category.days, now, false, removed);
+          : cleanFiles(category.root, category.days, now, false, removed, "browserArtifacts");
       yield* runClean.pipe(
         Effect.map(({ files, bytes }) =>
           entries.push({

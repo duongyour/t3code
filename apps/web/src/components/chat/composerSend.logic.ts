@@ -13,6 +13,7 @@ import type { ComposerThreadDraftState } from "../../composerDraftStore";
 export interface AutoReviewRequest {
   readonly thread: ScopedThreadRef;
   readonly messageId: MessageId;
+  readonly commandId?: import("@t3tools/contracts").CommandId;
   readonly prompt: string;
 }
 

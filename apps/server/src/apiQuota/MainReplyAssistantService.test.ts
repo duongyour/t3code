@@ -133,6 +133,52 @@ describe("MainReplyAssistantService", () => {
       reply: "",
       reason: "Assistant returned invalid JSON.",
     });
+    assert.deepEqual(MainReplyAssistantService.parseAssistantReply("REPLY: Ship it.", "json"), {
+      action: "pause_for_user",
+      reply: "",
+      reason: "Assistant returned invalid JSON.",
+    });
+    assert.deepEqual(
+      MainReplyAssistantService.parseAssistantReply(
+        "REPLY: Ship it.\nPAUSE: Wait for signoff.",
+        "text_marker",
+      ),
+      {
+        action: "pause_for_user",
+        reply: "",
+        reason: "Assistant returned conflicting control markers.",
+      },
+    );
+    assert.deepEqual(
+      MainReplyAssistantService.parseAssistantReply(
+        'Here is data: {"action":"reply","reply":"auto"}',
+        "text_marker",
+      ),
+      {
+        action: "pause_for_user",
+        reply: "",
+        reason: "Assistant output did not match the expected REPLY:/PAUSE:/DONE: marker format.",
+      },
+    );
+    assert.deepEqual(
+      MainReplyAssistantService.parseAssistantReply("  PAUSE: Need review.", "text_marker"),
+      {
+        action: "pause_for_user",
+        reply: "",
+        reason: "Need review.",
+      },
+    );
+    assert.deepEqual(
+      MainReplyAssistantService.parseAssistantReply(
+        'Result: {"action":"reply","reply":"auto"}',
+        "json",
+      ),
+      {
+        action: "pause_for_user",
+        reply: "",
+        reason: "Assistant returned invalid JSON.",
+      },
+    );
   });
 
   it.effect("rejects nonexistent and deleted threads", () => {

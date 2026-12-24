@@ -114,6 +114,9 @@ const withLivePresentation = (
     get accentColor() {
       return current.accentColor;
     },
+    get continuationIdentity() {
+      return instance.continuationIdentity;
+    },
     snapshot: {
       ...snapshot,
       getSnapshot: Effect.suspend(() => snapshot.getSnapshot).pipe(Effect.map(restamp)),
@@ -424,6 +427,9 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   const { instance, setPresentation } = withLivePresentation(
     {
       ...created,
+      get continuationIdentity() {
+        return created.continuationIdentity;
+      },
       orchestrationAdapter: { ...created.orchestrationAdapter, retired: Deferred.await(retired) },
     },
     entry,

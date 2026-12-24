@@ -88,18 +88,21 @@ function cooldownKey(instanceId: ProviderInstanceId, poolKey: string): string {
   return `${instanceId}\0${poolKey}`;
 }
 
-function poolCooldown(state: RotationState, key: string) {
+function poolCooldown(state: RotationState, key: string, tier?: "free" | "paid") {
   const records = state.cooldowns.get(key);
   if (!records?.length) return undefined;
   let untilMs = 0;
   let knownResetAtMs: number | null = null;
   for (const record of records) {
+    if (tier !== undefined && record.scope !== null && record.scope.tier !== tier) {
+      continue;
+    }
     untilMs = Math.max(untilMs, record.untilMs);
     if (record.knownResetAtMs !== null) {
       knownResetAtMs = Math.max(knownResetAtMs ?? 0, record.knownResetAtMs);
     }
   }
-  return { untilMs, knownResetAtMs };
+  return untilMs > 0 ? { untilMs, knownResetAtMs } : undefined;
 }
 
 export function resolvePoolKey(
@@ -443,6 +446,31 @@ export class AccountRotationService extends Context.Service<
         cooldowns: new Map(),
         cycleAnchorsByThread: new Map(),
       });
+      if (Option.isSome(sqlOption)) {
+        const sql = sqlOption.value;
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS account_rotation_cycle_anchors (
+            thread_id TEXT PRIMARY KEY,
+            boundary_run_id TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+          )
+        `.pipe(Effect.ignore);
+        const rows = yield* sql<{
+          readonly thread_id: string;
+          readonly boundary_run_id: string;
+        }>`SELECT thread_id, boundary_run_id FROM account_rotation_cycle_anchors`.pipe(
+          Effect.orElseSucceed(() => []),
+        );
+        if (rows.length > 0) {
+          yield* Ref.update(stateRef, (state) => {
+            const nextAnchors = new Map(state.cycleAnchorsByThread);
+            for (const row of rows) {
+              nextAnchors.set(row.thread_id as ThreadId, row.boundary_run_id as RunId);
+            }
+            return { ...state, cycleAnchorsByThread: nextAnchors };
+          });
+        }
+      }
 
       const getProviders = Option.match(providerRegistryOption, {
         onNone: () => Effect.succeed([] as ReadonlyArray<ServerProvider>),
@@ -561,21 +589,37 @@ export class AccountRotationService extends Context.Service<
           nextAnchors.set(threadId, boundaryParentRunId);
           return { ...state, cycleAnchorsByThread: nextAnchors };
         });
+        if (Option.isSome(sqlOption)) {
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          yield* sqlOption.value`
+            INSERT INTO account_rotation_cycle_anchors (thread_id, boundary_run_id, updated_at_ms)
+            VALUES (${threadId}, ${boundaryParentRunId}, ${nowMs})
+            ON CONFLICT(thread_id) DO UPDATE SET
+              boundary_run_id = excluded.boundary_run_id,
+              updated_at_ms = excluded.updated_at_ms
+          `.pipe(Effect.ignore);
+        }
       });
 
       const clearCycleAnchor = Effect.fnUntraced(function* (threadId: ThreadId) {
-        yield* Ref.update(stateRef, (state) => {
-          if (!state.cycleAnchorsByThread.has(threadId)) return state;
+        const removed = yield* Ref.modify(stateRef, (state) => {
+          if (!state.cycleAnchorsByThread.has(threadId)) return [false, state] as const;
           const nextAnchors = new Map(state.cycleAnchorsByThread);
           nextAnchors.delete(threadId);
-          return { ...state, cycleAnchorsByThread: nextAnchors };
+          return [true, { ...state, cycleAnchorsByThread: nextAnchors }] as const;
         });
+        if (removed && Option.isSome(sqlOption)) {
+          yield* sqlOption.value`
+            DELETE FROM account_rotation_cycle_anchors WHERE thread_id = ${threadId}
+          `.pipe(Effect.ignore);
+        }
       });
 
       const computePlan = (
         state: RotationState,
         input: PlanRotationInput,
         apiQuotaStatuses?: ReadonlyMap<string, ApiQuotaService.ApiQuotaRotationStatus>,
+        apiQuotaTiers?: ReadonlyMap<string, "free" | "paid">,
       ): RotationPlan => {
         const policy = resolveThreadRotationPolicy(input.settings, input.threadId);
         if (!policy.enabled || input.failure.class !== "usage_limit") {
@@ -663,7 +707,11 @@ export class AccountRotationService extends Context.Service<
               ? input.failedRun.modelSelection.model
               : null);
           if (compatibleModel === null) return null;
-          const memCooldown = poolCooldown(state, cooldownKey(candidate.instanceId, poolKey));
+          const memCooldown = poolCooldown(
+            state,
+            cooldownKey(candidate.instanceId, poolKey),
+            apiQuotaTiers?.get(candidate.instanceId),
+          );
           if (memCooldown !== undefined && memCooldown.untilMs > input.nowMs) {
             return null;
           }
@@ -737,7 +785,11 @@ export class AccountRotationService extends Context.Service<
                 ? input.failedRun.modelSelection.model
                 : null);
             if (compatibleModel === null) continue;
-            const memRecord = poolCooldown(state, cooldownKey(member.instanceId, poolKey));
+            const memRecord = poolCooldown(
+              state,
+              cooldownKey(member.instanceId, poolKey),
+              apiQuotaTiers?.get(member.instanceId),
+            );
             const memResetMs =
               memRecord !== undefined &&
               memRecord.knownResetAtMs !== null &&
@@ -783,6 +835,29 @@ export class AccountRotationService extends Context.Service<
           earliestResetInstanceId,
         };
       };
+
+      const loadApiQuotaTiers = (
+        providers: ReadonlyArray<ServerProvider>,
+        model: string,
+        threadWorktreePath: string | null | undefined,
+      ) =>
+        Option.isNone(apiQuotaOption)
+          ? Effect.undefined
+          : Effect.gen(function* () {
+              const tiers = new Map<string, "free" | "paid">();
+              for (const provider of providers) {
+                const candidateModel =
+                  resolveCompatibleModel(provider, model, threadWorktreePath) ?? model;
+                const scope = yield* apiQuotaOption.value.getUsageScope(
+                  provider.instanceId,
+                  candidateModel,
+                );
+                if (scope !== null) {
+                  tiers.set(provider.instanceId, scope.tier);
+                }
+              }
+              return tiers;
+            });
 
       const loadApiQuotaStatuses = (
         providers: ReadonlyArray<ServerProvider>,
@@ -833,7 +908,12 @@ export class AccountRotationService extends Context.Service<
           input.threadWorktreePath,
           input.nowMs,
         );
-        return computePlan(state, input, apiQuotaStatuses);
+        const apiQuotaTiers = yield* loadApiQuotaTiers(
+          input.providers,
+          input.failedRun.modelSelection.model,
+          input.threadWorktreePath,
+        );
+        return computePlan(state, input, apiQuotaStatuses, apiQuotaTiers);
       });
 
       const shouldDeferLimitRecovery = Effect.fnUntraced(function* (
@@ -864,6 +944,11 @@ export class AccountRotationService extends Context.Service<
           projection.thread.worktreePath,
           nowMs,
         );
+        const apiQuotaTiers = yield* loadApiQuotaTiers(
+          providers,
+          failedRun.modelSelection.model,
+          projection.thread.worktreePath,
+        );
         const plan = computePlan(
           state,
           {
@@ -879,11 +964,17 @@ export class AccountRotationService extends Context.Service<
             nowMs,
           },
           apiQuotaStatuses,
+          apiQuotaTiers,
         );
         if (!plan.managed) return false;
         // Decouple rotation from auto-resume when a healthy account exists; when exhausted,
-        // yield to AccountRotationWorker only while auto-resume will handle the reset wake.
-        return plan.nextInstanceId !== null || settings.autoResumeLimitedThreads;
+        // yield to AccountRotationWorker only when it has a concrete reset wake to schedule.
+        return (
+          plan.nextInstanceId !== null ||
+          (settings.autoResumeLimitedThreads &&
+            plan.earliestResetAtMs !== null &&
+            plan.earliestResetInstanceId !== null)
+        );
       });
 
       const selectPreTurnSelection = Effect.fn("AccountRotationService.selectPreTurnSelection")(
@@ -946,6 +1037,11 @@ export class AccountRotationService extends Context.Service<
             input.threadWorktreePath,
             nowMs,
           );
+          const apiQuotaTiers = yield* loadApiQuotaTiers(
+            pool,
+            input.modelSelection.model,
+            input.threadWorktreePath,
+          );
 
           const activeCounts = new Map<string, number>();
           if (Option.isSome(sqlOption)) {
@@ -974,7 +1070,11 @@ export class AccountRotationService extends Context.Service<
           };
 
           const isBlocked = (candidate: ServerProvider, model: string): boolean => {
-            const memCooldown = poolCooldown(state, cooldownKey(candidate.instanceId, poolKey));
+            const memCooldown = poolCooldown(
+              state,
+              cooldownKey(candidate.instanceId, poolKey),
+              apiQuotaTiers?.get(candidate.instanceId),
+            );
             if (memCooldown !== undefined && memCooldown.untilMs > nowMs) return true;
             if (exhaustedUsageWindow(candidate, nowMs, model) !== undefined) return true;
             const apiStatus = apiQuotaStatuses?.get(candidate.instanceId);

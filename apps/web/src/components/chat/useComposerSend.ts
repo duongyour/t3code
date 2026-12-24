@@ -1702,6 +1702,7 @@ export function useComposerSend(input: ComposerSendInput) {
       const launch = startThreadTurn({
         environmentId,
         input: {
+          ...(autoReview?.commandId === undefined ? {} : { commandId: autoReview.commandId }),
           threadId: threadIdForSend,
           message: {
             messageId: messageIdForSend,

@@ -57,6 +57,8 @@ import {
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   clampManagedRuntimeMode,
+  CommandId,
+  MessageId,
   ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -3241,21 +3243,34 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const latestRunId = latestRun?.id ?? "";
   const latestRunStatus = latestRun?.status;
   const lastApiSuggestKeyByThreadRef = useRef<Map<string, string>>(new Map());
-  const claimAssistantAutoSend = (targetThreadId: string, runId: string): boolean => {
+  const releaseAssistantAutoSend = (targetThreadId: string, claimToken: string): void => {
     try {
-      const key = `t3:assistant-autosend:${targetThreadId}:${runId}`;
+      const key = `t3:assistant-autosend:${environmentId}:${targetThreadId}`;
+      if (window.localStorage.getItem(key) === claimToken) {
+        window.localStorage.removeItem(key);
+      }
+    } catch {}
+  };
+  const claimAssistantAutoSend = (targetThreadId: string, runId: string): string | null => {
+    try {
+      const key = `t3:assistant-autosend:${environmentId}:${targetThreadId}`;
       const now = Date.now();
       const raw = window.localStorage.getItem(key);
       if (raw !== null) {
-        const claimedAt = Number(raw);
-        if (Number.isFinite(claimedAt) && now - claimedAt < 60_000) {
-          return false;
+        const separatorIndex = raw.lastIndexOf(":");
+        if (separatorIndex !== -1) {
+          const claimedRunId = raw.slice(0, separatorIndex);
+          const claimedAt = Number(raw.slice(separatorIndex + 1));
+          if (claimedRunId === runId && Number.isFinite(claimedAt) && now - claimedAt < 60_000) {
+            return null;
+          }
         }
       }
-      window.localStorage.setItem(key, String(now));
-      return true;
+      const token = `${runId}:${now}`;
+      window.localStorage.setItem(key, token);
+      return token;
     } catch {
-      return true;
+      return `${runId}:${Date.now()}`;
     }
   };
   const autoTabEnabled = useEnvironmentSettings(
@@ -3503,6 +3518,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           return;
         }
         let cancelled = false;
+        let activeClaimToken: string | null = null;
+        let dispatched = false;
+        const releaseOwnClaim = () => {
+          if (activeClaimToken !== null) {
+            releaseAssistantAutoSend(threadId, activeClaimToken);
+            activeClaimToken = null;
+          }
+          if (lastApiSuggestKeyByThreadRef.current.get(threadId) === apiKey) {
+            lastApiSuggestKeyByThreadRef.current.delete(threadId);
+          }
+        };
         const timer = window.setTimeout(() => {
           if (
             cancelled ||
@@ -3512,10 +3538,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ) {
             return;
           }
-          lastApiSuggestKeyByThreadRef.current.set(threadId, apiKey);
-          if (!claimAssistantAutoSend(threadId, latestRunId)) {
+          const claimToken = claimAssistantAutoSend(threadId, latestRunId);
+          if (claimToken === null) {
             return;
           }
+          activeClaimToken = claimToken;
+          lastApiSuggestKeyByThreadRef.current.set(threadId, apiKey);
           const requestId = ++apiSuggestRequestSeqRef.current;
           setIsApiSuggestBusy(true);
           void suggestMainReply({
@@ -3542,15 +3570,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             if (apiSuggestRequestSeqRef.current === requestId) {
               setIsApiSuggestBusy(false);
             }
-            if (activeThreadIdRef.current !== threadId) return;
+            if (activeThreadIdRef.current !== threadId) {
+              releaseOwnClaim();
+              return;
+            }
             if (cancelled || !autoSubmitReadyRef.current || !assistantAutoSendRef.current) {
+              releaseOwnClaim();
               return;
             }
             if (result._tag !== "Success") {
+              releaseOwnClaim();
               const err = squashAtomCommandFailure(result);
               const detail = err instanceof Error ? err.message.trim() : String(err ?? "").trim();
               updateThreadSettingsRef.current({
                 assistantAutoSendByThread: { [threadId]: false },
+                autoTabByThread: { [threadId]: false },
               });
               toastManager.add({
                 type: "info",
@@ -3562,10 +3596,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             const payload = result.value;
             if (payload.action === "reply" && payload.reply.trim().length > 0) {
               const reply = payload.reply.trim();
+              const deterministicId = `assistant-autosend:${environmentId}:${threadId}:${latestRunId}`;
+              const messageId = MessageId.make(deterministicId);
+              const commandId = CommandId.make(deterministicId);
               dismissPromptSuggestion();
               onPromptChangeStable(reply, reply.length, reply.length, false, [], true);
-              autoTabRoundsRef.current.set(threadId, rounds + 1);
-              void onSend({ preventDefault: () => {} });
+              dispatched = true;
+              void props
+                .sendAutoReview({ thread: routeThreadRef, messageId, commandId, prompt: reply })
+                .then(
+                  (accepted) => {
+                    if (accepted) {
+                      autoTabRoundsRef.current.set(threadId, rounds + 1);
+                    } else {
+                      releaseOwnClaim();
+                    }
+                  },
+                  () => {
+                    releaseOwnClaim();
+                  },
+                );
             } else if (payload.action === "done") {
               updateThreadSettingsRef.current({
                 assistantAutoSendByThread: { [threadId]: false },
@@ -3580,6 +3630,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             } else {
               updateThreadSettingsRef.current({
                 assistantAutoSendByThread: { [threadId]: false },
+                autoTabByThread: { [threadId]: false },
               });
               toastManager.add({
                 type: "info",
@@ -3592,6 +3643,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         return () => {
           cancelled = true;
           window.clearTimeout(timer);
+          if (!dispatched) {
+            releaseOwnClaim();
+          }
         };
       }
       return;

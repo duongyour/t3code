@@ -244,6 +244,15 @@ export const layer = Layer.effectDiscard(
             ordinal: projection.messages.length + 1,
           }));
         const commandId = CommandId.make(`provider-continuation:${messageId}`);
+        const baseNotification = request.notification ?? {
+          source: { kind: "background_task" },
+          outcome: "updated",
+          summary: "Background activity updated",
+        };
+        const notification =
+          request.sourceRunId !== undefined && baseNotification.sourceRunId === undefined
+            ? { ...baseNotification, sourceRunId: request.sourceRunId }
+            : baseNotification;
         const dispatch = threads
           .dispatch({
             type: "message.dispatch",
@@ -251,11 +260,7 @@ export const layer = Layer.effectDiscard(
             threadId: request.threadId,
             messageId,
             text: request.detail ?? CONTINUATION_MESSAGE_TEXT,
-            notification: request.notification ?? {
-              source: { kind: "background_task" },
-              outcome: "updated",
-              summary: "Background activity updated",
-            },
+            notification,
             attachments: [],
             dispatchMode: { type: "queue_after_active" },
             createdBy: "agent",

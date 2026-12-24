@@ -28,6 +28,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
@@ -587,6 +588,18 @@ describe("AccountRotationService unit behavior", () => {
           provider: "google",
           modelKey: GEMINI_MODEL,
         });
+        assert.equal(yield* next(GEMINI_MODEL), PRO_2);
+
+        // M07: switching PRO_2 from free tier to paid tier ignores stale free-tier memory cooldown.
+        yield* quota.updateLimit({ action: "set-tier", instanceId: PRO_2, tier: "free" });
+        yield* rotation.recordUsageLimitFailure({
+          instanceId: PRO_2,
+          driver: ANTIGRAVITY_DRIVER,
+          model: GEMINI_MODEL,
+          resetAt: DateTime.formatIso(DateTime.makeUnsafe(BASE_MS + 60_000)),
+          nowMs: BASE_MS,
+        });
+        yield* quota.updateLimit({ action: "set-tier", instanceId: PRO_2, tier: "paid" });
         assert.equal(yield* next(GEMINI_MODEL), PRO_2);
       }).pipe(
         Effect.provide(
@@ -1427,7 +1440,7 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
                 (event) =>
                   event.type === "provider-turn.updated" &&
                   event.payload.status === "running" &&
-                  (runId === undefined || true),
+                  (runId === undefined || event.runId === runId),
               ),
               Stream.take(1),
               Stream.runDrain,
@@ -1737,5 +1750,221 @@ describe("AccountRotationWorker + Orchestrator integration", () => {
           assert.lengthOf((yield* orchestrator.getThreadProjection(threadIdD)).runs, 1);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect(
+    "persists cycleAnchorsByThread across AccountRotationService restarts sharing SQLite",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:persist-anchor");
+        const run1 = makeRun({ id: "run:p1", ordinal: 1, instanceId: PRO_1 });
+        const run2 = makeRun({
+          id: "run:p2",
+          ordinal: 2,
+          instanceId: PRO_2,
+          accountRotationOfRunId: run1.id,
+        });
+        const run3 = makeRun({
+          id: "run:p3",
+          ordinal: 3,
+          instanceId: PRO_3,
+          accountRotationOfRunId: run2.id,
+        });
+        const settings = makeRotationSettings();
+        const providers = [makeProvider(PRO_1), makeProvider(PRO_2), makeProvider(PRO_3)];
+
+        // First instance writes cycleAnchor at run2 (so only run3 is after anchor -> PRO_1 is eligible again).
+        yield* Effect.gen(function* () {
+          const rotation = yield* AccountRotationService.AccountRotationService;
+          yield* rotation.setCycleAnchor(threadId, run2.id);
+        }).pipe(Effect.provide(layerAccountRotationUnit()));
+
+        // Fresh service instance sharing the same SQLite memory database restores the anchor.
+        yield* Effect.gen(function* () {
+          const rotation = yield* AccountRotationService.AccountRotationService;
+          const plan = yield* rotation.planRotation({
+            threadId,
+            failedRun: run3,
+            failure: { class: "usage_limit", resetAt: null },
+            runs: [run1, run2, run3],
+            providers,
+            settings,
+            nowMs: BASE_MS + 10_000,
+          });
+          assert.equal(plan.nextInstanceId, PRO_1);
+        }).pipe(Effect.provide(layerAccountRotationUnit()));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("processes overdue restored waitingRef reset-wake before general startup scan", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("t3-rotation-restored-wake-");
+      const threadId = ThreadId.make("thread:restored-wake");
+      const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+        makeProvider(PRO_1),
+        makeProvider(PRO_2),
+        makeProvider(PRO_3),
+      ]);
+      const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+      const sweeps = new Map<string, Effect.Effect<void>>();
+      const layer = buildIntegrationLayer({
+        cwd,
+        settings: { autoResumeLimitedThreads: true },
+        providersRef,
+        turns,
+        sweeps,
+      });
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const rotationWorker = yield* AccountRotationWorker.AccountRotationWorker;
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-restored-wake"),
+          threadId,
+          projectId: ProjectId.make("project:restored-wake"),
+          title: "Restored Wake Test",
+          modelSelection: { instanceId: PRO_1, model: CLAUDE_MODEL },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const running = orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const turnRunning = yield* running;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("restored-wake-msg-1"),
+          threadId,
+          messageId: MessageId.make("msg:restored-wake-1"),
+          text: "Start work",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(turnRunning);
+
+        const t0 = yield* DateTime.now;
+        const run1 = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        const pt1 = (yield* orchestrator.getThreadProjection(threadId)).providerTurns.at(-1)!;
+        const failed = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === run1.id &&
+              event.payload.status === "failed",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const rotated = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.created" && event.payload.accountRotationOfRunId === run1.id,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        yield* failTurnWithUsageLimit(
+          turns[0]!,
+          pt1,
+          DateTime.formatIso(DateTime.add(t0, { minutes: 10 })),
+          t0,
+        );
+        yield* Fiber.join(failed);
+        yield* Fiber.join(rotated);
+        yield* rotationWorker.drain;
+        yield* worker.drain();
+
+        const rows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM account_rotation_waiting WHERE thread_id = ${threadId}
+        `;
+        assert.equal(Number(rows[0]?.count ?? 0), 0);
+        const runs = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        assert.isTrue(runs.some((run) => run.accountRotationOfRunId === run1.id));
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("restores overdue reset-wake and skips future retry-dispatch during startup scan", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("t3-rotation-h04-m07-");
+      const threadOverdue = ThreadId.make("thread:seed-overdue");
+      const threadFutureRetry = ThreadId.make("thread:seed-future-retry");
+      const failedRunOverdue = RunId.make("run:seed-overdue-1");
+      const failedRunRetry = RunId.make("run:seed-retry-1");
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+        makeProvider(PRO_1),
+        makeProvider(PRO_2),
+        makeProvider(PRO_3),
+      ]);
+      const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+      const sweeps = new Map<string, Effect.Effect<void>>();
+      const layer = buildIntegrationLayer({
+        cwd,
+        settings: { autoResumeLimitedThreads: true },
+        providersRef,
+        turns,
+        sweeps,
+      });
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const rotationWorker = yield* AccountRotationWorker.AccountRotationWorker;
+
+        yield* sql`
+            INSERT OR REPLACE INTO account_rotation_waiting (
+              thread_id, failed_run_id, wake_at_ms, target_instance_id, kind, was_post_reset_wake, generation
+            ) VALUES
+              (${threadOverdue}, ${failedRunOverdue}, ${nowMs - 60_000}, ${PRO_2}, 'reset-wake', 0, 0),
+              (${threadFutureRetry}, ${failedRunRetry}, ${nowMs + 300_000}, ${PRO_3}, 'retry-dispatch', 0, 1)
+          `;
+        yield* sql`
+            INSERT OR REPLACE INTO account_rotation_cycle_anchors (
+              thread_id, boundary_run_id, updated_at_ms
+            ) VALUES (
+              ${threadOverdue}, ${failedRunOverdue}, ${nowMs - 120_000}
+            )
+          `;
+        const beforeFuture = yield* sql<{
+          readonly wake_at_ms: number;
+          readonly generation: number;
+        }>`
+            SELECT wake_at_ms, generation FROM account_rotation_waiting WHERE thread_id = ${threadFutureRetry}
+          `;
+        assert.equal(Number(beforeFuture[0]?.generation), 1);
+
+        // Startup sweep runs against restored rows; future retry-dispatch must remain untouched.
+        yield* rotationWorker.drain;
+        const afterFuture = yield* sql<{
+          readonly wake_at_ms: number;
+          readonly generation: number;
+        }>`
+            SELECT wake_at_ms, generation FROM account_rotation_waiting WHERE thread_id = ${threadFutureRetry}
+          `;
+        assert.equal(Number(afterFuture[0]?.generation), 1);
+        assert.equal(Number(afterFuture[0]?.wake_at_ms), Number(beforeFuture[0]?.wake_at_ms));
+        void orchestrator;
+      }).pipe(Effect.provide(layer));
+    }),
   );
 });

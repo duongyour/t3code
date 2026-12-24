@@ -1170,22 +1170,34 @@ export const layer: Layer.Layer<
                   if (providerTurn.status === "pending" || providerTurn.status === "running") {
                     return;
                   }
-                  if (!alreadyNotified) {
+                  if (!alreadyNotified && endedRunId !== undefined) {
+                    const threadRecords = yield* projections
+                      .getThreadRecords(input.threadId, ["providerThreads", "subagents", "runs"])
+                      .pipe(Effect.orElseSucceed(() => null));
+                    const endedRun = threadRecords?.runs.find((run) => run.id === endedRunId);
+                    // Wait for committed run.updated in Orchestrator when the run is not terminal yet.
                     if (
-                      providerTurn.status === "completed" &&
+                      endedRun === undefined ||
+                      (endedRun.status !== "completed" &&
+                        endedRun.status !== "failed" &&
+                        endedRun.status !== "interrupted" &&
+                        endedRun.status !== "cancelled")
+                    ) {
+                      return;
+                    }
+                    if (
+                      endedRun.status === "completed" &&
                       hasPendingCompletionTarget(input.threadId)
                     ) {
-                      const threadRecords = yield* projections
-                        .getThreadRecords(input.threadId, ["providerThreads", "subagents", "runs"])
-                        .pipe(Effect.orElseSucceed(() => null));
                       const holdsCompletion =
                         threadRecords !== null &&
                         (threadRecords.runs.some(
                           (run) =>
-                            (endedRunId === undefined || run.id !== endedRunId) &&
+                            run.id !== endedRunId &&
                             (run.status === "preparing" ||
                               run.status === "starting" ||
-                              run.status === "running"),
+                              run.status === "running" ||
+                              run.status === "waiting"),
                         ) ||
                           threadRecords.subagents.some(subagentHoldsCompletion) ||
                           threadRecords.providerThreads.some((thread) =>
@@ -1194,24 +1206,22 @@ export const layer: Layer.Layer<
                       if (holdsCompletion) {
                         deferCompletionNotifyForBackgroundWork({
                           targetThreadId: input.threadId,
-                          runId: endedRunId ?? null,
+                          runId: endedRunId,
                           nowMs: turnNowMs,
                         });
                         return;
                       }
                     }
-                    if (endedRunId !== undefined) {
-                      completedTurnNotify.add(key);
-                      if (completedTurnNotify.size > 4096) {
-                        const oldest = completedTurnNotify.values().next().value;
-                        if (oldest !== undefined) completedTurnNotify.delete(oldest);
-                      }
+                    completedTurnNotify.add(key);
+                    if (completedTurnNotify.size > 4096) {
+                      const oldest = completedTurnNotify.values().next().value;
+                      if (oldest !== undefined) completedTurnNotify.delete(oldest);
                     }
                     triggerCompletionNotify({
                       targetThreadId: input.threadId,
                       finalMessage: null,
-                      runId: endedRunId ?? null,
-                      status: providerTurn.status,
+                      runId: endedRunId,
+                      status: endedRun.status,
                       nowMs: turnNowMs,
                     });
                   }

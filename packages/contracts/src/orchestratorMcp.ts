@@ -667,13 +667,13 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
   notifyOnDone: Schema.optional(
     Schema.Boolean.annotate({
       description:
-        "Override the target thread's 'Notify on done' setting. When true, always notify the calling thread once this thread finishes (batched across threads sent in the same turn unless notifyGroup is set), including its final assistant message, even if the user left the checkbox unchecked. When false, suppress notification even if checked. Omit to follow the user's checkbox.",
+        "Override the target thread's 'Notify on done' setting. When true, notify the calling thread once this thread finishes (MAIN defaults to smart per target run; non-MAIN defaults to group per sender turn unless notifyGroup is set; delivered in queue mode and smart-promoted when MAIN is busy), including its final assistant message, even if the user left the checkbox unchecked. When false, suppress notification even if checked. Omit to follow the user's checkbox.",
     }),
   ),
   notifyGroup: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description:
-        'Optional completion-report mode per thread (implies notifyOnDone: true when notifyOnDone is omitted). MAIN defaults to `smart` mode. Pass "immediate" to report this thread as soon as it finishes without waiting for others or smart promotion. Pass any group name (e.g. "bc", "phase-1") to batch together threads sharing that name within the current turn while keeping `smart` mode enabled for MAIN. Omit to use the default mode.',
+        'Optional completion-report mode per thread (implies notifyOnDone: true when notifyOnDone is omitted). MAIN defaults to `smart` mode (per target run); non-MAIN defaults to `group` mode (per sender turn). Pass "immediate" to report this thread as soon as it finishes without waiting for others or smart promotion. Pass any group name (e.g. "bc", "phase-1") to batch together threads sharing that name (ignored when the sender thread is configured in "immediate" report mode; note that sending with notifyGroup does not hold a finished batch for later unregistered members). Omit to use the default mode.',
     }),
   ),
   freshContext: Schema.optional(

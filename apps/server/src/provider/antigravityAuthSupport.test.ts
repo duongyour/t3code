@@ -902,4 +902,72 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         expect(exit._tag).toBe("Failure");
       }),
   );
+
+  it.effect("never deletes a .staging-* directory inside the source profile", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped();
+      const profileDir = path.join(tempDir, "profile");
+      const sharedRoot = path.join(tempDir, "shared");
+      const sourceStaging = path.join(
+        profileDir,
+        "antigravity-acp",
+        "conversations",
+        ".staging-source-keep",
+      );
+      const sentinelFile = path.join(sourceStaging, "important.db");
+      yield* fs.makeDirectory(sourceStaging, { recursive: true });
+      yield* fs.writeFileString(sentinelFile, "keep-me");
+      yield* fs.makeDirectory(sharedRoot, { recursive: true });
+
+      yield* prepareAntigravityProfile({
+        profileDirectory: profileDir,
+        sharedSessionsDirectory: sharedRoot,
+      });
+
+      const backupEntries = yield* fs.readDirectory(path.join(profileDir, "antigravity-acp"));
+      const backupDir = backupEntries.find((name) => name.startsWith("conversations.backup-"));
+      const preservedInSource =
+        (yield* fs.exists(sentinelFile)) ||
+        (backupDir !== undefined &&
+          (yield* fs.exists(
+            path.join(
+              profileDir,
+              "antigravity-acp",
+              backupDir,
+              ".staging-source-keep",
+              "important.db",
+            ),
+          )));
+      expect(preservedInSource).toBe(true);
+    }),
+  );
+
+  it.effect("blocks migration when a conflicting .pb conversation file differs", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped();
+      const profileDir = path.join(tempDir, "profile");
+      const sharedRoot = path.join(tempDir, "shared");
+      const srcConvDir = path.join(profileDir, "antigravity-acp", "conversations");
+      const dstConvDir = path.join(sharedRoot, "conversations");
+      yield* fs.makeDirectory(srcConvDir, { recursive: true });
+      yield* fs.makeDirectory(dstConvDir, { recursive: true });
+      const srcPb = path.join(srcConvDir, "session-1.pb");
+      const dstPb = path.join(dstConvDir, "session-1.pb");
+      yield* fs.writeFileString(srcPb, "source-bytes");
+      yield* fs.writeFileString(dstPb, "different-shared-bytes");
+
+      const result = yield* prepareAntigravityProfile({
+        profileDirectory: profileDir,
+        sharedSessionsDirectory: sharedRoot,
+      });
+
+      expect(result.sharedSessionsReady).toBe(false);
+      expect(yield* fs.readFileString(srcPb)).toBe("source-bytes");
+      expect(yield* fs.readFileString(dstPb)).toBe("different-shared-bytes");
+    }),
+  );
 });

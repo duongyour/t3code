@@ -3875,4 +3875,44 @@ describe("settled worktree rechecks", () => {
         }),
       ),
   );
+
+  it.effect(
+    "removes expired rotated history-reads and keeps active base logs when only logsAfterDays is set",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture();
+          fixture.setSettings({
+            storageCleanup: {
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              browserArtifactsAfterDays: null,
+              logsAfterDays: 30,
+            },
+          });
+          const debugDir = `${fixture.config.stateDir}/debug`;
+          const logsDir = fixture.config.logsDir;
+          yield* fixture.fs.makeDirectory(debugDir, { recursive: true });
+          yield* fixture.fs.makeDirectory(logsDir, { recursive: true });
+          const rotatedHistory = `${debugDir}/history-reads.ndjson.1`;
+          const activeHistory = `${debugDir}/history-reads.ndjson`;
+          const activeChildLog = `${logsDir}/server-child-main.log`;
+          yield* fixture.fs.writeFileString(rotatedHistory, '{"old":true}\n');
+          yield* fixture.fs.writeFileString(activeHistory, '{"live":true}\n');
+          yield* fixture.fs.writeFileString(activeChildLog, "live child log\n");
+          const expiredDate = DateTime.toDateUtc(DateTime.makeUnsafe(NOW_MS - 31 * 86_400_000));
+          yield* fixture.fs.utimes(rotatedHistory, expiredDate, expiredDate);
+          yield* fixture.fs.utimes(activeHistory, expiredDate, expiredDate);
+          yield* fixture.fs.utimes(activeChildLog, expiredDate, expiredDate);
+
+          const report = yield* fixture.service.runNow;
+          expect(
+            report.entries.some((entry) => entry.kind === "logs" && entry.outcome === "removed"),
+          ).toBe(true);
+          expect(yield* fixture.fs.exists(rotatedHistory)).toBe(false);
+          expect(yield* fixture.fs.exists(activeHistory)).toBe(true);
+          expect(yield* fixture.fs.exists(activeChildLog)).toBe(true);
+        }),
+      ),
+  );
 });

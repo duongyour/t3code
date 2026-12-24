@@ -3,7 +3,9 @@ import {
   type CompletionTerminalStatus,
   deferCompletionNotifyForBackgroundWork,
   getDeferredCompletionTargetIds,
+  getPendingCompletionTargetIds,
   hasPendingCompletionTarget,
+  retargetCompletionNotify,
   triggerCompletionNotify,
 } from "./ThreadCompletionNotifier.ts";
 
@@ -2313,24 +2315,155 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } as Event;
     });
 
+  const buildContinuationLineageResolver = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const records = yield* projectionStore
+      .getThreadRecords(threadId, ["runs", "messages"], { messageRoles: ["user"] })
+      .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    if (records === null) {
+      return (runId: RunId): ReadonlySet<RunId> => new Set([runId]);
+    }
+    const runsById = new Map(records.runs.map((run) => [run.id, run]));
+    const messagesByRun = Map.groupBy(records.messages, (message) => message.runId);
+    return (runId: RunId): ReadonlySet<RunId> => {
+      const lineage = new Set<RunId>([runId]);
+      const queue: Array<RunId> = [runId];
+      while (queue.length > 0) {
+        const currentId = queue.pop()!;
+        const current = runsById.get(currentId);
+        if (
+          current?.restartContinuationOfRunId !== undefined &&
+          !lineage.has(current.restartContinuationOfRunId)
+        ) {
+          lineage.add(current.restartContinuationOfRunId);
+          queue.push(current.restartContinuationOfRunId);
+        }
+        if (
+          current?.accountRotationOfRunId !== undefined &&
+          !lineage.has(current.accountRotationOfRunId)
+        ) {
+          lineage.add(current.accountRotationOfRunId);
+          queue.push(current.accountRotationOfRunId);
+        }
+        if (
+          current?.steerFollowUpOfRunId !== undefined &&
+          !lineage.has(current.steerFollowUpOfRunId)
+        ) {
+          lineage.add(current.steerFollowUpOfRunId);
+          queue.push(current.steerFollowUpOfRunId);
+        }
+        for (const message of messagesByRun.get(currentId) ?? []) {
+          const parentRunId =
+            message.delegatedCompletion?.parentRunId ?? message.notification?.sourceRunId;
+          if (parentRunId !== undefined && !lineage.has(parentRunId)) {
+            lineage.add(parentRunId);
+            queue.push(parentRunId);
+          }
+        }
+      }
+      return lineage;
+    };
+  });
+
+  const continuationLineageForRun = Effect.fnUntraced(function* (threadId: ThreadId, runId: RunId) {
+    const resolveLineage = yield* buildContinuationLineageResolver(threadId);
+    return resolveLineage(runId);
+  });
+
   const threadHoldsCompletion = Effect.fnUntraced(function* (
     threadId: ThreadId,
     excludeRunId?: RunId,
   ) {
     const records = yield* projectionStore
-      .getThreadRecords(threadId, ["providerThreads", "subagents", "runs"])
+      .getThreadRecords(threadId, ["providerThreads", "subagents", "runs", "turnItems"], {
+        turnItemTypes: ["user_message"],
+        turnItemStatuses: ["pending"],
+      })
       .pipe(Effect.catchCause(() => Effect.succeed(null)));
     if (records === null) return false;
     const hasActiveRun = records.runs.some(
       (run) =>
         (excludeRunId === undefined || run.id !== excludeRunId) &&
-        (run.status === "preparing" || run.status === "starting" || run.status === "running"),
+        (run.status === "preparing" ||
+          run.status === "starting" ||
+          run.status === "running" ||
+          run.status === "waiting"),
     );
     if (hasActiveRun) return true;
-    if (records.subagents.some(subagentHoldsCompletion)) return true;
-    return records.providerThreads.some((thread) =>
-      backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+    const hasQueuedContinuation = records.runs.some(
+      (run) => run.status === "queued" && run.restartContinuationOfRunId !== undefined,
     );
+    if (hasQueuedContinuation) return true;
+    if (records.turnItems.some(isUnreadSteer)) return true;
+    if (records.subagents.some(subagentHoldsCompletion)) return true;
+    if (
+      records.providerThreads.some((thread) =>
+        backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+      )
+    ) {
+      return true;
+    }
+    if (
+      yield* effectOutbox
+        .hasPendingRestartContinuation(threadId)
+        .pipe(Effect.catchCause(() => Effect.succeed(false)))
+    ) {
+      return true;
+    }
+    return false;
+  });
+
+  const settleOrDeferCompletionNotify = Effect.fnUntraced(function* (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly status: CompletionTerminalStatus;
+    readonly nowMs: number;
+  }) {
+    if (!hasPendingCompletionTarget(input.threadId)) return;
+    if (input.status === "failed") {
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+      if (settings?.accountRotationByThread?.[input.threadId]?.enabled === true) {
+        const failureRecords = yield* projectionStore
+          .getThreadRecords(input.threadId, ["runs", "turnItems"], {
+            runIds: [input.runId],
+            turnItemTypes: ["error"],
+            turnItemRunIds: [input.runId],
+          })
+          .pipe(Effect.catchCause(() => Effect.succeed(null)));
+        const failedRun = failureRecords?.runs.find((candidate) => candidate.id === input.runId);
+        if (
+          failedRun !== undefined &&
+          latestRootProviderFailure(failedRun, failureRecords?.turnItems ?? [])?.class ===
+            "usage_limit"
+        ) {
+          deferCompletionNotifyForBackgroundWork({
+            targetThreadId: input.threadId,
+            runId: input.runId,
+            nowMs: input.nowMs,
+          });
+          return;
+        }
+      }
+    }
+    if (
+      input.status === "completed" &&
+      (yield* threadHoldsCompletion(input.threadId, input.runId))
+    ) {
+      deferCompletionNotifyForBackgroundWork({
+        targetThreadId: input.threadId,
+        runId: input.runId,
+        nowMs: input.nowMs,
+      });
+      return;
+    }
+    const continuationOfRunIds = yield* continuationLineageForRun(input.threadId, input.runId);
+    triggerCompletionNotify({
+      targetThreadId: input.threadId,
+      runId: input.runId,
+      status: input.status,
+      finalMessage: null,
+      nowMs: input.nowMs,
+      continuationOfRunIds,
+    });
   });
 
   const notifyTerminalRuns = Effect.fnUntraced(function* (
@@ -2352,24 +2485,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         continue;
       }
-      const nowMs = DateTime.toEpochMillis(event.occurredAt) || fallbackNowMs;
-      if (
-        runStatus === "completed" &&
-        hasPendingCompletionTarget(event.threadId) &&
-        (yield* threadHoldsCompletion(event.threadId, runPayload.id))
-      ) {
-        deferCompletionNotifyForBackgroundWork({
-          targetThreadId: event.threadId,
-          runId: runPayload.id,
-          nowMs,
-        });
+      // Failed restart continuations are settled by handleRunUpdate only if retry declines.
+      if (runStatus === "failed" && runPayload.restartContinuationOfRunId !== undefined) {
         continue;
       }
-      triggerCompletionNotify({
-        targetThreadId: event.threadId,
+      const nowMs = DateTime.toEpochMillis(event.occurredAt) || fallbackNowMs;
+      yield* settleOrDeferCompletionNotify({
+        threadId: event.threadId,
         runId: runPayload.id,
         status: runStatus,
-        finalMessage: null,
         nowMs,
       });
     }
@@ -9546,6 +9670,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
+        ...(command.steerFollowUpOfRunId === undefined
+          ? {}
+          : { steerFollowUpOfRunId: command.steerFollowUpOfRunId }),
         ...(command.manualContinuationOfRunId === undefined
           ? {}
           : { manualContinuationOfRunId: command.manualContinuationOfRunId }),
@@ -9967,6 +10094,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
+        ...(command.steerFollowUpOfRunId === undefined
+          ? {}
+          : { steerFollowUpOfRunId: command.steerFollowUpOfRunId }),
         ...(command.manualContinuationOfRunId === undefined
           ? {}
           : { manualContinuationOfRunId: command.manualContinuationOfRunId }),
@@ -19322,6 +19452,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandThreadId: commandThreadId(command),
       });
     }
+    if (command.type === "queued-message.promote-to-steer") {
+      const committedNowMs = DateTime.toEpochMillis(acceptedAt);
+      for (const { event } of committed.storedEvents) {
+        if (
+          event.type === "run.updated" &&
+          event.payload.status === "cancelled" &&
+          event.payload.id !== command.targetRunId
+        ) {
+          retargetCompletionNotify({
+            targetThreadId: command.threadId,
+            fromRunId: event.payload.id,
+            toRunId: command.targetRunId,
+            nowMs: committedNowMs,
+          });
+        }
+      }
+    }
     // Settle completion-notify batches for any run that reached a terminal state (including
     // queued-run.cancel, thread.stop, and pre-turn workspace failures without provider turns).
     yield* notifyTerminalRuns(
@@ -19651,9 +19798,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const awaitingCapture = terminal && (yield* awaitsCheckpointCapture(run));
       if (awaitingCapture) yield* reactAfterFailedCapture(stored);
       if (terminal && !awaitingCapture) {
+        let continuationRetries = false;
         if (run.restartContinuationOfRunId !== undefined) {
           // Before the parent hears of the failure: a pending continuation keeps the task open.
-          const retries =
+          continuationRetries =
             run.status === "failed" &&
             (yield* threadDispatch
               .withLock(threadId, retryContinuationStart(threadId, run.id))
@@ -19667,7 +19815,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
               ));
           // The retry takes over what the run's load kept running.
-          if (!retries) yield* endRestartLoad(threadId, run.id);
+          if (!continuationRetries) yield* endRestartLoad(threadId, run.id);
+        }
+        if (
+          !continuationRetries &&
+          (run.status === "completed" ||
+            run.status === "failed" ||
+            run.status === "interrupted" ||
+            run.status === "cancelled")
+        ) {
+          yield* settleOrDeferCompletionNotify({
+            threadId,
+            runId: run.id,
+            status: run.status,
+            nowMs: DateTime.toEpochMillis(stored.event.occurredAt),
+          });
         }
         yield* threadDispatch
           .withLock(
@@ -19916,7 +20078,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 }),
               );
               if (records === null) return;
-              const latestTerminal = records.runs
+              const terminalRuns = records.runs
                 .filter(
                   (run) =>
                     run.status === "completed" ||
@@ -19924,15 +20086,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     run.status === "interrupted" ||
                     run.status === "cancelled",
                 )
-                .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
-              if (latestTerminal === undefined) return;
-              triggerCompletionNotify({
-                targetThreadId: threadId,
-                runId: latestTerminal.id,
-                status: latestTerminal.status as CompletionTerminalStatus,
-                finalMessage: null,
-                nowMs: DateTime.toEpochMillis(occurredAt),
-              });
+                .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0));
+              const eventNowMs = DateTime.toEpochMillis(occurredAt);
+              const resolveLineage = yield* buildContinuationLineageResolver(threadId);
+              for (const run of terminalRuns) {
+                if (!hasPendingCompletionTarget(threadId)) break;
+                const continuationOfRunIds = resolveLineage(run.id);
+                triggerCompletionNotify({
+                  targetThreadId: threadId,
+                  runId: run.id,
+                  status: run.status as CompletionTerminalStatus,
+                  finalMessage: null,
+                  nowMs: eventNowMs,
+                  continuationOfRunIds,
+                });
+              }
             }).pipe(
               Effect.catchCause((cause) =>
                 Effect.logWarning("Failed to settle deferred completion notification", {
@@ -19950,21 +20118,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   const recoverDelegatedTasks = Effect.gen(function* () {
-    // Reconcile any completion-notify batches deferred for background work before restart.
+    // Reconcile any pending/deferred completion-notify batches after runtime recovery.
     yield* Effect.forEach(
-      getDeferredCompletionTargetIds(),
+      Array.from(
+        new Set([...getDeferredCompletionTargetIds(), ...getPendingCompletionTargetIds()]),
+      ),
       (threadId) =>
         threadDispatch
           .withLock(
             threadId,
             Effect.gen(function* () {
               if (!hasPendingCompletionTarget(threadId)) return;
-              if (yield* threadHoldsCompletion(threadId)) return;
+              const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+              if (yield* threadHoldsCompletion(threadId)) {
+                deferCompletionNotifyForBackgroundWork({
+                  targetThreadId: threadId,
+                  nowMs,
+                });
+                return;
+              }
               const records = yield* projectionStore
                 .getThreadRecords(threadId, ["runs"])
                 .pipe(Effect.catchCause(() => Effect.succeed(null)));
               if (records === null) return;
-              const latestTerminal = records.runs
+              const continuedFromRunIds = new Set(
+                records.runs.flatMap((run) =>
+                  run.restartContinuationOfRunId === undefined
+                    ? []
+                    : [run.restartContinuationOfRunId],
+                ),
+              );
+              const terminalRuns = records.runs
                 .filter(
                   (run) =>
                     run.status === "completed" ||
@@ -19972,16 +20156,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     run.status === "interrupted" ||
                     run.status === "cancelled",
                 )
-                .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
-              if (latestTerminal === undefined) return;
-              const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-              triggerCompletionNotify({
-                targetThreadId: threadId,
-                runId: latestTerminal.id,
-                status: latestTerminal.status as CompletionTerminalStatus,
-                finalMessage: null,
-                nowMs,
-              });
+                .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0));
+              const resolveLineage = yield* buildContinuationLineageResolver(threadId);
+              for (const run of terminalRuns) {
+                if (!hasPendingCompletionTarget(threadId)) break;
+                // Do not report a restart-cancelled run when its continuation run exists.
+                if (run.status === "cancelled" && continuedFromRunIds.has(run.id)) {
+                  continue;
+                }
+                const continuationOfRunIds = resolveLineage(run.id);
+                triggerCompletionNotify({
+                  targetThreadId: threadId,
+                  runId: run.id,
+                  status: run.status as CompletionTerminalStatus,
+                  finalMessage: null,
+                  nowMs,
+                  continuationOfRunIds,
+                });
+              }
             }),
           )
           .pipe(

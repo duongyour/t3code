@@ -24,6 +24,11 @@ it("produces a well-formed filename when slicing a surrogate pair at 80 chars", 
   assert.isAtMost(Array.from(base).length, 80);
 });
 
+it("redacts webhook tokens in exported filenames", () => {
+  const name = threadExportFileName(`Hook ${SECRET_URL}`, THREAD_ID, "md");
+  assert.notInclude(name, "secret-token-123");
+});
+
 it.effect("redacts webhook tokens in shell.title and item.title for md and json exports", () =>
   Effect.gen(function* () {
     const md = yield* createThreadExportStream({ threadId: THREAD_ID, format: "md" });

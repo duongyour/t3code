@@ -20,7 +20,7 @@ export function threadExportFileName(
   threadId: ThreadId,
   format: ThreadExportFormat,
 ): string {
-  const cleaned = title
+  const cleaned = withoutWebhookUrlToken(title)
     .toWellFormed()
     .trim()
     .replace(INVALID_FILENAME_CHARS, "-")
@@ -95,6 +95,7 @@ export const createThreadExportStream = Effect.fn("ThreadExport.createStream")(f
   const fileName = threadExportFileName(shell.title, shell.id, input.format);
   const view = input.format === "md" ? "messages" : "activity";
 
+  const seenItemIds = new Set<string>();
   interface CursorState {
     readonly afterPosition: number;
     readonly emittedAny: boolean;
@@ -113,6 +114,8 @@ export const createThreadExportStream = Effect.fn("ThreadExport.createStream")(f
         let emittedAny: boolean = state.emittedAny;
 
         for (const row of page.items) {
+          if (seenItemIds.has(row.sourceItemId)) continue;
+          seenItemIds.add(row.sourceItemId);
           const item = row.item;
           if (input.format === "md") {
             if (item.type !== "user_message" && item.type !== "assistant_message") continue;

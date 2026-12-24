@@ -1050,4 +1050,48 @@ describe("ProviderInstanceRegistry secret environment", () => {
       expect(yield* registry.listUnavailable).toEqual([]);
     });
   });
+
+  it.effect("preserves a live continuationIdentity getter across registry wrapping", () => {
+    let dynamicIdentity = "identity-v1";
+    const dynamicDriver: AnyProviderDriver = {
+      driverKind,
+      metadata: { displayName: "Fake" },
+      configSchema: Schema.Struct({}),
+      defaultConfig: () => ({}),
+      create: (input) =>
+        Effect.sync(
+          () =>
+            ({
+              instanceId: input.instanceId,
+              enabled: input.enabled,
+              get continuationIdentity() {
+                return dynamicIdentity;
+              },
+            }) as unknown as ProviderInstance,
+        ),
+    };
+    const resolver = Layer.succeed(SecretResolver.SecretResolver, {
+      label: (provider) => Effect.succeed(provider),
+      read: (references) => Effect.succeed(references.map(() => undefined)),
+      invalidate: () => Effect.void,
+    });
+    const configMap: ProviderInstanceConfigMap = {
+      [instanceId]: {
+        driver: driverKind,
+        config: {},
+        environment: [],
+      },
+    };
+    return Effect.gen(function* () {
+      const { registry } = yield* makeProviderInstanceRegistry({
+        drivers: [dynamicDriver],
+        configMap,
+      }).pipe(Effect.provide(resolver));
+      const instance = yield* registry.getInstance(instanceId);
+      expect(instance).toBeDefined();
+      expect(instance!.continuationIdentity).toBe("identity-v1");
+      dynamicIdentity = "identity-v2";
+      expect(instance!.continuationIdentity).toBe("identity-v2");
+    });
+  });
 });

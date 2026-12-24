@@ -374,13 +374,17 @@ const make = Effect.gen(function* () {
     nowMs: number,
   ) {
     if (!Number.isFinite(nowMs) || nowMs - lastPrunedAtMs < PRUNE_INTERVAL_MS) return;
-    lastPrunedAtMs = nowMs;
     const cutoffDayBucket = apiQuotaDayBucket(Math.max(0, nowMs - USAGE_RETENTION_MS));
     yield* sql`
       DELETE FROM api_quota_usage
       WHERE day_bucket < ${cutoffDayBucket}
         AND (cooldown_until_ms IS NULL OR cooldown_until_ms <= ${nowMs})
     `.pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          lastPrunedAtMs = nowMs;
+        }),
+      ),
       Effect.asVoid,
       Effect.catchCause((cause) =>
         Effect.logWarning("Failed to prune expired API quota usage rows", { cause }),
@@ -733,40 +737,12 @@ const make = Effect.gen(function* () {
           const outTokens = Math.max(0, Math.round(rawOut));
           const totalTokens = Math.max(inTokens + outTokens, Math.round(rawTotal));
           const recordedInput = inTokens === 0 && outTokens === 0 ? totalTokens : inTokens;
-          const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
-          const provider = resolveUsageProvider(tier, input.model, modelKey);
-          const key = usageKey(input.instanceId, tier, provider, modelKey);
-
-          const recent = pruneMinuteWindow(key, nowMs);
-          recent.push({ atMs: nowMs, tokens: totalTokens, requests: requestCount });
-          minuteWindows.set(key, recent);
-
-          const prev = usageCache.get(key);
-          if (prev && prev.dayBucket === dayBucket) {
-            usageCache.set(key, {
-              ...prev,
-              requestsToday: prev.requestsToday + requestCount,
-              inputTokensToday: prev.inputTokensToday + recordedInput,
-              outputTokensToday: prev.outputTokensToday + outTokens,
-            });
-          } else {
-            const preservedCooldown =
-              prev?.cooldownUntilMs !== null &&
-              prev?.cooldownUntilMs !== undefined &&
-              prev.cooldownUntilMs > nowMs
-                ? prev.cooldownUntilMs
-                : null;
-            usageCache.set(key, {
-              dayBucket,
-              requestsToday: requestCount,
-              inputTokensToday: recordedInput,
-              outputTokensToday: outTokens,
-              cooldownUntilMs: preservedCooldown,
-            });
-          }
-
-          yield* ensureInitializedUnlocked(nowMs).pipe(
-            Effect.andThen(sql`
+          const persisted = yield* ensureInitializedUnlocked(nowMs).pipe(
+            Effect.flatMap(() => {
+              const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
+              const provider = resolveUsageProvider(tier, input.model, modelKey);
+              const key = usageKey(input.instanceId, tier, provider, modelKey);
+              return sql`
           INSERT INTO api_quota_usage (
             instance_id,
             tier,
@@ -795,16 +771,46 @@ const make = Effect.gen(function* () {
             input_tokens_today = api_quota_usage.input_tokens_today + excluded.input_tokens_today,
             output_tokens_today = api_quota_usage.output_tokens_today + excluded.output_tokens_today,
             updated_at_ms = excluded.updated_at_ms
-        `),
-            Effect.asVoid,
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to persist API quota usage", {
+        `.pipe(Effect.as(key));
+            }),
+            Effect.catchCause((cause) => {
+              seeded = false;
+              return Effect.logWarning("Failed to persist API quota usage", {
                 instanceId: input.instanceId,
                 modelKey,
                 cause,
-              }),
-            ),
+              }).pipe(Effect.as(null));
+            }),
           );
+          if (persisted === null) return;
+
+          const recent = pruneMinuteWindow(persisted, nowMs);
+          recent.push({ atMs: nowMs, tokens: totalTokens, requests: requestCount });
+          minuteWindows.set(persisted, recent);
+
+          const prev = usageCache.get(persisted);
+          if (prev && prev.dayBucket === dayBucket) {
+            usageCache.set(persisted, {
+              ...prev,
+              requestsToday: prev.requestsToday + requestCount,
+              inputTokensToday: prev.inputTokensToday + recordedInput,
+              outputTokensToday: prev.outputTokensToday + outTokens,
+            });
+          } else {
+            const preservedCooldown =
+              prev?.cooldownUntilMs !== null &&
+              prev?.cooldownUntilMs !== undefined &&
+              prev.cooldownUntilMs > nowMs
+                ? prev.cooldownUntilMs
+                : null;
+            usageCache.set(persisted, {
+              dayBucket,
+              requestsToday: requestCount,
+              inputTokensToday: recordedInput,
+              outputTokensToday: outTokens,
+              cooldownUntilMs: preservedCooldown,
+            });
+          }
         }),
       );
     }),
@@ -820,20 +826,14 @@ const make = Effect.gen(function* () {
             const dayBucket = apiQuotaDayBucket(nowMs);
             const modelKey = normalizeApiQuotaModelKey(input.model);
             if (modelKey.length === 0) return;
-            const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
-            const provider = resolveUsageProvider(tier, input.model, modelKey);
-            const key = usageKey(input.instanceId, tier, provider, modelKey);
-            const prev = usageCache.get(key);
-            const nextCooldown = Math.max(prev?.cooldownUntilMs ?? 0, input.resetAtMs);
-            usageCache.set(key, {
-              dayBucket,
-              requestsToday: prev?.dayBucket === dayBucket ? prev.requestsToday : 0,
-              inputTokensToday: prev?.dayBucket === dayBucket ? prev.inputTokensToday : 0,
-              outputTokensToday: prev?.dayBucket === dayBucket ? prev.outputTokensToday : 0,
-              cooldownUntilMs: nextCooldown,
-            });
-            yield* ensureInitializedUnlocked(nowMs).pipe(
-              Effect.andThen(sql`
+            const persisted = yield* ensureInitializedUnlocked(nowMs).pipe(
+              Effect.flatMap(() => {
+                const tier: ApiQuotaTier = tierCache.get(input.instanceId) ?? "free";
+                const provider = resolveUsageProvider(tier, input.model, modelKey);
+                const key = usageKey(input.instanceId, tier, provider, modelKey);
+                const prev = usageCache.get(key);
+                const nextCooldown = Math.max(prev?.cooldownUntilMs ?? 0, input.resetAtMs);
+                return sql`
           INSERT INTO api_quota_usage (
             instance_id,
             tier,
@@ -860,16 +860,28 @@ const make = Effect.gen(function* () {
           ON CONFLICT(instance_id, tier, provider, model_key, day_bucket) DO UPDATE SET
             cooldown_until_ms = MAX(COALESCE(api_quota_usage.cooldown_until_ms, 0), excluded.cooldown_until_ms),
             updated_at_ms = excluded.updated_at_ms
-        `),
-              Effect.asVoid,
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Failed to persist API quota cooldown", {
+        `.pipe(Effect.as({ key, prev, nextCooldown }));
+              }),
+              Effect.catchCause((cause) => {
+                seeded = false;
+                return Effect.logWarning("Failed to persist API quota cooldown", {
                   instanceId: input.instanceId,
                   modelKey,
                   cause,
-                }),
-              ),
+                }).pipe(Effect.as(null));
+              }),
             );
+            if (persisted === null) return;
+            usageCache.set(persisted.key, {
+              dayBucket,
+              requestsToday:
+                persisted.prev?.dayBucket === dayBucket ? persisted.prev.requestsToday : 0,
+              inputTokensToday:
+                persisted.prev?.dayBucket === dayBucket ? persisted.prev.inputTokensToday : 0,
+              outputTokensToday:
+                persisted.prev?.dayBucket === dayBucket ? persisted.prev.outputTokensToday : 0,
+              cooldownUntilMs: persisted.nextCooldown,
+            });
           }),
         );
       },
@@ -880,23 +892,28 @@ const make = Effect.gen(function* () {
       return yield* cacheSemaphore.withPermits(1)(
         Effect.gen(function* () {
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const cleared = yield* ensureInitializedUnlocked(nowMs).pipe(
+            Effect.andThen(sql`
+          UPDATE api_quota_usage
+          SET cooldown_until_ms = NULL, updated_at_ms = ${nowMs}
+          WHERE instance_id = ${instanceId} AND cooldown_until_ms IS NOT NULL
+        `),
+            Effect.as(true),
+            Effect.catchCause((cause) => {
+              seeded = false;
+              return Effect.logWarning("Failed to clear API quota cooldown", {
+                instanceId,
+                cause,
+              }).pipe(Effect.as(false));
+            }),
+          );
+          if (!cleared) return;
           const prefix = `${instanceId}\0`;
           for (const [key, entry] of usageCache) {
             if (key.startsWith(prefix) && entry.cooldownUntilMs !== null) {
               usageCache.set(key, { ...entry, cooldownUntilMs: null });
             }
           }
-          yield* ensureInitializedUnlocked(nowMs).pipe(
-            Effect.andThen(sql`
-          UPDATE api_quota_usage
-          SET cooldown_until_ms = NULL, updated_at_ms = ${nowMs}
-          WHERE instance_id = ${instanceId} AND cooldown_until_ms IS NOT NULL
-        `),
-            Effect.asVoid,
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to clear API quota cooldown", { instanceId, cause }),
-            ),
-          );
         }),
       );
     }),
@@ -907,20 +924,14 @@ const make = Effect.gen(function* () {
         const tier = tierCache.get(input.instanceId);
         const effectiveTier: ApiQuotaTier = tier ?? "free";
         const resolvedProvider = resolveUsageProvider(effectiveTier, input.model, modelKey);
-        let activeCooldownMs: number | null = null;
-        for (const [entryKey, entryValue] of usageCache) {
-          const parsed = parseUsageKey(entryKey);
-          if (
-            parsed?.instanceId === input.instanceId &&
-            parsed.tier === effectiveTier &&
-            parsed.provider === resolvedProvider &&
-            parsed.modelKey === modelKey &&
-            entryValue.cooldownUntilMs !== null &&
-            entryValue.cooldownUntilMs > input.nowMs
-          ) {
-            activeCooldownMs = Math.max(activeCooldownMs ?? 0, entryValue.cooldownUntilMs);
-          }
-        }
+        const key = usageKey(input.instanceId, effectiveTier, resolvedProvider, modelKey);
+        const entry = usageCache.get(key);
+        const activeCooldownMs =
+          entry?.cooldownUntilMs !== null &&
+          entry?.cooldownUntilMs !== undefined &&
+          entry.cooldownUntilMs > input.nowMs
+            ? entry.cooldownUntilMs
+            : null;
         if (activeCooldownMs !== null) {
           return {
             managed: true,
@@ -932,8 +943,6 @@ const make = Effect.gen(function* () {
         if (tier === undefined) {
           return { managed: false, exhausted: false, remainingPercent: null, resetAtMs: null };
         }
-        const key = usageKey(input.instanceId, tier, resolvedProvider, modelKey);
-        const entry = usageCache.get(key);
         const rule = findRule(tier, input.model, modelKey, resolvedProvider);
         const requestsToday = entry?.dayBucket === dayBucket ? entry.requestsToday : 0;
         const recent = pruneMinuteWindow(key, input.nowMs);

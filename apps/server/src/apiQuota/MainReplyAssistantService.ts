@@ -101,35 +101,29 @@ export const parseAssistantReply = (
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/, "")
     .trim();
-  const jsonStart = cleaned.indexOf("{");
-  const jsonEnd = cleaned.lastIndexOf("}");
-  const candidate =
-    jsonStart !== -1 && jsonEnd > jsonStart ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
-  try {
-    const parsed = JSON.parse(candidate) as unknown;
-    const decoded = decodeReplyPayload(parsed);
-    if (decoded._tag === "Some") {
-      const action = decoded.value.action;
-      const reply = (decoded.value.reply ?? "").trim();
-      const reason = (decoded.value.reason ?? "").trim();
-      if (action === "reply" && reply.length === 0) {
-        return {
-          action: "pause_for_user",
-          reply: "",
-          reason: reason || "Assistant returned an empty reply.",
-        };
+  if (outputMode === "json") {
+    try {
+      const parsed = JSON.parse(cleaned) as unknown;
+      const decoded = decodeReplyPayload(parsed);
+      if (decoded._tag === "Some") {
+        const action = decoded.value.action;
+        const reply = (decoded.value.reply ?? "").trim();
+        const reason = (decoded.value.reason ?? "").trim();
+        if (action === "reply" && reply.length === 0) {
+          return {
+            action: "pause_for_user",
+            reply: "",
+            reason: reason || "Assistant returned an empty reply.",
+          };
+        }
+        return { action, reply, reason };
       }
-      return { action, reply, reason };
-    }
-    if (outputMode === "json") {
       return {
         action: "pause_for_user",
         reply: "",
         reason: "Assistant returned an unexpected JSON shape.",
       };
-    }
-  } catch {
-    if (outputMode === "json") {
+    } catch {
       return {
         action: "pause_for_user",
         reply: "",
@@ -137,29 +131,62 @@ export const parseAssistantReply = (
       };
     }
   }
-  const doneMatch = /^DONE\s*:\s*(.*)$/is.exec(cleaned);
-  if (doneMatch) {
-    return { action: "done", reply: "", reason: (doneMatch[1] ?? "").trim() };
-  }
-  const pauseMatch = /^PAUSE\s*:\s*(.*)$/is.exec(cleaned);
-  if (pauseMatch) {
-    return { action: "pause_for_user", reply: "", reason: (pauseMatch[1] ?? "").trim() };
-  }
-  const replyMatch = /^REPLY\s*:\s*(.+)$/is.exec(cleaned);
-  if (replyMatch) {
-    const reply = (replyMatch[1] ?? "").trim();
-    if (reply.length > 0) {
-      return { action: "reply", reply: reply.slice(0, 1200), reason: "" };
+
+  // Strictly parse text_marker mode by line prefix without mixing embedded JSON.
+  const markers: Array<{ action: MainReplySuggestResult["action"]; body: string }> = [];
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const doneLine = /^DONE\s*:\s*(.*)$/i.exec(line);
+    if (doneLine) {
+      markers.push({ action: "done", body: (doneLine[1] ?? "").trim() });
+      continue;
+    }
+    const pauseLine = /^PAUSE\s*:\s*(.*)$/i.exec(line);
+    if (pauseLine) {
+      markers.push({ action: "pause_for_user", body: (pauseLine[1] ?? "").trim() });
+      continue;
+    }
+    const replyLine = /^REPLY\s*:\s*(.*)$/i.exec(line);
+    if (replyLine) {
+      markers.push({ action: "reply", body: (replyLine[1] ?? "").trim() });
     }
   }
-  return {
-    action: "pause_for_user",
-    reply: "",
-    reason:
-      cleaned.length > 0
-        ? "Assistant output did not match the expected REPLY:/PAUSE:/DONE: marker format."
-        : "Assistant returned an empty reply.",
-  };
+  const distinctActions = new Set(markers.map((marker) => marker.action));
+  if (distinctActions.size > 1) {
+    return {
+      action: "pause_for_user",
+      reply: "",
+      reason: "Assistant returned conflicting control markers.",
+    };
+  }
+  if (markers.length === 0) {
+    return {
+      action: "pause_for_user",
+      reply: "",
+      reason:
+        cleaned.length > 0
+          ? "Assistant output did not match the expected REPLY:/PAUSE:/DONE: marker format."
+          : "Assistant returned an empty reply.",
+    };
+  }
+  const firstMarker = markers[0]!;
+  if (firstMarker.action === "done") {
+    const reason = /^DONE\s*:\s*(.*)$/is.exec(cleaned)?.[1]?.trim() ?? firstMarker.body;
+    return { action: "done", reply: "", reason };
+  }
+  if (firstMarker.action === "pause_for_user") {
+    const reason = /^PAUSE\s*:\s*(.*)$/is.exec(cleaned)?.[1]?.trim() ?? firstMarker.body;
+    return { action: "pause_for_user", reply: "", reason };
+  }
+  const reply = /^REPLY\s*:\s*(.+)$/is.exec(cleaned)?.[1]?.trim() ?? firstMarker.body;
+  if (reply.length === 0) {
+    return {
+      action: "pause_for_user",
+      reply: "",
+      reason: "Assistant returned an empty reply.",
+    };
+  }
+  return { action: "reply", reply: reply.slice(0, 1200), reason: "" };
 };
 
 const buildPrompt = (input: {
@@ -871,7 +898,21 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return MainReplyAssistantService.of({ suggest });
+  return MainReplyAssistantService.of({
+    suggest: Effect.fn("MainReplyAssistantService.suggestWithTimeout")(function* (
+      input: MainReplySuggestInput,
+    ) {
+      return yield* suggest(input).pipe(
+        Effect.timeoutOrElse({
+          duration: SUGGEST_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              new ApiQuotaError({ message: "Reply assistant timed out after 60 seconds." }),
+            ),
+        }),
+      );
+    }),
+  });
 });
 
 export const layer = Layer.effect(MainReplyAssistantService, make);

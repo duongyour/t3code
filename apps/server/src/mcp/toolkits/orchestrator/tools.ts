@@ -292,7 +292,7 @@ const ThreadUpdateTool = Tool.make("t3_thread_update", {
 
 const ThreadSendTool = Tool.make("t3_thread_send", {
   description:
-    "Message a thread whose modes are within yours; if `readOnly`, message its parent. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: read between tool calls. `restart`: interrupt, restart. Supports `notifyOnDone`, `notifyGroup` (`\"immediate\"` or a batch name; MAIN defaults to `smart`), and `rotationGroupId`. A send to a finished child thread starts a new task; returns its `taskId`. In your reply, name it as its `link` verbatim. When the user mentions an existing thread to assign work to it, call this tool instead of spawning a new subagent.",
+    "Message a thread whose modes are within yours; if `readOnly`, message its parent. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: read between tool calls. `restart`: interrupt, restart. Supports `notifyOnDone`, `notifyGroup` (`\"immediate\"` or a shared batch name; MAIN defaults to `smart`; delivery uses `queue` mode and buffered reports are included; a finished group does not wait for unregistered members), and `rotationGroupId`. A send to a finished child thread starts a new task; returns its `taskId`. In your reply, name it as its `link` verbatim. When the user mentions an existing thread to assign work to it, call this tool instead of spawning a new subagent.",
   parameters: OrchestratorMcpThreadSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,

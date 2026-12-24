@@ -157,12 +157,15 @@ const assignDescendants = (job: bigint, rootPid: number, rootCreated: bigint) =>
       seen.add(pid);
       const child = openProcess(pid);
       if (child === 0n) continue;
-      const created = creationTime(child);
-      if (created !== undefined && created >= rootCreated && assign(job, child)) {
-        held.add(pid);
-        grew = true;
+      try {
+        const created = creationTime(child);
+        if (created !== undefined && created >= rootCreated && assign(job, child)) {
+          held.add(pid);
+          grew = true;
+        }
+      } finally {
+        call("CloseHandle", [child], false);
       }
-      call("CloseHandle", [child], false);
     }
   }
 };
@@ -179,37 +182,54 @@ export interface WindowsKillJob {
 }
 
 export function windowsKillJob(pid: number): WindowsKillJob | undefined {
+  // PROCESSENTRY32W and JOBOBJECT_BASIC_PROCESS_ID_LIST offsets assume 64-bit Windows.
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Synchronous FFI struct offsets require 64-bit pointer width.
+  if (process.arch === "ia32") return undefined;
+  let job = 0n;
+  let ownershipTransferred = false;
   try {
-    const job = call("CreateJobObjectW", [0n, 0n], true) as bigint;
+    job = call("CreateJobObjectW", [0n, 0n], true) as bigint;
     if (job === 0n) return undefined;
-    if (!enableKillOnJobClose(job)) {
-      call("CloseHandle", [job], false);
-      return undefined;
-    }
+    if (!enableKillOnJobClose(job)) return undefined;
     const target = openProcess(pid);
-    const assigned = target !== 0n && assign(job, target);
-    const created = assigned ? creationTime(target) : undefined;
-    if (target !== 0n) call("CloseHandle", [target], false);
-    if (!assigned) {
-      call("CloseHandle", [job], false);
-      return undefined;
+    if (target === 0n) return undefined;
+    let assigned = false;
+    let created: bigint | undefined;
+    try {
+      assigned = assign(job, target);
+      created = assigned ? creationTime(target) : undefined;
+    } finally {
+      call("CloseHandle", [target], false);
     }
+    if (!assigned) return undefined;
     if (created !== undefined) {
       try {
         assignDescendants(job, pid, created);
       } catch {}
     }
+    const ownedJob = job;
+    ownershipTransferred = true;
     let ended = false;
     const stop = () => {
       if (ended) return;
       ended = true;
       try {
-        call("TerminateJobObject", [job, 1], false);
-        call("CloseHandle", [job], false);
-      } catch {}
+        call("TerminateJobObject", [ownedJob, 1], false);
+      } catch {
+      } finally {
+        try {
+          call("CloseHandle", [ownedJob], false);
+        } catch {}
+      }
     };
-    return { stop, pids: () => (ended ? [] : jobPids(job)) };
+    return { stop, pids: () => (ended ? [] : jobPids(ownedJob)) };
   } catch {
     return undefined;
+  } finally {
+    if (job !== 0n && !ownershipTransferred) {
+      try {
+        call("CloseHandle", [job], false);
+      } catch {}
+    }
   }
 }

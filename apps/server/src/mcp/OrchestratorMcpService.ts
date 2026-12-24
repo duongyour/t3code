@@ -7,12 +7,16 @@ import {
   type CompletionNotifyEntry,
   type CompletionTerminalStatus,
   composeAssistantRunReport,
+  deferCompletionNotifyForBackgroundWork,
   formatCompletionNotificationMessage,
+  getLastCompletionPersistencePromise,
   hasCompletionNotifyEntry,
   hasPendingCompletion,
   markBatchDelivered,
+  markBatchExpired,
   mergeCompletionNotificationMessages,
   type PersistedCompletionNotifyBatch,
+  recordBatchDeliveryStarted,
   recordBufferedBatchReport,
   registerCompletionNotify,
   restoreCompletionNotifyBatches,
@@ -21,6 +25,7 @@ import {
   triggerCompletionNotify,
   unregisterCompletionNotify,
 } from "../orchestration-v2/ThreadCompletionNotifier.ts";
+import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentProjection";
 
 import {
   CommandId,
@@ -119,6 +124,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -1625,20 +1631,36 @@ function timelineItemsWithinBudget(
 export function computeReportPromotionDue(input: {
   readonly nowMs: number;
   readonly urgent: boolean;
-  readonly pending: { readonly firstAt: number; readonly due: number } | undefined;
+  readonly pending:
+    | { readonly firstAt: number; readonly due: number; readonly urgent?: boolean }
+    | undefined;
   readonly cooldownUntil: number;
-}): { readonly firstAt: number; readonly due: number; readonly replace: boolean } {
+  readonly minRunAtMs?: number;
+}): {
+  readonly firstAt: number;
+  readonly due: number;
+  readonly urgent: boolean;
+  readonly replace: boolean;
+} {
   if (input.urgent) {
     // Urgent/failed reports bypass the 30s non-urgent cooldown.
-    const due = input.nowMs;
-    const replace = !input.pending || input.pending.due > due;
-    return { firstAt: input.pending?.firstAt ?? input.nowMs, due, replace };
+    const due = Math.max(input.nowMs, input.minRunAtMs ?? 0);
+    const replace = !input.pending || !input.pending.urgent || input.pending.due > due;
+    return { firstAt: input.pending?.firstAt ?? input.nowMs, due, urgent: true, replace };
+  }
+  if (input.pending?.urgent === true) {
+    return {
+      firstAt: input.pending.firstAt,
+      due: input.pending.due,
+      urgent: true,
+      replace: false,
+    };
   }
   const firstAt = input.pending?.firstAt ?? input.nowMs;
   const slidingDue = Math.min(input.nowMs + 5_000, firstAt + 15_000);
-  const due = Math.max(slidingDue, input.cooldownUntil);
+  const due = Math.max(slidingDue, input.cooldownUntil, input.minRunAtMs ?? 0);
   const replace = !input.pending || due !== input.pending.due;
-  return { firstAt, due, replace };
+  return { firstAt, due, urgent: false, replace };
 }
 
 export function isThreadSnoozed(
@@ -1755,6 +1777,9 @@ const make = Effect.gen(function* () {
     expectedRunId: Schema.NullOr(Schema.String),
     forcedByCaller: Schema.optional(Schema.Boolean),
     done: Schema.Boolean,
+    deferredForBackgroundWork: Schema.optional(Schema.Boolean),
+    resultRunId: Schema.optional(Schema.NullOr(Schema.String)),
+    deliveryStartedAtMs: Schema.optional(Schema.Number),
     status: Schema.Literals(["completed", "failed", "interrupted", "cancelled"]),
     finalMessage: Schema.NullOr(Schema.String),
     bufferedMessages: Schema.Array(Schema.String),
@@ -1837,24 +1862,53 @@ const make = Effect.gen(function* () {
       }
     }
   };
-  const enqueueCompletionDbWrite = (task: () => Promise<void>) => {
-    completionDbWriteChain = completionDbWriteChain.then(task, task).catch(() => {});
+  const enqueueCompletionDbWrite = (task: () => Promise<void>): Promise<void> => {
+    const queued = completionDbWriteChain.then(task, task);
+    completionDbWriteChain = queued.catch((error) => {
+      // oxlint-disable-next-line effecttsgo/global-console -- Async SQLite write queue error logging.
+      console.warn("Failed to persist completion notification batch", error);
+    });
+    return queued;
   };
-  // The queued message is the durable inbox entry. Promote it in place only when the
-  // provider accepts non-interrupting steering. Never resend it on a failed promotion.
-  const promotionTimers = new Map<ThreadId, { firstAt: number; due: number; token: symbol }>();
+  const promotionTimers = new Map<
+    ThreadId,
+    {
+      firstAt: number;
+      due: number;
+      urgent: boolean;
+      token: symbol;
+      fiber?: Fiber.Fiber<void, never>;
+    }
+  >();
   const nextPromotion = new Map<ThreadId, number>();
-  const scheduleReportPromotion = (threadId: ThreadId, nowMs: number, urgent: boolean) => {
+  const scheduleReportPromotion = (
+    threadId: ThreadId,
+    nowMs: number,
+    urgent: boolean,
+    minRunAtMs?: number,
+  ) => {
+    const previous = promotionTimers.get(threadId);
     const plan = computeReportPromotionDue({
       nowMs,
       urgent,
-      pending: promotionTimers.get(threadId),
+      pending: previous,
       cooldownUntil: nextPromotion.get(threadId) ?? 0,
+      ...(minRunAtMs === undefined ? {} : { minRunAtMs }),
     });
     if (!plan.replace) return;
+    if (previous?.fiber !== undefined) {
+      runCompletionNotify(Fiber.interrupt(previous.fiber));
+    }
     const token = Symbol();
-    promotionTimers.set(threadId, { firstAt: plan.firstAt, due: plan.due, token });
-    runCompletionNotify(
+    const entry: {
+      firstAt: number;
+      due: number;
+      urgent: boolean;
+      token: symbol;
+      fiber?: Fiber.Fiber<void, never>;
+    } = { firstAt: plan.firstAt, due: plan.due, urgent: plan.urgent, token };
+    promotionTimers.set(threadId, entry);
+    const fiber = runCompletionNotify(
       Effect.gen(function* () {
         yield* Effect.sleep(Duration.millis(Math.max(0, plan.due - nowMs)));
         if (promotionTimers.get(threadId)?.token !== token) return;
@@ -1872,14 +1926,28 @@ const make = Effect.gen(function* () {
         const active = records.runs.find((run) => run.status === "running");
         const first = smartReportHead(records.runs);
         const checkNowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        if (
-          !active ||
-          !first ||
-          records.thread.archivedAt ||
-          records.thread.deletedAt ||
-          isThreadSnoozed(records.thread.snoozedUntil, checkNowMs)
-        )
+        const snoozed = isThreadSnoozed(records.thread.snoozedUntil, checkNowMs);
+        if (!active || !first || records.thread.archivedAt || records.thread.deletedAt || snoozed) {
+          if (
+            first &&
+            !records.thread.archivedAt &&
+            !records.thread.deletedAt &&
+            !promotionTimers.has(threadId) &&
+            (snoozed || !active)
+          ) {
+            const retryAtMs = snoozed
+              ? Math.max(
+                  checkNowMs + 5_000,
+                  Math.min(
+                    DateTime.toEpochMillis(records.thread.snoozedUntil!),
+                    checkNowMs + 60_000,
+                  ),
+                )
+              : checkNowMs + 15_000;
+            scheduleReportPromotion(threadId, checkNowMs, false, retryAtMs);
+          }
           return;
+        }
         const sent = yield* threadManagement.steerQueuedRun({
           threadId,
           queuedRunId: first.id,
@@ -1892,11 +1960,17 @@ const make = Effect.gen(function* () {
         }
       }).pipe(Effect.ignore),
     );
+    if (promotionTimers.get(threadId)?.token === token) {
+      entry.fiber = fiber;
+    }
   };
   const retryDelaysMs = [5_000, 15_000, 45_000, 120_000, 300_000];
   const maxBatchRetryTtlMs = 6 * 60 * 60 * 1000;
+  const expiredBatchIds = new Set<string>();
   setCompletionNotificationDispatcher((notification) => {
-    if (deliveredBatchIds.has(notification.batchId)) return;
+    if (deliveredBatchIds.has(notification.batchId) || expiredBatchIds.has(notification.batchId)) {
+      return;
+    }
     markPendingDeliveryRuns(notification.senderThreadId, notification.reports, true);
     const finishDelivery = () => {
       markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
@@ -1908,21 +1982,41 @@ const make = Effect.gen(function* () {
       markBatchDelivered(notification.batchId);
       return null;
     };
+    const expireDelivery = () => {
+      markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
+      expiredBatchIds.add(notification.batchId);
+      if (expiredBatchIds.size > 1024) {
+        const oldest = expiredBatchIds.values().next().value;
+        if (oldest !== undefined) expiredBatchIds.delete(oldest);
+      }
+      markBatchExpired(notification.batchId);
+      return null;
+    };
     const messageId = MessageId.make(`notify-done:${notification.batchId}`);
     const retryDelaysLast = retryDelaysMs[retryDelaysMs.length - 1]!;
+    // Restore the original 6h retry budget when deliveryStartedAtMs was already persisted.
     let deadlineMs =
-      notification.createdAtMs > 0 ? notification.createdAtMs + maxBatchRetryTtlMs : 0;
+      notification.deliveryStartedAtMs !== undefined && notification.deliveryStartedAtMs > 0
+        ? notification.deliveryStartedAtMs + maxBatchRetryTtlMs
+        : 0;
 
     const retryDelay = Effect.fn("OrchestratorMcpService.retryDelay")(function* (attempt: number) {
       const remainingMs = deadlineMs - DateTime.toEpochMillis(yield* DateTime.now);
       if (remainingMs > 0) return Math.min(retryDelaysMs[attempt] ?? retryDelaysLast, remainingMs);
-      return finishDelivery();
+      yield* Effect.logError("Completion delivery retry budget expired", {
+        batchId: notification.batchId,
+        senderThreadId: notification.senderThreadId,
+      });
+      return expireDelivery();
     });
 
     // #17: Hold senderDispatchChains only for a single attempt so a failing batch never blocks
     // later batches (including immediate reports) during retry backoff.
     const scheduleAttempt = (attempt: number) => {
-      if (deliveredBatchIds.has(notification.batchId)) {
+      if (
+        deliveredBatchIds.has(notification.batchId) ||
+        expiredBatchIds.has(notification.batchId)
+      ) {
         markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
         return;
       }
@@ -1931,16 +2025,24 @@ const make = Effect.gen(function* () {
       const runAttempt = (): Promise<number | null> =>
         runCompletionDb(
           Effect.gen(function* () {
-            if (deliveredBatchIds.has(notification.batchId)) {
+            if (
+              deliveredBatchIds.has(notification.batchId) ||
+              expiredBatchIds.has(notification.batchId)
+            ) {
               markPendingDeliveryRuns(notification.senderThreadId, notification.reports, false);
               return null;
             }
             const nowAttemptMs = DateTime.toEpochMillis(yield* DateTime.now);
             if (deadlineMs === 0) {
               deadlineMs = nowAttemptMs + maxBatchRetryTtlMs;
+              recordBatchDeliveryStarted(notification.batchId, nowAttemptMs);
             }
             if (nowAttemptMs >= deadlineMs) {
-              return finishDelivery();
+              yield* Effect.logError("Completion delivery retry budget expired", {
+                batchId: notification.batchId,
+                senderThreadId: notification.senderThreadId,
+              });
+              return expireDelivery();
             }
             const latestSettings = yield* serverSettings.getSettings.pipe(
               Effect.orElseSucceed(() => null),
@@ -1968,15 +2070,42 @@ const make = Effect.gen(function* () {
             if (delivery.state === "delivered") return finishDelivery();
             const { commandId, mergeCommandId } = delivery;
             const enrichedReports = yield* Effect.forEach(allowedReports, (report) => {
+              const bufferedText =
+                report.bufferedMessages !== undefined && report.bufferedMessages.length > 0
+                  ? report.bufferedMessages.join("\n\n")
+                  : null;
+              const combineWithBuffered = (answer: string | null) => {
+                if (answer !== null && answer.trim().length > 0) {
+                  if (bufferedText === null) return answer;
+                  // Prioritize finalMessage so progress updates never push final answers or [P0] past the 4k body cap.
+                  const marker = "[Earlier progress updates truncated]\n\n";
+                  const progressBudget = 4_000 - answer.length - 4;
+                  if (progressBudget <= marker.length + 40) return answer;
+                  if (bufferedText.length <= progressBudget) {
+                    return `${answer}\n\n${bufferedText}`;
+                  }
+                  const tailBudget = progressBudget - marker.length;
+                  const tail = bufferedText.slice(-tailBudget);
+                  const boundary = tail.indexOf("\n\n");
+                  const cleanTail =
+                    boundary > 0 && boundary < tail.length - 20 ? tail.slice(boundary + 2) : tail;
+                  return `${answer}\n\n${marker}${cleanTail}`;
+                }
+                return bufferedText;
+              };
               if (report.finalMessage !== null && report.finalMessage.trim().length > 0) {
-                return Effect.succeed(report);
+                return Effect.succeed({
+                  ...report,
+                  finalMessage: combineWithBuffered(report.finalMessage),
+                });
               }
+              const reportRunId = report.resultRunId ?? report.expectedRunId;
               const runMessagesEffect =
-                report.expectedRunId === null
+                reportRunId === null
                   ? Effect.succeed<string | null>(null)
                   : threadManagement
                       .getThreadRecords(report.targetThreadId, ["turnItems"], {
-                        turnItemRunId: report.expectedRunId,
+                        turnItemRunId: reportRunId,
                         turnItemTypes: ["assistant_message"],
                       })
                       .pipe(
@@ -1998,11 +2127,12 @@ const make = Effect.gen(function* () {
                       );
               return runMessagesEffect.pipe(
                 Effect.flatMap((composed) => {
-                  if (composed !== null) {
-                    return Effect.succeed({ ...report, finalMessage: composed });
+                  const combined = combineWithBuffered(composed);
+                  if (combined !== null) {
+                    return Effect.succeed({ ...report, finalMessage: combined });
                   }
                   // Never fall back to an earlier unrelated run's message when watching a specific run.
-                  if (report.expectedRunId !== null) {
+                  if (reportRunId !== null) {
                     return Effect.succeed(report);
                   }
                   return threadManagement
@@ -2169,7 +2299,7 @@ const make = Effect.gen(function* () {
     setCompletionNotificationPersistence({
       upsert: (batch, updatedAtMs) => {
         const entriesJson = JSON.stringify(batch.entries);
-        enqueueCompletionDbWrite(() =>
+        return enqueueCompletionDbWrite(() =>
           runCompletionDb(
             sql`
               INSERT INTO thread_completion_batches (
@@ -2198,7 +2328,7 @@ const make = Effect.gen(function* () {
                 updated_at_ms = excluded.updated_at_ms
             `.pipe(
               Effect.asVoid,
-              Effect.catchCause((cause) =>
+              Effect.tapError((cause) =>
                 Effect.logWarning("Failed to persist thread completion batch", {
                   batchId: batch.batchId,
                   batchKey: batch.batchKey,
@@ -2210,11 +2340,11 @@ const make = Effect.gen(function* () {
         );
       },
       remove: (batchId) => {
-        enqueueCompletionDbWrite(() =>
+        return enqueueCompletionDbWrite(() =>
           runCompletionDb(
             sql`DELETE FROM thread_completion_batches WHERE batch_id = ${batchId}`.pipe(
               Effect.asVoid,
-              Effect.catchCause((cause) =>
+              Effect.tapError((cause) =>
                 Effect.logWarning("Failed to remove thread completion batch", {
                   batchId,
                   cause,
@@ -2277,6 +2407,13 @@ const make = Effect.gen(function* () {
           expectedRunId: entry.expectedRunId as RunId | null,
           forcedByCaller: entry.forcedByCaller === true,
           done: entry.done,
+          ...(entry.deferredForBackgroundWork === true ? { deferredForBackgroundWork: true } : {}),
+          ...(entry.resultRunId === undefined
+            ? {}
+            : { resultRunId: entry.resultRunId as RunId | null }),
+          ...(entry.deliveryStartedAtMs === undefined
+            ? {}
+            : { deliveryStartedAtMs: entry.deliveryStartedAtMs }),
           status: entry.status,
           finalMessage: entry.finalMessage,
           bufferedMessages: [...entry.bufferedMessages],
@@ -2286,10 +2423,13 @@ const make = Effect.gen(function* () {
     const restoredBatches = restoreCompletionNotifyBatches(decodedBatches, restoreNowMs);
     if (restoredBatches.length > 0) {
       // Reconcile restored entries whose runs already reached a terminal state before restart.
+      // Deferred entries wait for Orchestrator.recoverDelegatedTasks (!threadHoldsCompletion).
       runCompletionNotify(
         Effect.forEach(
           restoredBatches.flatMap((batch) =>
-            Array.from(batch.entries.values()).filter((entry) => !entry.done),
+            Array.from(batch.entries.values()).filter(
+              (entry) => !entry.done && entry.deferredForBackgroundWork !== true,
+            ),
           ),
           (entry) =>
             threadManagement.getThreadRecords(entry.targetThreadId, ["runs"]).pipe(
@@ -2308,6 +2448,19 @@ const make = Effect.gen(function* () {
                 }
                 const terminalStatus = mapTerminalRunStatus(matchedRun.status);
                 if (terminalStatus !== null) {
+                  if (
+                    terminalStatus === "cancelled" &&
+                    records.runs.some(
+                      (run) => run.restartContinuationOfRunId === entry.expectedRunId,
+                    )
+                  ) {
+                    deferCompletionNotifyForBackgroundWork({
+                      targetThreadId: entry.targetThreadId,
+                      runId: entry.expectedRunId,
+                      nowMs: restoreNowMs,
+                    });
+                    return;
+                  }
                   triggerCompletionNotify({
                     targetThreadId: entry.targetThreadId,
                     runId: entry.expectedRunId,
@@ -5371,6 +5524,7 @@ const make = Effect.gen(function* () {
           ...(result.read === undefined ? {} : { read: result.read }),
         } satisfies OrchestratorMcpThreadSendResult;
       }
+      let persistencePromise: Promise<void> = Promise.resolve();
       if (shouldNotifyOnDone && parent !== undefined) {
         const senderTurnKey =
           parent.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0]?.id ?? "latest";
@@ -5394,8 +5548,11 @@ const make = Effect.gen(function* () {
           nowMs: sendNowMs,
           nonce: result.run.id,
         });
+        persistencePromise = getLastCompletionPersistencePromise();
         const latestRunRecords = yield* threadManagement
-          .getThreadRecords(input.threadId, ["runs"], { runIds: [result.run.id] })
+          .getThreadRecords(input.threadId, ["runs", "providerThreads", "subagents"], {
+            runIds: [result.run.id],
+          })
           .pipe(Effect.orElseSucceed(() => null));
         const latestRun = latestRunRecords?.runs.find((run) => run.id === result.run.id);
         if (
@@ -5405,13 +5562,30 @@ const make = Effect.gen(function* () {
             latestRun.status === "interrupted" ||
             latestRun.status === "cancelled")
         ) {
-          triggerCompletionNotify({
-            targetThreadId: target.thread.id,
-            runId: result.run.id,
-            status: latestRun.status,
-            finalMessage: null,
-            nowMs: sendNowMs,
-          });
+          const holdsCompletion =
+            latestRun.status === "completed" &&
+            latestRunRecords !== null &&
+            (latestRunRecords.subagents.some(subagentHoldsCompletion) ||
+              latestRunRecords.providerThreads.some((thread) =>
+                backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+              ));
+          if (holdsCompletion) {
+            deferCompletionNotifyForBackgroundWork({
+              targetThreadId: target.thread.id,
+              runId: result.run.id,
+              nowMs: sendNowMs,
+            });
+            persistencePromise = getLastCompletionPersistencePromise();
+          } else {
+            triggerCompletionNotify({
+              targetThreadId: target.thread.id,
+              runId: result.run.id,
+              status: latestRun.status,
+              finalMessage: null,
+              nowMs: sendNowMs,
+            });
+            persistencePromise = getLastCompletionPersistencePromise();
+          }
         }
       } else if (input.notifyOnDone === false && parent !== undefined) {
         unregisterCompletionNotify({
@@ -5420,6 +5594,30 @@ const make = Effect.gen(function* () {
           expectedRunId: result.run.id,
           nowMs: sendNowMs,
         });
+        persistencePromise = getLastCompletionPersistencePromise();
+      }
+      if ((shouldNotifyOnDone || input.notifyOnDone === false) && parent !== undefined) {
+        yield* Effect.tryPromise({
+          try: () => persistencePromise,
+          catch: (cause) =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: cause instanceof Error ? cause.message : String(cause),
+            }),
+        }).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              if (shouldNotifyOnDone) {
+                unregisterCompletionNotify({
+                  senderThreadId: parent.thread.id,
+                  targetThreadId: target.thread.id,
+                  expectedRunId: result.run.id,
+                  nowMs: sendNowMs,
+                });
+              }
+            }),
+          ),
+        );
       }
       return {
         threadId: input.threadId,

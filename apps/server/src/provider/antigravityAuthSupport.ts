@@ -482,29 +482,31 @@ async function filesHaveSameContents(a: string, b: string): Promise<boolean> {
   const [statA, statB] = await Promise.all([NodeFSP.stat(a), NodeFSP.stat(b)]);
   if (statA.size !== statB.size) return false;
   if (statA.size === 0) return true;
-  const [handleA, handleB] = await Promise.all([NodeFSP.open(a, "r"), NodeFSP.open(b, "r")]);
+  const handleA = await NodeFSP.open(a, "r");
   try {
-    const bufA = Buffer.allocUnsafe(Math.min(FILE_COMPARE_CHUNK_BYTES, statA.size));
-    const bufB = Buffer.allocUnsafe(bufA.length);
-    let offset = 0;
-    while (offset < statA.size) {
-      const toRead = Math.min(bufA.length, statA.size - offset);
-      const [resA, resB] = await Promise.all([
-        handleA.read(bufA, 0, toRead, offset),
-        handleB.read(bufB, 0, toRead, offset),
-      ]);
-      if (resA.bytesRead !== resB.bytesRead || resA.bytesRead === 0) return false;
-      if (!bufA.subarray(0, resA.bytesRead).equals(bufB.subarray(0, resB.bytesRead))) {
-        return false;
+    const handleB = await NodeFSP.open(b, "r");
+    try {
+      const bufA = Buffer.allocUnsafe(Math.min(FILE_COMPARE_CHUNK_BYTES, statA.size));
+      const bufB = Buffer.allocUnsafe(bufA.length);
+      let offset = 0;
+      while (offset < statA.size) {
+        const toRead = Math.min(bufA.length, statA.size - offset);
+        const [resA, resB] = await Promise.all([
+          handleA.read(bufA, 0, toRead, offset),
+          handleB.read(bufB, 0, toRead, offset),
+        ]);
+        if (resA.bytesRead !== resB.bytesRead || resA.bytesRead === 0) return false;
+        if (!bufA.subarray(0, resA.bytesRead).equals(bufB.subarray(0, resB.bytesRead))) {
+          return false;
+        }
+        offset += resA.bytesRead;
       }
-      offset += resA.bytesRead;
+      return true;
+    } finally {
+      await handleB.close().catch(() => undefined);
     }
-    return true;
   } finally {
-    await Promise.all([
-      handleA.close().catch(() => undefined),
-      handleB.close().catch(() => undefined),
-    ]);
+    await handleA.close().catch(() => undefined);
   }
 }
 
@@ -530,6 +532,17 @@ async function mergeDirectoryExclusive(
   join: (...segments: string[]) => string,
 ): Promise<{ readonly hadConflict: boolean; readonly hasUnresolvedDatabase: boolean }> {
   await NodeFSP.mkdir(targetDir, { recursive: true, mode: 0o700 });
+  // Under the migration lock, clean leftover staging dirs only inside targetDir (never sourceDir).
+  const initialTargetEntries = await NodeFSP.readdir(targetDir, { withFileTypes: true }).catch(
+    () => [],
+  );
+  for (const targetEntry of initialTargetEntries) {
+    if (targetEntry.isDirectory() && targetEntry.name.startsWith(".staging-")) {
+      await NodeFSP.rm(join(targetDir, targetEntry.name), { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    }
+  }
   const entries = await NodeFSP.readdir(sourceDir, { withFileTypes: true });
   let hadConflict = false;
   let hasUnresolvedDatabase = false;
@@ -638,6 +651,7 @@ async function mergeDirectoryExclusive(
     }
     if (entry.isDirectory()) {
       if (entry.name.startsWith(".staging-")) {
+        // Never delete entries from sourceDir; mark conflict so the backup preserves it.
         hadConflict = true;
         continue;
       }
@@ -658,7 +672,12 @@ async function mergeDirectoryExclusive(
         continue;
       }
       const outcome = await copyFileExclusiveSafe(src, dst);
-      if (outcome === "conflict") hadConflict = true;
+      if (outcome === "conflict") {
+        hadConflict = true;
+        if (entry.name.toLowerCase().endsWith(".pb")) {
+          hasUnresolvedDatabase = true;
+        }
+      }
     }
   }
 
@@ -1055,7 +1074,12 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
   };
   const environment = antigravityEnvironment(profile, input.baseEnv ?? process.env, auth);
-  const preflightCacheKey = `${platform}\0${helperExecutable}\0${browserCommand}`;
+  const helperStat = yield* fs.stat(helperExecutable).pipe(Effect.orElseSucceed(() => null));
+  const helperFingerprint =
+    helperStat === null
+      ? "unknown"
+      : `${Option.getOrNull(helperStat.mtime)?.getTime() ?? 0}:${String(helperStat.size)}`;
+  const preflightCacheKey = `${platform}\0${helperExecutable}\0${helperFingerprint}\0${browserCommand}`;
   if (!verifiedBrowserPreflights.has(preflightCacheKey)) {
     yield* Effect.gen(function* () {
       const child = yield* spawner.spawn(
@@ -1088,6 +1112,10 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         return yield* authSupportError("Antigravity browser suppression could not be verified.");
       }
       verifiedBrowserPreflights.add(preflightCacheKey);
+      if (verifiedBrowserPreflights.size > 64) {
+        const oldest = verifiedBrowserPreflights.values().next().value;
+        if (oldest !== undefined) verifiedBrowserPreflights.delete(oldest);
+      }
     }).pipe(
       Effect.scoped,
       Effect.timeoutOrElse({

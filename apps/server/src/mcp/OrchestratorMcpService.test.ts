@@ -1,9 +1,15 @@
 import * as SqlClient from "effect/sql/SqlClient";
 import {
+  getDeferredCompletionTargetIds,
+  hasCompletionNotifyEntry,
+  recordBufferedBatchReport,
   registerCompletionNotify,
   markTargetCompleted,
   markBatchDelivered,
+  setCompletionNotificationDispatcher,
+  triggerCompletionNotify,
   unregisterCompletionNotify,
+  type ReadyCompletionNotification,
 } from "../orchestration-v2/ThreadCompletionNotifier.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -134,14 +140,22 @@ it("promotes only a smart report at the front of a released queue", () => {
 
 it("handles urgent cooldown bypass, expired snooze, sliding batch cap, and smart notifyGroup", () => {
   // Urgent bypasses the 30s non-urgent cooldown.
+  const urgentPending = OrchestratorMcpService.computeReportPromotionDue({
+    nowMs: 10_000,
+    urgent: true,
+    pending: { firstAt: 9_000, due: 40_000, urgent: false },
+    cooldownUntil: 40_000,
+  });
+  assert.deepEqual(urgentPending, { firstAt: 9_000, due: 10_000, replace: true, urgent: true });
+  // Non-urgent report must not replace or delay an already-pending urgent promotion.
   assert.deepEqual(
     OrchestratorMcpService.computeReportPromotionDue({
-      nowMs: 10_000,
-      urgent: true,
-      pending: { firstAt: 9_000, due: 40_000 },
+      nowMs: 10_500,
+      urgent: false,
+      pending: urgentPending,
       cooldownUntil: 40_000,
     }),
-    { firstAt: 9_000, due: 10_000, replace: true },
+    { firstAt: 9_000, due: 10_000, replace: false, urgent: true },
   );
 
   // Sliding debounce extends by 5s per non-urgent report, capped at 15s from firstAt.
@@ -151,28 +165,40 @@ it("handles urgent cooldown bypass, expired snooze, sliding batch cap, and smart
     pending: undefined,
     cooldownUntil: 0,
   });
-  assert.deepEqual(first, { firstAt: 1_000, due: 6_000, replace: true });
+  assert.deepEqual(first, { firstAt: 1_000, due: 6_000, replace: true, urgent: false });
   const second = OrchestratorMcpService.computeReportPromotionDue({
     nowMs: 5_000,
     urgent: false,
     pending: first,
     cooldownUntil: 0,
   });
-  assert.deepEqual(second, { firstAt: 1_000, due: 10_000, replace: true });
+  assert.deepEqual(second, { firstAt: 1_000, due: 10_000, replace: true, urgent: false });
   const capped = OrchestratorMcpService.computeReportPromotionDue({
     nowMs: 14_000,
     urgent: false,
     pending: second,
     cooldownUntil: 0,
   });
-  assert.deepEqual(capped, { firstAt: 1_000, due: 16_000, replace: true });
+  assert.deepEqual(capped, { firstAt: 1_000, due: 16_000, replace: true, urgent: false });
   const afterCap = OrchestratorMcpService.computeReportPromotionDue({
     nowMs: 15_500,
     urgent: false,
     pending: capped,
     cooldownUntil: 0,
   });
-  assert.deepEqual(afterCap, { firstAt: 1_000, due: 16_000, replace: false });
+  assert.deepEqual(afterCap, { firstAt: 1_000, due: 16_000, replace: false, urgent: false });
+
+  // M02: minRunAtMs keeps retry backoff intact instead of subtracting from itself.
+  assert.deepEqual(
+    OrchestratorMcpService.computeReportPromotionDue({
+      nowMs: 10_000,
+      urgent: false,
+      pending: undefined,
+      cooldownUntil: 0,
+      minRunAtMs: 25_000,
+    }),
+    { firstAt: 10_000, due: 25_000, urgent: false, replace: true },
+  );
 
   // Expired snoozedUntil does not block smart promotion; future snoozedUntil does.
   const nowMs = DateTime.toEpochMillis(DateTime.makeUnsafe("2026-06-01T12:00:00.000Z"));
@@ -766,6 +792,466 @@ const layerIsolatedMcpEnvironment = (options: {
 };
 
 it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
+  it.effect(
+    "persists and restores deferredForBackgroundWork and resultRunId without premature reconcile",
+    () =>
+      Effect.gen(function* () {
+        const senderThreadId = ThreadId.make("sender:deferred-sqlite");
+        const targetThreadId = ThreadId.make("target:deferred-sqlite");
+        const projectId = ProjectId.make("project:deferred-sqlite");
+        const expectedRunId = RunId.make("run:deferred-sqlite-6");
+        const resultRunId = RunId.make("run:deferred-sqlite-7");
+        const sql = yield* SqlClient.SqlClient;
+        const nowMs = 1_700_000_000_000;
+        yield* sql`
+          INSERT INTO thread_completion_batches (
+            batch_id, batch_key, sender_thread_id, sender_project_id,
+            created_at_ms, updated_at_ms, entries_json
+          ) VALUES (
+            'batch:sqlite-deferred',
+            'key:sqlite-deferred',
+            ${senderThreadId},
+            ${projectId},
+            ${nowMs},
+            ${nowMs},
+            ${JSON.stringify([
+              {
+                targetThreadId,
+                targetTitle: "Deferred Worker",
+                expectedRunId,
+                resultRunId,
+                forcedByCaller: true,
+                done: false,
+                deferredForBackgroundWork: true,
+                status: "completed",
+                finalMessage: null,
+                bufferedMessages: [],
+              },
+            ])}
+          )
+        `;
+        const dispatched: Array<ReadyCompletionNotification> = [];
+        yield* Effect.gen(function* () {
+          yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* Effect.yieldNow;
+          // No premature reconcile during startup; install spy after service init to inspect restored entry.
+          assert.isTrue(getDeferredCompletionTargetIds().includes(targetThreadId));
+          setCompletionNotificationDispatcher((n) => {
+            dispatched.push(n);
+          });
+          triggerCompletionNotify({
+            targetThreadId,
+            runId: resultRunId,
+            status: "completed",
+            finalMessage: null,
+            nowMs: nowMs + 1_000,
+            continuationOfRunIds: new Set([expectedRunId, resultRunId]),
+          });
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorMcp({
+              wrapThreads: (real) => ({
+                ...real,
+                getThreadRecords: (() =>
+                  Effect.succeed({
+                    runs: [{ id: expectedRunId, status: "completed" }],
+                  })) as typeof real.getThreadRecords,
+              }),
+            }),
+          ),
+        );
+        assert.lengthOf(dispatched, 1);
+        assert.equal(dispatched[0]?.reports[0]?.expectedRunId, expectedRunId);
+        assert.equal(dispatched[0]?.reports[0]?.resultRunId, resultRunId);
+        setCompletionNotificationDispatcher(null);
+        unregisterCompletionNotify({ senderThreadId, targetThreadId, expectedRunId });
+        yield* sql`DELETE FROM thread_completion_batches WHERE batch_id = 'batch:sqlite-deferred'`;
+      }),
+  );
+
+  it.effect(
+    "preserves [P0] finalMessage when bufferedMessages exceed 4000 chars and rolls back unpersisted entries on flush failure",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const senderThreadId = ThreadId.make("thread:h07-sender");
+        const targetThreadId = ThreadId.make("thread:h07-target");
+        const projectId = ProjectId.make("project:h07");
+        const runId = RunId.make("run:h07-1");
+        const delivered = yield* Deferred.make<string>();
+
+        const makeThreadShell = (id: ThreadId, title: string) => ({
+          id,
+          projectId,
+          title,
+          archivedAt: null,
+          deletedAt: null,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          providerInstanceId: ProviderInstanceId.make("inst-1"),
+          model: "gpt-5",
+          cwd: "/repo",
+          worktreePath: null,
+          branch: null,
+          workspaceRoot: "/repo",
+          lineage: { relationshipToParent: "standalone" as const, parentThreadId: null },
+        });
+
+        let replayed = false;
+        const layer = layerOrchestratorMcp({
+          wrapThreads: (real) => ({
+            ...real,
+            getThreadShell: ((threadId: ThreadId) => {
+              if (threadId === senderThreadId) {
+                return Effect.succeed(makeThreadShell(senderThreadId, "Sender"));
+              }
+              if (threadId === targetThreadId) {
+                return Effect.succeed(makeThreadShell(targetThreadId, "Worker"));
+              }
+              return real.getThreadShell(threadId);
+            }) as typeof real.getThreadShell,
+            getProjectThreadRecords: ((
+              locator: { readonly projectId: ProjectId; readonly threadId: ThreadId },
+              parts: ReadonlyArray<string>,
+            ) => {
+              if (locator.threadId === senderThreadId) {
+                return Effect.succeed({
+                  thread: makeThreadShell(senderThreadId, "Sender"),
+                  runs: [
+                    {
+                      id: RunId.make("run:sender-1"),
+                      ordinal: 1,
+                      status: "running",
+                      providerInstanceId: ProviderInstanceId.make("inst-1"),
+                    },
+                  ],
+                });
+              }
+              if (locator.threadId === targetThreadId) {
+                return Effect.succeed({
+                  thread: makeThreadShell(targetThreadId, "Worker"),
+                  runs: [{ id: runId, ordinal: 1, status: "running" }],
+                });
+              }
+              return real.getProjectThreadRecords(locator, parts as never);
+            }) as typeof real.getProjectThreadRecords,
+            getThreadRecords: ((threadId: ThreadId, parts: ReadonlyArray<string>) => {
+              if (threadId === senderThreadId) {
+                return Effect.succeed({
+                  thread: makeThreadShell(senderThreadId, "Sender"),
+                  runs: [
+                    {
+                      id: RunId.make("run:sender-1"),
+                      ordinal: 1,
+                      status: "running",
+                      providerInstanceId: ProviderInstanceId.make("inst-1"),
+                    },
+                  ],
+                });
+              }
+              if (threadId === targetThreadId) {
+                if (parts.includes("turnItems")) {
+                  return Effect.succeed({
+                    thread: makeThreadShell(targetThreadId, "Worker"),
+                    turnItems: [
+                      {
+                        id: "item:final-p0",
+                        threadId: targetThreadId,
+                        runId,
+                        ordinal: 1,
+                        type: "assistant_message",
+                        streaming: false,
+                        text: "[P0] Critical failure detected in final answer",
+                        phase: "final_answer",
+                      },
+                    ],
+                  });
+                }
+                return Effect.succeed({
+                  thread: makeThreadShell(targetThreadId, "Worker"),
+                  runs: [{ id: runId, ordinal: 1, status: "running" }],
+                  subagents: [],
+                  providerThreads: [],
+                });
+              }
+              return real.getThreadRecords(threadId, parts as never);
+            }) as typeof real.getThreadRecords,
+            sendToThread: ((sendInput: { readonly threadId: ThreadId; readonly text?: string }) => {
+              if (sendInput.threadId === senderThreadId && typeof sendInput.text === "string") {
+                return Deferred.succeed(delivered, sendInput.text).pipe(
+                  Effect.as({
+                    dispatch: { replayed: false },
+                    run: { id: RunId.make("run:notify-sender"), status: "queued" },
+                    delivery: "queue",
+                  }),
+                );
+              }
+              const wasReplayed = replayed;
+              replayed = true;
+              return Effect.succeed({
+                dispatch: { replayed: wasReplayed },
+                run: { id: runId, status: "queued" },
+                delivery: "queue",
+              });
+            }) as unknown as typeof real.sendToThread,
+          }),
+        });
+
+        yield* sql`
+          CREATE TRIGGER test_fail_completion_insert
+          BEFORE INSERT ON thread_completion_batches
+          BEGIN
+            SELECT RAISE(ABORT, 'disk full');
+          END;
+        `;
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const scope = {
+            environmentId: EnvironmentId.make("env:h07"),
+            requestNamespace: `provider-session:${senderThreadId}`,
+            thread: {
+              threadId: senderThreadId,
+              providerSessionId: `provider-session:${senderThreadId}`,
+              providerInstanceId: ProviderInstanceId.make("inst-1"),
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          } as unknown as Parameters<typeof service.sendToThread>[0];
+
+          const firstExit = yield* Effect.exit(
+            service.sendToThread(scope, {
+              threadId: targetThreadId,
+              message: "Run task",
+              notifyOnDone: true,
+              clientRequestId: "h07-retry-key",
+            }),
+          );
+          assert.isTrue(firstExit._tag === "Failure");
+          assert.isFalse(
+            hasCompletionNotifyEntry({
+              senderThreadId,
+              targetThreadId,
+              expectedRunId: runId,
+            }),
+          );
+
+          yield* sql`DROP TRIGGER test_fail_completion_insert`;
+
+          const retried = yield* service.sendToThread(scope, {
+            threadId: targetThreadId,
+            message: "Run task",
+            notifyOnDone: true,
+            clientRequestId: "h07-retry-key",
+          });
+          assert.equal(retried.runId, runId);
+          assert.isTrue(
+            hasCompletionNotifyEntry({
+              senderThreadId,
+              targetThreadId,
+              expectedRunId: runId,
+            }),
+          );
+
+          const rows = yield* sql<{ readonly batch_id: string }>`
+            SELECT batch_id FROM thread_completion_batches WHERE sender_thread_id = ${senderThreadId}
+          `;
+          assert.isAtLeast(rows.length, 1);
+
+          // NEW-01: > 4000 chars of progress updates must not push [P0] finalMessage out of body.
+          const baseNowMs = 1_700_000_000_000;
+          recordBufferedBatchReport({
+            senderThreadId,
+            targetThreadId,
+            activeRunId: runId,
+            message: `Progress 1: ${"a".repeat(2_500)}`,
+            nowMs: baseNowMs,
+          });
+          recordBufferedBatchReport({
+            senderThreadId,
+            targetThreadId,
+            activeRunId: runId,
+            message: `Progress 2: ${"b".repeat(2_500)}`,
+            nowMs: baseNowMs + 1,
+          });
+          triggerCompletionNotify({
+            targetThreadId,
+            runId,
+            status: "completed",
+            finalMessage: null,
+            nowMs: baseNowMs + 2,
+          });
+          const deliveredText = yield* Deferred.await(delivered);
+          assert.include(deliveredText, "[P0] Critical failure detected in final answer");
+          assert.include(deliveredText, "[Earlier progress updates truncated]");
+        }).pipe(Effect.provide(layer));
+
+        yield* sql`DROP TRIGGER IF EXISTS test_fail_completion_insert`;
+        yield* sql`DELETE FROM thread_completion_batches WHERE sender_thread_id = ${senderThreadId}`;
+        setCompletionNotificationDispatcher(null);
+        unregisterCompletionNotify({ senderThreadId, targetThreadId, expectedRunId: runId });
+      }),
+  );
+
+  it.effect("H01: isolates per-write DB failures so A failing never rolls back B succeeding", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const senderThreadId = ThreadId.make("thread:h01-iso-sender");
+      const targetA = ThreadId.make("thread:h01-iso-a");
+      const targetB = ThreadId.make("thread:h01-iso-b");
+      const projectId = ProjectId.make("project:h01-iso");
+      const runA = RunId.make("run:h01-a");
+      const runB = RunId.make("run:h01-b");
+      const makeShell = (id: ThreadId, title: string) => ({
+        id,
+        projectId,
+        title,
+        archivedAt: null,
+        deletedAt: null,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        providerInstanceId: ProviderInstanceId.make("inst-h01"),
+        model: "gpt-5",
+        cwd: "/repo",
+        worktreePath: null,
+        branch: null,
+        workspaceRoot: "/repo",
+        lineage: { relationshipToParent: "standalone" as const, parentThreadId: null },
+      });
+      const layer = layerOrchestratorMcp({
+        wrapThreads: (real) => ({
+          ...real,
+          getThreadShell: ((threadId: ThreadId) => {
+            if (threadId === senderThreadId) return Effect.succeed(makeShell(senderThreadId, "S"));
+            if (threadId === targetA) return Effect.succeed(makeShell(targetA, "A"));
+            if (threadId === targetB) return Effect.succeed(makeShell(targetB, "B"));
+            return real.getThreadShell(threadId);
+          }) as typeof real.getThreadShell,
+          getProjectThreadRecords: ((
+            locator: { readonly projectId: ProjectId; readonly threadId: ThreadId },
+            parts: ReadonlyArray<string>,
+          ) => {
+            if (locator.threadId === targetA) {
+              return Effect.succeed({
+                thread: makeShell(targetA, "A"),
+                runs: [{ id: runA, ordinal: 1, status: "running" }],
+              });
+            }
+            if (locator.threadId === targetB) {
+              return Effect.succeed({
+                thread: makeShell(targetB, "B"),
+                runs: [{ id: runB, ordinal: 1, status: "running" }],
+              });
+            }
+            return real.getProjectThreadRecords(locator, parts as never);
+          }) as typeof real.getProjectThreadRecords,
+          getThreadRecords: ((threadId: ThreadId, parts: ReadonlyArray<string>) => {
+            if (threadId === senderThreadId) {
+              return Effect.succeed({
+                thread: makeShell(senderThreadId, "S"),
+                runs: [
+                  {
+                    id: RunId.make("run:h01-s"),
+                    ordinal: 1,
+                    status: "running",
+                    providerInstanceId: ProviderInstanceId.make("inst-h01"),
+                  },
+                ],
+              });
+            }
+            if (threadId === targetA || threadId === targetB) {
+              return Effect.succeed({
+                thread: makeShell(threadId, threadId === targetA ? "A" : "B"),
+                runs: [{ id: threadId === targetA ? runA : runB, ordinal: 1, status: "running" }],
+                subagents: [],
+                providerThreads: [],
+              });
+            }
+            return real.getThreadRecords(threadId, parts as never);
+          }) as typeof real.getThreadRecords,
+          sendToThread: ((sendInput: { readonly threadId: ThreadId }) =>
+            Effect.succeed({
+              dispatch: { replayed: false },
+              run: { id: sendInput.threadId === targetA ? runA : runB, status: "queued" },
+              delivery: "queue",
+            })) as unknown as typeof real.sendToThread,
+        }),
+      });
+
+      yield* sql`
+          CREATE TRIGGER test_fail_target_a_only
+          BEFORE INSERT ON thread_completion_batches
+          WHEN NEW.entries_json LIKE '%thread:h01-iso-a%'
+          BEGIN
+            SELECT RAISE(ABORT, 'disk full for A');
+          END;
+        `;
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const scope = {
+          environmentId: EnvironmentId.make("env:h01"),
+          requestNamespace: `provider-session:${senderThreadId}`,
+          thread: {
+            threadId: senderThreadId,
+            providerSessionId: `provider-session:${senderThreadId}`,
+            providerInstanceId: ProviderInstanceId.make("inst-h01"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        } as unknown as Parameters<typeof service.sendToThread>[0];
+
+        const [exitA, exitB] = yield* Effect.all(
+          [
+            Effect.exit(
+              service.sendToThread(scope, {
+                threadId: targetA,
+                message: "Run A",
+                notifyOnDone: true,
+                notifyGroup: "immediate",
+                clientRequestId: "h01-a",
+              }),
+            ),
+            Effect.exit(
+              service.sendToThread(scope, {
+                threadId: targetB,
+                message: "Run B",
+                notifyOnDone: true,
+                notifyGroup: "immediate",
+                clientRequestId: "h01-b",
+              }),
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+        assert.isTrue(exitA._tag === "Failure");
+        assert.isTrue(exitB._tag === "Success");
+        assert.isFalse(
+          hasCompletionNotifyEntry({
+            senderThreadId,
+            targetThreadId: targetA,
+            expectedRunId: runA,
+          }),
+        );
+        assert.isTrue(
+          hasCompletionNotifyEntry({
+            senderThreadId,
+            targetThreadId: targetB,
+            expectedRunId: runB,
+          }),
+        );
+      }).pipe(Effect.provide(layer));
+
+      yield* sql`DROP TRIGGER IF EXISTS test_fail_target_a_only`;
+      yield* sql`DELETE FROM thread_completion_batches WHERE sender_thread_id = ${senderThreadId}`;
+      setCompletionNotificationDispatcher(null);
+      unregisterCompletionNotify({ senderThreadId, targetThreadId: targetA, expectedRunId: runA });
+      unregisterCompletionNotify({ senderThreadId, targetThreadId: targetB, expectedRunId: runB });
+    }),
+  );
+
   it.effect("retries terminal acknowledgement with a fresh command id", () =>
     Effect.gen(function* () {
       const parentThreadId = ThreadId.make("thread:mcp-ack-parent");

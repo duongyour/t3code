@@ -3859,13 +3859,31 @@ export default function ChatView(props: ChatViewProps) {
     if (!run.userMessageId?.startsWith("notify-done:")) return [];
     const message = serverProjection?.messages.find((item) => item.id === run.userMessageId);
     if (!message) return [];
-    const priority = /^(?:### .*?, failed\)|\s*\[(?:urgent|critical|p0)\])/i.test(message.text)
-      ? "urgent"
-      : /^(?:### .*?, (?:cancelled|interrupted)\)|\s*\[(?:blocked|decision|p1)\])/i.test(
-            message.text,
-          )
-        ? "decision"
-        : "normal";
+    const reportLines = message.text.split(/\r?\n/);
+    const sectionBodyLines: Array<string> = [];
+    let expectingSectionBody = true;
+    for (let index = 1; index < reportLines.length; index += 1) {
+      const trimmed = reportLines[index]!.trim();
+      if (trimmed.length === 0) continue;
+      if (trimmed.startsWith("### ")) {
+        expectingSectionBody = true;
+        continue;
+      }
+      if (expectingSectionBody) {
+        sectionBodyLines.push(trimmed);
+        expectingSectionBody = false;
+      }
+    }
+    const priority =
+      /^(?:@[^\n:]+ \(failed\):|Threads finished \([^)]*\[failed\]|### .*?\((?:`[^`]*`,\s*)?failed\)|\s*\[(?:urgent|critical|p0)\])/i.test(
+        message.text,
+      ) || sectionBodyLines.some((line) => /^\[(?:urgent|critical|p0)\]/i.test(line))
+        ? "urgent"
+        : /^(?:@[^\n:]+ \((?:cancelled|interrupted)\):|Threads finished \([^)]*\[(?:cancelled|interrupted)\]|### .*?\((?:`[^`]*`,\s*)?(?:cancelled|interrupted)\)|\s*\[(?:blocked|decision|p1)\])/i.test(
+              message.text,
+            ) || sectionBodyLines.some((line) => /^\[(?:blocked|decision|p1)\]/i.test(line))
+          ? "decision"
+          : "normal";
     return [{ id: run.id, text: message.text, priority }];
   });
   const lastNativeAttempt = serverProjection?.attempts.findLast((a) => a.nativeThreadId);

@@ -1675,10 +1675,11 @@ export const layerWithOptions = (
         Effect.forEach(
           released,
           (providerThread) =>
-            writeReleasedRosterEvents(providerThread).pipe(
+            // Record pending continuation effects before clearing the roster so completion holds stay continuous.
+            writeReleasedWorkNote(providerThread).pipe(
+              Effect.andThen(writeReleasedRosterEvents(providerThread)),
               Effect.andThen(writeReleasedToolCallEvents(providerThread, releasedAt)),
               Effect.andThen(writeReleasedSubagentEvents(providerThread, releasedAt)),
-              Effect.andThen(writeReleasedWorkNote(providerThread)),
             ),
           { discard: true },
         );

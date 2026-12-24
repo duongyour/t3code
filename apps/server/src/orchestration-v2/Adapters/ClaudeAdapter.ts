@@ -6978,7 +6978,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const lastTurnRouteByNativeThread = yield* Ref.make(
           new Map<
             string,
-            { readonly threadId: ThreadId; readonly providerThreadId: ProviderThreadId }
+            {
+              readonly threadId: ThreadId;
+              readonly providerThreadId: ProviderThreadId;
+              readonly runId?: RunId;
+            }
           >(),
         );
         const pendingBackgroundTasksByNativeThread = yield* Ref.make(
@@ -12006,6 +12010,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ? [{ kind: "monitor", outcome: "updated" }]
               : [...(reports?.values() ?? [])].map((entry) => entry.report),
           );
+          const routedNotification =
+            notification === null
+              ? null
+              : route.runId === undefined
+                ? notification
+                : { ...notification, sourceRunId: route.runId };
           yield* Effect.logInfo("orchestration-v2.claude-wake-turn-detected", {
             providerSessionId: input.providerSessionId,
             threadId: route.threadId,
@@ -12019,7 +12029,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             providerThreadId: route.providerThreadId,
             driver: CLAUDE_PROVIDER,
             detail: buffered?.detail ?? null,
-            ...(notification === null ? {} : { notification }),
+            ...(routedNotification === null ? {} : { notification: routedNotification }),
             clearIfCurrent: retire,
             onRunEndedWithoutStarting: retire,
           });
@@ -15826,6 +15836,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               updated.set(nativeThreadId, {
                 threadId: turnInput.threadId,
                 providerThreadId: turnInput.providerThread.id,
+                runId: turnInput.runId,
               });
               return updated;
             });

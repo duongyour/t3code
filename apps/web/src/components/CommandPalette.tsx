@@ -549,6 +549,9 @@ function OpenCommandPaletteDialog(props: {
     reportFailure: false,
   });
   const createMainThread = useAtomCommand(threadEnvironment.create, { reportFailure: false });
+  const updateEnvironmentSettings = useAtomCommand(serverEnvironment.updateSettings, {
+    reportFailure: false,
+  });
   const updateProject = useOrchestrationCommand(projectEnvironment.update, {
     label: "project unarchive",
   });
@@ -779,6 +782,17 @@ function OpenCommandPaletteDialog(props: {
         const alreadyExists =
           tag === "OrchestratorThreadAlreadyExistsError" || /already exists/i.test(message);
         if (!alreadyExists) throw error;
+      }
+      if (settings.threadIdentityByThread[threadId] === undefined) {
+        await updateEnvironmentSettings({
+          environmentId: projectRef.environmentId,
+          input: {
+            threadIdentityByThread: {
+              ...settings.threadIdentityByThread,
+              [threadId]: { role: "MAIN" },
+            },
+          },
+        });
       }
     }
     if (!projectOpen.isCurrent() || router.latestLocation.pathname !== projectOpen.pathname) return;

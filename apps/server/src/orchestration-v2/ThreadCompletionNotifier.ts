@@ -9,10 +9,12 @@ export type CompletionTerminalStatus = "completed" | "failed" | "interrupted" | 
 export interface CompletionNotifyEntry {
   readonly targetThreadId: ThreadId;
   targetTitle: string;
-  readonly expectedRunId: RunId | null;
+  expectedRunId: RunId | null;
   forcedByCaller: boolean;
   done: boolean;
   deferredForBackgroundWork?: boolean;
+  resultRunId?: RunId | null;
+  deliveryStartedAtMs?: number;
   status: CompletionTerminalStatus;
   finalMessage: string | null;
   bufferedMessages: string[];
@@ -37,10 +39,13 @@ export interface ReadyCompletionNotification {
     readonly targetThreadId: ThreadId;
     readonly targetTitle: string;
     readonly expectedRunId: RunId | null;
+    readonly resultRunId?: RunId | null;
     readonly status: CompletionTerminalStatus;
     readonly forcedByCaller: boolean;
     readonly finalMessage: string | null;
+    readonly bufferedMessages?: ReadonlyArray<string>;
   }>;
+  readonly deliveryStartedAtMs?: number;
 }
 
 export interface PersistedCompletionNotifyBatch {
@@ -53,8 +58,11 @@ export interface PersistedCompletionNotifyBatch {
 }
 
 export interface CompletionNotifyPersistence {
-  readonly upsert: (batch: PersistedCompletionNotifyBatch, updatedAtMs: number) => void;
-  readonly remove: (batchId: string) => void;
+  readonly upsert: (
+    batch: PersistedCompletionNotifyBatch,
+    updatedAtMs: number,
+  ) => Promise<void> | void;
+  readonly remove: (batchId: string) => Promise<void> | void;
 }
 
 const entryKeyFor = (targetThreadId: ThreadId, expectedRunId: RunId | null | undefined): string =>
@@ -64,22 +72,25 @@ const findEntryForRun = (
   batch: CompletionNotifyBatch,
   targetThreadId: ThreadId,
   runId: RunId | null | undefined,
+  options?: { readonly continuationOfRunIds?: ReadonlySet<RunId> | undefined },
 ): { readonly key: string; readonly entry: CompletionNotifyEntry } | null => {
   if (runId !== undefined && runId !== null) {
     const exactKey = entryKeyFor(targetThreadId, runId);
     const exact = batch.entries.get(exactKey);
-    if (exact !== undefined) return { key: exactKey, entry: exact };
+    if (exact !== undefined && !exact.done) return { key: exactKey, entry: exact };
   }
   const wildcardKey = entryKeyFor(targetThreadId, null);
   const wildcard = batch.entries.get(wildcardKey);
-  if (wildcard !== undefined) return { key: wildcardKey, entry: wildcard };
+  if (wildcard !== undefined && !wildcard.done) return { key: wildcardKey, entry: wildcard };
   for (const [key, entry] of batch.entries) {
-    if (entry.targetThreadId !== targetThreadId) continue;
+    if (entry.done || entry.targetThreadId !== targetThreadId) continue;
     if (
       entry.expectedRunId === null ||
       (runId !== undefined &&
         runId !== null &&
-        (runId === entry.expectedRunId || entry.deferredForBackgroundWork === true))
+        (runId === entry.expectedRunId ||
+          (entry.deferredForBackgroundWork === true &&
+            options?.continuationOfRunIds?.has(entry.expectedRunId) === true)))
     ) {
       return { key, entry };
     }
@@ -95,19 +106,26 @@ const batchHasPendingTarget = (batch: CompletionNotifyBatch, targetThreadId: Thr
 };
 
 const BATCH_TTL_MS = 6 * 60 * 60 * 1000;
+const BATCH_WORK_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REPORT_BODY_CHARS = 4_000;
 const MAX_MERGED_QUEUED_REPORT_CHARS = 24_000;
+const MAX_BUFFERED_MESSAGES_PER_ENTRY = 20;
+const MAX_BUFFERED_CHARS_PER_ENTRY = 32_000;
+const TRUNCATED_BUFFER_MARKER = "[Earlier progress updates truncated]";
 
 const batches = new Map<string, CompletionNotifyBatch>();
 // Finalization removes the batch index before the dispatcher has an accepted receipt.
-const delivering = new Map<string, { threadIds: Set<ThreadId>; createdAtMs: number }>();
+const delivering = new Map<
+  string,
+  { threadIds: Set<ThreadId>; createdAtMs: number; batch: CompletionNotifyBatch }
+>();
 
 export const hasPendingCompletion = Effect.fn("hasPendingCompletion")(function* (
   sql: SqlClient.SqlClient,
   threadId: ThreadId,
 ) {
   const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-  const cutoffMs = nowMs - BATCH_TTL_MS;
+  const cutoffMs = nowMs - BATCH_WORK_TTL_MS;
   const pending = yield* sql`
     SELECT 1 FROM thread_completion_batches b
     WHERE MAX(b.updated_at_ms, b.created_at_ms) > ${cutoffMs}
@@ -120,7 +138,7 @@ export const hasPendingCompletion = Effect.fn("hasPendingCompletion")(function* 
   `.pipe(NodeSqliteClient.readOnly);
   if (pending.length) return true;
   const isFresh = (createdAtMs: number) =>
-    createdAtMs <= 0 || nowMs <= 0 || nowMs - createdAtMs < BATCH_TTL_MS;
+    createdAtMs <= 0 || nowMs <= 0 || nowMs - createdAtMs < BATCH_WORK_TTL_MS;
   for (const batch of batches.values()) {
     if (!isFresh(batch.createdAtMs)) continue;
     if (batch.senderThreadId === threadId) return true;
@@ -167,6 +185,10 @@ function serializeBatch(batch: CompletionNotifyBatch): PersistedCompletionNotify
       forcedByCaller: entry.forcedByCaller,
       done: entry.done,
       ...(entry.deferredForBackgroundWork === true ? { deferredForBackgroundWork: true } : {}),
+      ...(entry.resultRunId === undefined ? {} : { resultRunId: entry.resultRunId }),
+      ...(entry.deliveryStartedAtMs === undefined
+        ? {}
+        : { deliveryStartedAtMs: entry.deliveryStartedAtMs }),
       status: entry.status,
       finalMessage: entry.finalMessage,
       bufferedMessages: [...entry.bufferedMessages],
@@ -174,21 +196,35 @@ function serializeBatch(batch: CompletionNotifyBatch): PersistedCompletionNotify
   };
 }
 
+let lastPersistencePromise: Promise<void> = Promise.resolve();
+
+export function getLastCompletionPersistencePromise(): Promise<void> {
+  return lastPersistencePromise;
+}
+
 function persistBatchUpsert(batch: CompletionNotifyBatch, updatedAtMs: number): void {
-  if (registeredPersistence === null) return;
+  if (registeredPersistence === null) {
+    lastPersistencePromise = Promise.resolve();
+    return;
+  }
   try {
-    registeredPersistence.upsert(serializeBatch(batch), updatedAtMs);
-  } catch {
-    // Ignore persistence failures so turn completion is never blocked.
+    lastPersistencePromise = Promise.resolve(
+      registeredPersistence.upsert(serializeBatch(batch), updatedAtMs),
+    );
+  } catch (error) {
+    lastPersistencePromise = Promise.reject(error);
   }
 }
 
 function persistBatchRemove(batchId: string): void {
-  if (registeredPersistence === null) return;
+  if (registeredPersistence === null) {
+    lastPersistencePromise = Promise.resolve();
+    return;
+  }
   try {
-    registeredPersistence.remove(batchId);
-  } catch {
-    // Ignore persistence failures so turn completion is never blocked.
+    lastPersistencePromise = Promise.resolve(registeredPersistence.remove(batchId));
+  } catch (error) {
+    lastPersistencePromise = Promise.reject(error);
   }
 }
 
@@ -205,7 +241,7 @@ export function restoreCompletionNotifyBatches(
   const restored: CompletionNotifyBatch[] = [];
   for (const raw of persistedBatches) {
     if (
-      (nowMs > 0 && raw.createdAtMs > 0 && nowMs - raw.createdAtMs >= BATCH_TTL_MS) ||
+      (nowMs > 0 && raw.createdAtMs > 0 && nowMs - raw.createdAtMs >= BATCH_WORK_TTL_MS) ||
       (raw.createdAtMs <= 0 && nowMs <= 0)
     ) {
       persistBatchRemove(raw.batchId);
@@ -232,9 +268,13 @@ export function restoreCompletionNotifyBatches(
         forcedByCaller: entry.forcedByCaller === true,
         done: entry.done === true,
         ...(entry.deferredForBackgroundWork === true ? { deferredForBackgroundWork: true } : {}),
+        ...(entry.resultRunId === undefined ? {} : { resultRunId: entry.resultRunId }),
+        ...(entry.deliveryStartedAtMs === undefined
+          ? {}
+          : { deliveryStartedAtMs: entry.deliveryStartedAtMs }),
         status: entry.status,
         finalMessage: entry.finalMessage,
-        bufferedMessages: [...entry.bufferedMessages],
+        bufferedMessages: boundBufferedMessages(entry.bufferedMessages),
       });
     }
     const batch: CompletionNotifyBatch = {
@@ -272,7 +312,7 @@ function evictExpiredBatches(nowMs: number): void {
     }
   }
   for (const [batchKey, batch] of batches) {
-    if (batch.createdAtMs <= 0 || nowMs - batch.createdAtMs < BATCH_TTL_MS) continue;
+    if (batch.createdAtMs <= 0 || nowMs - batch.createdAtMs < BATCH_WORK_TTL_MS) continue;
     let hasPendingEntries = false;
     for (const entry of batch.entries.values()) {
       if (!entry.done) hasPendingEntries = true;
@@ -280,9 +320,10 @@ function evictExpiredBatches(nowMs: number): void {
     }
     if (hasPendingEntries) {
       // oxlint-disable-next-line effecttsgo/global-console -- Synchronous eviction helper runs outside Effect.
-      console.warn("Evicting expired incomplete completion batch", {
+      console.warn("Completion batch expired before completion", {
         batchId: batch.batchId,
         senderThreadId: batch.senderThreadId,
+        ttlMs: BATCH_WORK_TTL_MS,
       });
     }
     batches.delete(batchKey);
@@ -307,23 +348,35 @@ function finalizeBatchIfReady(
       ...Array.from(batch.entries.values(), (entry) => entry.targetThreadId),
     ]),
     createdAtMs: batch.createdAtMs,
+    batch,
   });
   // Keep persisted until the dispatcher confirms delivery so restarts replay undelivered batches.
   persistBatchUpsert(batch, updatedAtMs);
+  const deliveryStartedAtMs = Array.from(batch.entries.values()).reduce<number | undefined>(
+    (earliest, item) =>
+      item.deliveryStartedAtMs === undefined
+        ? earliest
+        : earliest === undefined
+          ? item.deliveryStartedAtMs
+          : Math.min(earliest, item.deliveryStartedAtMs),
+    undefined,
+  );
   return {
     batchKey: batch.batchKey,
     batchId: batch.batchId,
     senderThreadId: batch.senderThreadId,
     senderProjectId: batch.senderProjectId,
     createdAtMs: batch.createdAtMs,
+    ...(deliveryStartedAtMs === undefined ? {} : { deliveryStartedAtMs }),
     reports: Array.from(batch.entries.values(), (item) => ({
       targetThreadId: item.targetThreadId,
       targetTitle: item.targetTitle,
       expectedRunId: item.expectedRunId,
+      ...(item.resultRunId === undefined ? {} : { resultRunId: item.resultRunId }),
       status: item.status,
       forcedByCaller: item.forcedByCaller,
-      finalMessage:
-        item.bufferedMessages.length > 0 ? item.bufferedMessages.join("\n\n") : item.finalMessage,
+      finalMessage: item.finalMessage,
+      ...(item.bufferedMessages.length > 0 ? { bufferedMessages: [...item.bufferedMessages] } : {}),
     })),
   };
 }
@@ -338,15 +391,34 @@ export function hasCompletionNotifyEntry(input: {
   for (const batchKey of batchKeys) {
     const batch = batches.get(batchKey);
     if (batch === undefined || batch.senderThreadId !== input.senderThreadId) continue;
-    const matched = findEntryForRun(batch, input.targetThreadId, input.expectedRunId);
-    if (matched !== null && matched.entry.expectedRunId === input.expectedRunId) {
+    if (batch.entries.has(entryKeyFor(input.targetThreadId, input.expectedRunId))) {
       return true;
     }
   }
   return false;
 }
 
+export function recordBatchDeliveryStarted(batchId: string, startedAtMs: number): void {
+  const entry = delivering.get(batchId);
+  if (entry === undefined) return;
+  let updated = false;
+  for (const item of entry.batch.entries.values()) {
+    if (item.deliveryStartedAtMs === undefined) {
+      item.deliveryStartedAtMs = startedAtMs;
+      updated = true;
+    }
+  }
+  if (updated) {
+    persistBatchUpsert(entry.batch, startedAtMs);
+  }
+}
+
 export function markBatchDelivered(batchId: string): void {
+  delivering.delete(batchId);
+  persistBatchRemove(batchId);
+}
+
+export function markBatchExpired(batchId: string): void {
   delivering.delete(batchId);
   persistBatchRemove(batchId);
 }
@@ -537,6 +609,42 @@ export function unregisterCompletionNotify(input: {
   return removed;
 }
 
+function boundBufferedMessages(messages: ReadonlyArray<string>): string[] {
+  const maxSingleChars = MAX_BUFFERED_CHARS_PER_ENTRY - TRUNCATED_BUFFER_MARKER.length;
+  const bounded: string[] = [];
+  let truncated = false;
+  for (const raw of messages) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed === TRUNCATED_BUFFER_MARKER) continue;
+    if (bounded.at(-1) === trimmed) continue;
+    if (trimmed.length > MAX_BUFFERED_CHARS_PER_ENTRY) {
+      bounded.push(trimmed.slice(0, Math.max(0, maxSingleChars)));
+      truncated = true;
+    } else {
+      bounded.push(trimmed);
+    }
+  }
+  let totalChars = bounded.reduce((sum, item) => sum + item.length, 0);
+  while (
+    bounded.length > 1 &&
+    (bounded.length > MAX_BUFFERED_MESSAGES_PER_ENTRY - 1 ||
+      totalChars + TRUNCATED_BUFFER_MARKER.length > MAX_BUFFERED_CHARS_PER_ENTRY)
+  ) {
+    const removed = bounded.shift()!;
+    totalChars -= removed.length;
+    truncated = true;
+  }
+  if (
+    truncated &&
+    bounded[0] !== TRUNCATED_BUFFER_MARKER &&
+    bounded.length < MAX_BUFFERED_MESSAGES_PER_ENTRY &&
+    totalChars + TRUNCATED_BUFFER_MARKER.length <= MAX_BUFFERED_CHARS_PER_ENTRY
+  ) {
+    bounded.unshift(TRUNCATED_BUFFER_MARKER);
+  }
+  return bounded;
+}
+
 export function recordBufferedBatchReport(input: {
   readonly targetThreadId: ThreadId;
   readonly senderThreadId: ThreadId;
@@ -564,7 +672,7 @@ export function recordBufferedBatchReport(input: {
     if (!entry.forcedByCaller && input.allowWhenUnchecked === false) continue;
     const trimmed = input.message.trim();
     if (trimmed.length > 0 && entry.bufferedMessages.at(-1) !== trimmed) {
-      entry.bufferedMessages.push(trimmed);
+      entry.bufferedMessages = boundBufferedMessages([...entry.bufferedMessages, trimmed]);
       persistBatchUpsert(batch, input.nowMs ?? batch.createdAtMs);
     }
     return true;
@@ -578,6 +686,7 @@ function markTargetCompletedAll(input: {
   readonly runId?: RunId | null;
   readonly status?: CompletionTerminalStatus;
   readonly nowMs?: number;
+  readonly continuationOfRunIds?: ReadonlySet<RunId> | undefined;
 }): ReadonlyArray<ReadyCompletionNotification> {
   if (input.nowMs !== undefined) evictExpiredBatches(input.nowMs);
   const batchKeys = targetToBatchKeys.get(input.targetThreadId);
@@ -589,7 +698,9 @@ function markTargetCompletedAll(input: {
       removeTargetBatchKey(input.targetThreadId, batchKey);
       continue;
     }
-    const matched = findEntryForRun(batch, input.targetThreadId, input.runId);
+    const matched = findEntryForRun(batch, input.targetThreadId, input.runId, {
+      continuationOfRunIds: input.continuationOfRunIds,
+    });
     if (matched === null) {
       if (!batchHasPendingTarget(batch, input.targetThreadId)) {
         removeTargetBatchKey(input.targetThreadId, batchKey);
@@ -601,11 +712,15 @@ function markTargetCompletedAll(input: {
     if (
       entry.expectedRunId !== null &&
       input.runId !== entry.expectedRunId &&
-      entry.deferredForBackgroundWork !== true
+      !(
+        entry.deferredForBackgroundWork === true &&
+        input.continuationOfRunIds?.has(entry.expectedRunId) === true
+      )
     ) {
       continue;
     }
     entry.done = true;
+    entry.resultRunId = input.runId ?? entry.expectedRunId;
     if (input.status !== undefined) {
       entry.status = input.status;
     }
@@ -668,6 +783,18 @@ export function hasPendingCompletionTarget(targetThreadId: ThreadId): boolean {
   return false;
 }
 
+export function getPendingCompletionTargetIds(): ReadonlyArray<ThreadId> {
+  const targets = new Set<ThreadId>();
+  for (const batch of batches.values()) {
+    for (const entry of batch.entries.values()) {
+      if (!entry.done) {
+        targets.add(entry.targetThreadId);
+      }
+    }
+  }
+  return Array.from(targets);
+}
+
 export function deferCompletionNotifyForBackgroundWork(input: {
   readonly targetThreadId: ThreadId;
   readonly runId?: RunId | null;
@@ -678,6 +805,23 @@ export function deferCompletionNotifyForBackgroundWork(input: {
   for (const batchKey of batchKeys) {
     const batch = batches.get(batchKey);
     if (batch === undefined) continue;
+    if (input.runId === undefined) {
+      let updated = false;
+      for (const entry of batch.entries.values()) {
+        if (
+          entry.targetThreadId === input.targetThreadId &&
+          !entry.done &&
+          entry.deferredForBackgroundWork !== true
+        ) {
+          entry.deferredForBackgroundWork = true;
+          updated = true;
+        }
+      }
+      if (updated) {
+        persistBatchUpsert(batch, input.nowMs ?? batch.createdAtMs);
+      }
+      continue;
+    }
     const matched = findEntryForRun(batch, input.targetThreadId, input.runId);
     if (
       matched === null ||
@@ -691,12 +835,41 @@ export function deferCompletionNotifyForBackgroundWork(input: {
   }
 }
 
+export function retargetCompletionNotify(input: {
+  readonly targetThreadId: ThreadId;
+  readonly fromRunId: RunId;
+  readonly toRunId: RunId;
+  readonly nowMs?: number;
+}): void {
+  if (input.fromRunId === input.toRunId) return;
+  const batchKeys = targetToBatchKeys.get(input.targetThreadId);
+  if (batchKeys === undefined) return;
+  for (const batchKey of batchKeys) {
+    const batch = batches.get(batchKey);
+    if (batch === undefined) continue;
+    const fromKey = entryKeyFor(input.targetThreadId, input.fromRunId);
+    const entry = batch.entries.get(fromKey);
+    if (entry === undefined || entry.done) continue;
+    const toKey = entryKeyFor(input.targetThreadId, input.toRunId);
+    const existingTarget = batch.entries.get(toKey);
+    batch.entries.delete(fromKey);
+    if (existingTarget === undefined) {
+      entry.expectedRunId = input.toRunId;
+      batch.entries.set(toKey, entry);
+    } else if (entry.forcedByCaller && !existingTarget.forcedByCaller) {
+      existingTarget.forcedByCaller = true;
+    }
+    persistBatchUpsert(batch, input.nowMs ?? batch.createdAtMs);
+  }
+}
+
 export function triggerCompletionNotify(input: {
   readonly targetThreadId: ThreadId;
   readonly finalMessage: string | null;
   readonly runId?: RunId | null;
   readonly status?: CompletionTerminalStatus;
   readonly nowMs?: number;
+  readonly continuationOfRunIds?: ReadonlySet<RunId> | undefined;
 }): void {
   if (registeredDispatcher === null) return;
   for (const ready of markTargetCompletedAll(input)) {

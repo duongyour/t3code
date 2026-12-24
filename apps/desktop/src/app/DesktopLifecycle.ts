@@ -81,11 +81,14 @@ function stopWindowsBackendProcessesBeforeExit(pids: ReadonlyArray<number>): Rea
   for (const pid of pids) {
     if (!Number.isInteger(pid) || pid <= 0) continue;
     try {
-      NodeChildProcess.spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      const result = NodeChildProcess.spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
+        timeout: 5_000,
       });
-      killed.push(pid);
+      if (result.error === undefined && result.status === 0) {
+        killed.push(pid);
+      }
     } catch {}
   }
   return killed;
