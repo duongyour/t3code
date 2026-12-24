@@ -16287,10 +16287,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   ? latch?.end?.type !== "result"
                   : (yield* Ref.get(absorbedWakes)).has(nativeThreadId);
                 if (!leavesLaterWake) yield* forgetAbsorbedWake(nativeThreadId);
+                const drainRemainingWake = Effect.gen(function* () {
+                  const hasRemainingWakeReports =
+                    ((yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId)
+                      ?.size ?? 0) > 0;
+                  if (leavesLaterWake || hasRemainingWakeReports) {
+                    yield* offerBufferedWake(nativeThreadId);
+                  }
+                });
                 if (drained.length === 0) {
                   if (turnInput.resume) return;
                   const completedAt = yield* DateTime.now;
                   yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                  yield* drainRemainingWake;
                   return;
                 }
                 // Replay results last to avoid rebuffering later frames. An empty turn's result must not settle a newer running turn.
@@ -16348,12 +16357,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 }
                 if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
                   yield* handleSdkMessage({ query: querySession.query, message: lastResult });
-                  const hasRemainingWakeReports =
-                    ((yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId)
-                      ?.size ?? 0) > 0;
-                  if (leavesLaterWake || hasRemainingWakeReports) {
-                    yield* offerBufferedWake(nativeThreadId);
-                  }
+                  yield* drainRemainingWake;
                   return;
                 }
                 const wakeStart = drained.findLast((entry) => isClaudeRootTurnFrame(entry));
@@ -16362,12 +16366,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 if (wakeAbsorbed || (hasOpaqueTaskNotification && !context.nativeWakeStarted)) {
                   const completedAt = yield* DateTime.now;
                   yield* finalizeActiveTurn({ context, status: "completed", completedAt });
-                  const hasRemainingWakeReports =
-                    ((yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId)
-                      ?.size ?? 0) > 0;
-                  if (leavesLaterWake || hasRemainingWakeReports) {
-                    yield* offerBufferedWake(nativeThreadId);
-                  }
+                  yield* drainRemainingWake;
                 } else if (
                   context.nativeWakeStarted &&
                   !turnInput.resume &&
@@ -16393,7 +16392,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   }
                   const completedAt = yield* DateTime.now;
                   yield* finalizeActiveTurn({ context, status: "interrupted", completedAt });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
+                  yield* drainRemainingWake;
                 } else if (!context.nativeWakeStarted && !turnInput.resume) {
                   yield* Effect.sleep(CLAUDE_WAKE_TURN_START_DEADLINE).pipe(
                     Effect.andThen(
@@ -16416,6 +16415,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                           );
                           const completedAt = yield* DateTime.now;
                           yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                          yield* drainRemainingWake;
                         }),
                       ),
                     ),

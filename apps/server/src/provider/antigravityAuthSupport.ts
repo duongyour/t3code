@@ -1164,7 +1164,16 @@ export const linkAntigravitySharedSessions = Effect.fn("linkAntigravitySharedSes
                     beforeBackupSnapshot.size !== afterBackupSnapshot.size ||
                     [...beforeBackupSnapshot].some(([k, v]) => afterBackupSnapshot.get(k) !== v)
                   ) {
-                    keepBackup = true;
+                    const rolledBack = await NodeFSP.rename(backupPath, link)
+                      .then(() => true)
+                      .catch(() => false);
+                    if (rolledBack) {
+                      backupPath = undefined;
+                    } else {
+                      keepBackup = true;
+                    }
+                    allVerified = false;
+                    break;
                   }
                 } else {
                   allVerified = false;

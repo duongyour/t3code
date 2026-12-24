@@ -947,24 +947,34 @@ const make = Effect.gen(function* () {
         return yield* Deferred.await(existing);
       }
       const deferred = yield* Deferred.make<MainReplySuggestResult, ApiQuotaError>();
-      inFlightSuggestions.set(dedupeKey, deferred);
-      const exit = yield* suggest(input).pipe(
-        Effect.timeoutOrElse({
-          duration: SUGGEST_TIMEOUT,
-          orElse: () =>
-            Effect.fail(
-              new ApiQuotaError({ message: "Reply assistant timed out after 60 seconds." }),
+      const exit = yield* Effect.uninterruptibleMask((restore) => {
+        // Set the entry and attach onExit inside the uninterruptible region so an early interrupt cannot orphan followers.
+        inFlightSuggestions.set(dedupeKey, deferred);
+        return restore(
+          suggest(input).pipe(
+            Effect.timeoutOrElse({
+              duration: SUGGEST_TIMEOUT,
+              orElse: () =>
+                Effect.fail(
+                  new ApiQuotaError({ message: "Reply assistant timed out after 60 seconds." }),
+                ),
+            }),
+          ),
+        ).pipe(
+          Effect.onExit((settled) =>
+            Deferred.done(deferred, settled).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (inFlightSuggestions.get(dedupeKey) === deferred) {
+                    inFlightSuggestions.delete(dedupeKey);
+                  }
+                }),
+              ),
             ),
-        }),
-        Effect.exit,
-        Effect.ensuring(
-          Effect.sync(() => {
-            if (inFlightSuggestions.get(dedupeKey) === deferred) {
-              inFlightSuggestions.delete(dedupeKey);
-            }
-          }),
-        ),
-      );
+          ),
+          Effect.exit,
+        );
+      });
       if (Exit.isSuccess(exit)) {
         const doneMs = DateTime.toEpochMillis(yield* DateTime.now);
         if (recentSuggestions.size > 128) {
@@ -975,10 +985,8 @@ const make = Effect.gen(function* () {
           result: exit.value,
           expiresAtMs: doneMs + SUGGEST_DEDUPE_TTL_MS,
         });
-        yield* Deferred.succeed(deferred, exit.value);
         return exit.value;
       }
-      yield* Deferred.done(deferred, exit);
       return yield* Effect.failCause(exit.cause);
     }),
   });

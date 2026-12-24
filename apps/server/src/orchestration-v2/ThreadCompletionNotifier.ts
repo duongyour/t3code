@@ -1018,13 +1018,43 @@ export function collectContinuationLineage(
 const URGENT_REPORT_SECTION_RE = /^\s*\[(urgent|critical|p0)\]/i;
 const NOTIFICATION_HEADER_RE =
   /^(?:@[^\n]+\([^)]+\):|Threads (?:completed|finished) \([^\n]+\):)\s*\n+/i;
-const REPORT_HEADING_RE = /^### [^\n]+\n+/;
+const MARKDOWN_HEADING_LINE_RE = /^#{1,6}[ \t]+.*$/;
+
+function stripFencedCodeBlocks(text: string): string {
+  const lines = text.split("\n");
+  const out: Array<string> = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (fenceChar === null) {
+      const openMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (openMatch !== null) {
+        fenceChar = openMatch[1]![0] as "`" | "~";
+        fenceLen = openMatch[1]!.length;
+        continue;
+      }
+      out.push(line);
+    } else {
+      const closeRe = fenceChar === "`" ? /^`{3,}\s*$/ : /^~{3,}\s*$/;
+      if (closeRe.test(trimmed) && trimmed.trimEnd().length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  return out.join("\n");
+}
 
 export function isUrgentCompletionMessageText(text: string): boolean {
-  const withoutHeader = text.replace(NOTIFICATION_HEADER_RE, "");
+  const normalized = stripFencedCodeBlocks(text.replace(/\r\n?/g, "\n"));
+  const withoutHeader = normalized.replace(NOTIFICATION_HEADER_RE, "");
   return withoutHeader.split(/\n\n(?=### )|\n\n---\n\n/).some((section) => {
-    const stripped = section.replace(REPORT_HEADING_RE, "");
-    return stripped.split(/\n\n---\n\n/).some((part) => URGENT_REPORT_SECTION_RE.test(part));
+    const withoutHeadings = section
+      .split("\n")
+      .filter((line) => !MARKDOWN_HEADING_LINE_RE.test(line))
+      .join("\n");
+    return withoutHeadings.split(/\n\n---\n\n/).some((part) => URGENT_REPORT_SECTION_RE.test(part));
   });
 }
 

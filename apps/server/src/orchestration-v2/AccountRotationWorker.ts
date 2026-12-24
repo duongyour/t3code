@@ -361,24 +361,75 @@ export class AccountRotationWorker extends Context.Service<
             (item) => item.runId === latestRun.id && item.type === "run_interrupt_request",
           );
 
-        if (
+        const existingWaitBeforeDelete = (yield* Ref.get(waitingRef)).get(threadId);
+        const isTerminalThreadState =
           projection.thread.archivedAt !== null ||
           projection.thread.deletedAt !== null ||
           projection.thread.settledOverride === "settled" ||
-          isSnoozed ||
+          isSnoozed;
+        const hasRotationContinuation =
+          existingWaitBeforeDelete !== undefined &&
+          projection.runs.some(
+            (run) => run.accountRotationOfRunId === existingWaitBeforeDelete.failedRunId,
+          );
+        const failedRunOrdinal =
+          existingWaitBeforeDelete === undefined
+            ? Number.POSITIVE_INFINITY
+            : (projection.runs.find((run) => run.id === existingWaitBeforeDelete.failedRunId)
+                ?.ordinal ?? Number.NEGATIVE_INFINITY);
+        const hasIndependentSupersedingRun =
+          existingWaitBeforeDelete !== undefined &&
+          projection.runs.some(
+            (run) =>
+              run.id !== existingWaitBeforeDelete.failedRunId &&
+              run.status !== "queued" &&
+              run.accountRotationOfRunId === undefined &&
+              run.ordinal > failedRunOrdinal,
+          );
+        if (
+          isTerminalThreadState ||
           hasPendingRuntimeRequest ||
           hasBusyRun ||
           latestRun === null ||
           latestRun.status !== "failed" ||
           wasStopped
         ) {
-          yield* deleteWaitingEntry(threadId);
+          if (
+            (yield* deleteWaitingEntry(threadId)) &&
+            existingWaitBeforeDelete !== undefined &&
+            (isTerminalThreadState || (!hasRotationContinuation && hasIndependentSupersedingRun))
+          ) {
+            yield* releaseWaitingWithLineage(
+              threadId,
+              existingWaitBeforeDelete.failedRunId,
+              nowMs,
+              {
+                runs: projection.runs,
+                messages: projection.messages,
+              },
+            );
+          }
           return;
         }
 
         const failure = latestRootProviderFailure(latestRun, projection.turnItems);
         if (failure?.class !== "usage_limit") {
-          yield* deleteWaitingEntry(threadId);
+          if (
+            (yield* deleteWaitingEntry(threadId)) &&
+            existingWaitBeforeDelete !== undefined &&
+            !hasRotationContinuation &&
+            hasIndependentSupersedingRun
+          ) {
+            yield* releaseWaitingWithLineage(
+              threadId,
+              existingWaitBeforeDelete.failedRunId,
+              nowMs,
+              {
+                runs: projection.runs,
+                messages: projection.messages,
+              },
+            );
+          }
           return;
         }
 
@@ -735,29 +786,57 @@ export class AccountRotationWorker extends Context.Service<
           case "thread.unarchived":
             yield* enqueueThread(event.threadId);
             return;
-          case "run.created":
+          case "run.created": {
             // A queued report has not superseded the failed run or its pending reset wake.
             if (event.payload.status === "queued") return;
-            if (event.payload.accountRotationOfRunId === undefined) {
+            const isIndependentRun = event.payload.accountRotationOfRunId === undefined;
+            if (isIndependentRun) {
               yield* rotationService.clearCycleAnchor(event.threadId);
             }
+            const existing = (yield* Ref.get(waitingRef)).get(event.threadId);
             if (yield* deleteWaitingEntry(event.threadId)) {
               yield* due.invalidate;
+              if (isIndependentRun && existing !== undefined) {
+                yield* releaseWaitingWithLineage(
+                  event.threadId,
+                  existing.failedRunId,
+                  DateTime.toEpochMillis(yield* DateTime.now),
+                );
+              }
             }
             return;
+          }
           case "thread.archived":
-          case "thread.deleted":
+          case "thread.deleted": {
             yield* rotationService.clearCycleAnchor(event.threadId);
+            const existing = (yield* Ref.get(waitingRef)).get(event.threadId);
             if (yield* deleteWaitingEntry(event.threadId)) {
               yield* due.invalidate;
+              if (existing !== undefined) {
+                yield* releaseWaitingWithLineage(
+                  event.threadId,
+                  existing.failedRunId,
+                  DateTime.toEpochMillis(yield* DateTime.now),
+                );
+              }
             }
             return;
+          }
           case "thread.settled":
-          case "thread.snoozed":
+          case "thread.snoozed": {
+            const existing = (yield* Ref.get(waitingRef)).get(event.threadId);
             if (yield* deleteWaitingEntry(event.threadId)) {
               yield* due.invalidate;
+              if (existing !== undefined) {
+                yield* releaseWaitingWithLineage(
+                  event.threadId,
+                  existing.failedRunId,
+                  DateTime.toEpochMillis(yield* DateTime.now),
+                );
+              }
             }
             return;
+          }
           case "thread.metadata-updated": {
             const recovery = (
               event.payload as {

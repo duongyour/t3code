@@ -610,5 +610,25 @@ describe("ThreadCompletionNotifier background work deferral", () => {
         "@Worker-1 (completed):\n\n### Worker-1 (`abc`, completed)\nFixed [P0] bug cleanly",
       ),
     ).toBe(false);
+    expect(
+      isUrgentCompletionMessageText(
+        "@Worker-1 (completed):\r\n\r\n### Worker-1 (`abc`, completed)\r\n### Risk\r\n[P0] crash",
+      ),
+    ).toBe(true);
+    expect(
+      isUrgentCompletionMessageText(
+        "@Worker-1 (completed):\r\n\r\n### Worker-1 (`abc`, completed)\r\nAll good\r\n\r\n---\r\n\r\n[critical] boom",
+      ),
+    ).toBe(true);
+    expect(
+      isUrgentCompletionMessageText(
+        "@Worker-1 (completed):\n\n### Worker-1 (`abc`, completed)\n```md\n[P0] example in code fence\n```",
+      ),
+    ).toBe(false);
+    expect(
+      isUrgentCompletionMessageText(
+        "@Worker-1 (completed):\n\n### Worker-1 (`abc`, completed)\n~~~text\n[urgent] example in tilde fence\n~~~",
+      ),
+    ).toBe(false);
   });
 });

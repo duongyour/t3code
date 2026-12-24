@@ -315,8 +315,12 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const compatibility = Effect.fn("CodexInstallation.compatibility")(function* (version: string) {
     return ModelManifest.providerCompatibility(yield* manifestService.current, DRIVER, version);
   });
+  const isAllowedAdvisory = (advisory: { readonly status: string } | undefined) =>
+    advisory?.status !== "broken" && advisory?.status !== "unsupported";
+  // Allow new upstream releases unless the manifest explicitly marks them broken or unsupported,
+  // matching AntigravityInstallation so updates appear automatically without manual pin bumps.
   const isSupported = (version: string) =>
-    compatibility(version).pipe(Effect.map((advisory) => advisory?.status === "supported"));
+    compatibility(version).pipe(Effect.map(isAllowedAdvisory));
   // Forgets what the manifest withdrew after it was seen. Managed resolution
   // refuses a withdrawn install, so the pin replaces it rather than a re-check.
   const keptInstall = Effect.fn("CodexInstallation.keptInstall")(function* (
@@ -384,7 +388,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       const active = yield* readRecord(activePath, ActiveRelease);
       const executable = yield* completedRelease(active.version);
       const advisory = yield* compatibility(executable.version);
-      if (advisory?.status !== "supported")
+      if (!isAllowedAdvisory(advisory))
         return yield* installationError(
           "resolve",
           advisory?.message ?? "Update the managed Codex installation to continue.",
@@ -529,7 +533,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       });
       if (!version) return null;
       const advisory = yield* compatibility(version);
-      return advisory?.status === "supported"
+      return isAllowedAdvisory(advisory)
         ? ({
             executablePath,
             source: "local",
@@ -610,7 +614,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const install = Effect.fn("CodexInstallation.install")(
     function* (release: CodexReleaseAsset) {
       const ensureEligible = Effect.fn("CodexInstallation.ensureEligible")(function* () {
-        if (release.version !== asset?.version && !(yield* isSupported(release.version))) {
+        if (!(yield* isSupported(release.version))) {
           return yield* installationError(
             "verify",
             "This Codex release was withdrawn. Check for updates and try again.",
